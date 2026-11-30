@@ -1686,6 +1686,10 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-field-first-write-race' },
     expected: { syncState: { statuses: '200,409', serverRev: 1, characters: 1 } } },
+  { id: 'sync-convergence-fuzz', group: 'sync', name: 'Convergence fuzz (roadmap item 1): three simulated browsers make random edits with random timings (150 steps each, seeds 20261130/7/99) — all must converge with no edit lost; the DM-damage-vs-roll mini-scenario must pass in the new model and lose the damage in the old whole-character model',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-convergence-fuzz' },
+    expected: { syncState: { runs: 3, failures: 0, oldModelLostDamage: true } } },
 
   // Session-only "Last roll" and shared-log rendering (30 Nov 2026
   // fixes). The local cases run against the stub fetch; the shared-log

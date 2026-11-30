@@ -41,6 +41,62 @@ If the live site cannot be fetched (offline), the runner falls back
 to the local copy in `~/workspace/dnd-vercel/` and says so in the
 report — a fallback run is never silently presented as live.
 
+## Convergence fuzz (`convergence.js`, case `sync-convergence-fuzz`)
+
+Roadmap item 1 (30 Nov 2026): the test that would have caught the
+original DM-damage-vs-roll lost update. Three simulated browsers make
+random edits with random timings against the harness fake cloud
+(party adjustHp/appendRoll/updateCharacter/upsertCharacter/
+deleteCharacter; combat setScalar/addEntry/updateEntry/removeEntry;
+map moveToken/claimToken/releaseClaim/setGrid/setImage/setName/setDm/
+addToken/deleteToken), including 409s, rebases, retries and delayed
+POST races. It drives the REAL `js/sync-diff.js` diff/merge/apply
+functions and the fake cloud's op application — never a
+reimplementation — and asserts: (a) convergence (every browser's
+local state equals the server doc after a settle phase); (b) no lost
+edits — per-flush HP op vs covered intents, a merge check against the
+documented merge contract, a field ledger (last-write-wins per
+field), a dice-log ledger (every roll/drop uid present exactly once),
+an accepted-op-log replay through a fresh fake cloud, and op
+accounting (every issued op ends accepted, rejected with a documented
+reason, or superseded by a 409). Whole-HP sets (long rest, max
+change, temp rise) win wholesale by design (SYNC_PROTOCOL.md §2a),
+so they are checked for carrying the local HP exactly, and counted
+in `stats.setOverwrites` when they overwrite a concurrent change —
+the documented exposure intent recording (roadmap item 2) could
+remove.
+
+Seeded RNG (mulberry32); deterministic by default (seeds 20261130,
+7, 99 in the suite case), `--seed N` overrides, and the seed is
+printed on failure. The suite case also runs the deterministic
+DM-damage-vs-roll mini-scenario in both models: the new model must
+end at HP 37 with the roll, and the OLD whole-character model must
+lose the damage (HP 44) — if the old model stops losing it, the
+demonstration is broken and the case fails.
+
+Standalone (also the form CI will run — plain `node`, no browser):
+
+```sh
+node tests/independent/convergence.js [--seed N] [--steps N]
+  [--browsers N] [--model current|old] [--target staging|local]
+  [--demo] [--verbose]
+```
+
+`--demo` runs only the mini-scenario in both models. `--model old`
+runs the full fuzz against the old whole-character model and exits 0
+only when it fails with the HP signature (the demonstration working).
+Op generation lives in `produceOps()` — THE SEAM for roadmap item 2:
+today it diffs adopted → local; when intent recording lands it will
+drain the browser's recorded intents instead, and the flush/retry/
+poll machinery and every assertion stay unchanged.
+
+Two test-only bugs the fuzzer itself found while being built (both
+fixed in the test code, not the product): the harness's
+server-drop-uid counter was module-level, so a replay cloud minted
+different uids from the live cloud — it is now per-cloud (seed 1);
+the HP check applied the delta formula to whole-HP sets, which win
+wholesale by design (seed 99).
+
 ## How a case passes
 
 A case passes only if the sheet's UI shows the expected roll and

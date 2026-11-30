@@ -698,11 +698,12 @@ function fakeWriteCounter() {
 /* Server-generated uids for the 0 HP drop entries adjustHp appends
    (SYNC_PROTOCOL §2): the client cannot know the outcome from stale
    HP, so the op produces the log entry — same shape as logRoll in
-   js/dice.js, newest-first, capped at 60. */
-function fakeLogCounter() {
-  fakeLogCounter.n = (fakeLogCounter.n || 0) + 1;
-  return 'l-fake-' + fakeLogCounter.n;
-}
+   js/dice.js, newest-first, capped at 60. The counter is PER CLOUD
+   (nextDropUid, created inside createFakeCloud and passed to
+   fakeAdjustHp): two clouds replaying the same op log must mint the
+   same uids, or a replay comparison would fail on the uid alone.
+   (Was module-level before the convergence fuzzer caught it —
+   seed 1, 30 Nov 2026.) */
 /* The updateCharacter field whitelist, mirroring api/party.js: the
    top-level fields the sheet mutates independently. hp is a set (a
    whole-object replacement, e.g. a max change or a long rest); hp
@@ -713,7 +714,7 @@ var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', '
 /* Relative HP change, mirroring dmPartyHp (js/combat.js) and
    api/party.js: temp HP absorbs first, current floors at 0, healing
    caps at max and clears death saves when current goes above 0. */
-function fakeAdjustHp(ch, delta) {
+function fakeAdjustHp(ch, delta, nextDropUid) {
   if (!ch.hp || typeof ch.hp !== 'object') ch.hp = { current: 0, max: 1, temp: 0 };
   var before = Math.max(0, +ch.hp.current || 0);
   var max = Math.max(1, +ch.hp.max || 1);
@@ -734,7 +735,7 @@ function fakeAdjustHp(ch, delta) {
          second one. (Same rule as api/party.js.) */
       var newest = ch.diceLog[0];
       if (!newest || newest.label !== ch.name + ' drops to 0 HP' || +newest.total !== 0) {
-        ch.diceLog.unshift({ uid: fakeLogCounter(), t: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), label: ch.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
+        ch.diceLog.unshift({ uid: nextDropUid(), t: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), label: ch.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
         if (ch.diceLog.length > 60) ch.diceLog.length = 60;
       }
     }
@@ -749,6 +750,9 @@ function createFakeCloud() {
   var etags = { party: null, combat: null, map: null, rolls: null };
   var etagCounter = 0;
   function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
+  /* Per-cloud server-drop uid counter (see fakeAdjustHp above). */
+  var dropSeq = 0;
+  function nextDropUid() { dropSeq++; return 'l-fake-' + dropSeq; }
   function etagOf(name) {
     if (!store[name]) return null;
     if (!etags[name]) etags[name] = nextEtag();
@@ -826,7 +830,7 @@ function createFakeCloud() {
         if (typeof op.delta !== 'number' || !isFinite(op.delta) || Math.floor(op.delta) !== op.delta || op.delta === 0) {
           var eA = new Error('adjustHp needs a non-zero integer delta'); eA.status = 400; eA.code = 'bad_op'; throw eA;
         }
-        fakeAdjustHp(ach, op.delta);
+        fakeAdjustHp(ach, op.delta, nextDropUid);
         return 'applied';
       }
       if (op.op === 'appendRoll') {

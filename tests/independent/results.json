@@ -1,10 +1,10 @@
 {
   "target": "staging",
   "source": "live (via fetch)",
-  "runAt": "2026-11-30T15:22:34.054Z",
+  "runAt": "2026-11-30T16:05:47.789Z",
   "summary": {
-    "total": 260,
-    "passed": 259,
+    "total": 261,
+    "passed": 260,
     "failed": 0,
     "gaps": 1,
     "errors": 0,
@@ -1656,7 +1656,7 @@
           "story.bonds": "Owes a debt to the crew of the Wavestrider.",
           "story.flaws": "Cannot resist a dare."
         },
-        "storedParty": "{\"characters\":[{\"id\":\"cmx3f16ly2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
+        "storedParty": "{\"characters\":[{\"id\":\"cmx3gkpgc2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
       }
     },
     {
@@ -1674,7 +1674,7 @@
           "story.flaws": "Cannot resist a dare",
           "notes": "Born in the north."
         },
-        "storedParty": "{\"characters\":[{\"id\":\"cmx3f16ox2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
+        "storedParty": "{\"characters\":[{\"id\":\"cmx3gkpjd2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
       }
     },
     {
@@ -1735,7 +1735,7 @@
         "state": {
           "notes": "Line one of the backstory, setting the scene in the wilds.\nLine two carries on, with the tribe and the long run.\nLine three brings in the green dragon and the burning castle.\nLine four follows the year tracking the dragon to the mountain.\nLine five hides the four missing years and the blue dragon.\nLine six ends with the bow, the flute and the single arrow."
         },
-        "storedParty": "{\"characters\":[{\"id\":\"cmx3f17bm2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
+        "storedParty": "{\"characters\":[{\"id\":\"cmx3gkq6j2\",\"name\":\"Test Hero\",\"player\":\"\",\"className\":\"Fighter\",\"level\":1,\"race\":\"Human\",\"background\":\"\",\"alignment\":\"\",\"xp\":0,\"abilities\":{\"str\":10,\"dex\":10,\"con\":10,\"int\":10,\""
       }
     },
     {
@@ -1778,7 +1778,7 @@
           "attacks.1.damageType": "Slashing",
           "inventory.0.name": "Moonsteel Blade"
         },
-        "storedHomebrew": "{\"weapons\":[{\"id\":\"hb-cmx3f17qc4\",\"name\":\"Moonsteel Blade\",\"kind\":\"Martial melee\",\"damage\":\"1d8\",\"type\":\"Slashing\",\"props\":\"Finesse\",\"weight\":3,\"cost\":\"100 gp\"}],\"armour\":[],\"gear\":[],\"spells\":[],\"fea"
+        "storedHomebrew": "{\"weapons\":[{\"id\":\"hb-cmx3gkqlk4\",\"name\":\"Moonsteel Blade\",\"kind\":\"Martial melee\",\"damage\":\"1d8\",\"type\":\"Slashing\",\"props\":\"Finesse\",\"weight\":3,\"cost\":\"100 gp\"}],\"armour\":[],\"gear\":[],\"spells\":[],\"fea"
       }
     },
     {
@@ -1793,7 +1793,7 @@
           "spells.0.level": 2,
           "spellSlots.2.used": 1
         },
-        "storedHomebrew": "{\"weapons\":[],\"armour\":[],\"gear\":[],\"spells\":[{\"id\":\"hb-cmx3f17vu4\",\"name\":\"Ember Burst\",\"level\":2,\"school\":\"Evocation\",\"description\":\"A burst of embers. 2d6 fire damage.\"}],\"feats\":[]}"
+        "storedHomebrew": "{\"weapons\":[],\"armour\":[],\"gear\":[],\"spells\":[{\"id\":\"hb-cmx3gkqrc4\",\"name\":\"Ember Burst\",\"level\":2,\"school\":\"Evocation\",\"description\":\"A burst of embers. 2d6 fire damage.\"}],\"feats\":[]}"
       }
     },
     {
@@ -1807,7 +1807,7 @@
           "inventory.0.name": "Rope of Climbing",
           "inventory.0.weight": 3
         },
-        "storedHomebrew": "{\"weapons\":[],\"armour\":[],\"gear\":[{\"id\":\"hb-cmx3f186w4\",\"name\":\"Rope of Climbing\",\"kind\":\"Gear\",\"weight\":3,\"cost\":\"25 gp\"}],\"spells\":[],\"feats\":[]}"
+        "storedHomebrew": "{\"weapons\":[],\"armour\":[],\"gear\":[{\"id\":\"hb-cmx3gkr2z4\",\"name\":\"Rope of Climbing\",\"kind\":\"Gear\",\"weight\":3,\"cost\":\"25 gp\"}],\"spells\":[],\"feats\":[]}"
       }
     },
     {
@@ -2256,8 +2256,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1bea4",
-              "charId": "cmx3f1bd22",
+              "id": "cmx3gkuas4",
+              "charId": "cmx3gku9i2",
               "name": "Test Fighter",
               "initiative": 15,
               "roll": 13,
@@ -2287,8 +2287,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1bhb4",
-              "charId": "cmx3f1bfy2",
+              "id": "cmx3gkudq4",
+              "charId": "cmx3gkucd2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2330,8 +2330,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1c038",
-              "charId": "cmx3f1bsa2",
+              "id": "cmx3gkuza8",
+              "charId": "cmx3gkupg2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2340,8 +2340,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1c309",
-              "charId": "cmx3f1bth4",
+              "id": "cmx3gkv289",
+              "charId": "cmx3gkurs4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2350,8 +2350,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1c5za",
-              "charId": "cmx3f1buq6",
+              "id": "cmx3gkv53a",
+              "charId": "cmx3gkuta6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2402,8 +2402,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1clu6",
-              "charId": "cmx3f1cgi2",
+              "id": "cmx3gkvlt6",
+              "charId": "cmx3gkvg52",
               "name": "Test Fighter",
               "initiative": 15,
               "roll": 13,
@@ -2432,8 +2432,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1cwo8",
-              "charId": "cmx3f1cot2",
+              "id": "cmx3gkvx28",
+              "charId": "cmx3gkvop2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2442,8 +2442,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1czf9",
-              "charId": "cmx3f1cq14",
+              "id": "cmx3gkw009",
+              "charId": "cmx3gkvq04",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2452,8 +2452,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1d28a",
-              "charId": "cmx3f1cr96",
+              "id": "cmx3gkw2xa",
+              "charId": "cmx3gkvrc6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2482,8 +2482,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1dev8",
-              "charId": "cmx3f1d6b2",
+              "id": "cmx3gkwgc8",
+              "charId": "cmx3gkw762",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2492,8 +2492,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1dhr9",
-              "charId": "cmx3f1d7k4",
+              "id": "cmx3gkwja9",
+              "charId": "cmx3gkw8f4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2502,8 +2502,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1dkwa",
-              "charId": "cmx3f1d8u6",
+              "id": "cmx3gkwmga",
+              "charId": "cmx3gkwa16",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2529,8 +2529,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1dzg7",
-              "charId": "cmx3f1dqr4",
+              "id": "cmx3gkx1k7",
+              "charId": "cmx3gkwsu4",
               "name": "Test Rogue",
               "initiative": 17,
               "roll": 13,
@@ -2539,8 +2539,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1dwf6",
-              "charId": "cmx3f1dph2",
+              "id": "cmx3gkwyd6",
+              "charId": "cmx3gkwr62",
               "name": "Test Fighter",
               "initiative": 17,
               "roll": 15,
@@ -2566,8 +2566,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1ebu8",
-              "charId": "cmx3f1e3o2",
+              "id": "cmx3gkxd18",
+              "charId": "cmx3gkx4g2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2576,8 +2576,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1een9",
-              "charId": "cmx3f1e514",
+              "id": "cmx3gkxfy9",
+              "charId": "cmx3gkx5s4",
               "name": "Test Warlock",
               "initiative": 20,
               "roll": 19,
@@ -2586,8 +2586,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1ei8a",
-              "charId": "cmx3f1e6g6",
+              "id": "cmx3gkxiva",
+              "charId": "cmx3gkx7c6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2613,8 +2613,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1esv8",
-              "charId": "cmx3f1emh2",
+              "id": "cmx3gkxui8",
+              "charId": "cmx3gkxnj2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2623,7 +2623,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1f08b",
+              "id": "cmx3gky1tb",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -2638,8 +2638,8 @@
               "ac": 15
             },
             {
-              "id": "cmx3f1evo9",
-              "charId": "cmx3f1enq4",
+              "id": "cmx3gkxxe9",
+              "charId": "cmx3gkxou4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2648,8 +2648,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1eyta",
-              "charId": "cmx3f1eoz6",
+              "id": "cmx3gky0da",
+              "charId": "cmx3gkxq36",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2745,8 +2745,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1fvv8",
-              "charId": "cmx3f1fnw2",
+              "id": "cmx3gkzfc8",
+              "charId": "cmx3gkywa2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2755,8 +2755,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1fyo9",
-              "charId": "cmx3f1fp44",
+              "id": "cmx3gkzia9",
+              "charId": "cmx3gkz5l4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2765,8 +2765,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1g1ga",
-              "charId": "cmx3f1fqf6",
+              "id": "cmx3gkzl7a",
+              "charId": "cmx3gkz8h6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2895,8 +2895,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1ic88",
-              "charId": "cmx3f1i5m2",
+              "id": "cmx3gl1t08",
+              "charId": "cmx3gl1m32",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2905,7 +2905,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1ik4b",
+              "id": "cmx3gl20hb",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -2920,8 +2920,8 @@
               "ac": 15
             },
             {
-              "id": "cmx3f1if79",
-              "charId": "cmx3f1i6v4",
+              "id": "cmx3gl1vz9",
+              "charId": "cmx3gl1ng4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -2930,8 +2930,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1iima",
-              "charId": "cmx3f1i866",
+              "id": "cmx3gl1z0a",
+              "charId": "cmx3gl1or6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -2957,8 +2957,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1ir38",
-              "charId": "cmx3f1ils2",
+              "id": "cmx3gl27b8",
+              "charId": "cmx3gl2202",
               "name": "Test Fighter",
               "initiative": 17,
               "roll": 15,
@@ -2989,8 +2989,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1iy68",
-              "charId": "cmx3f1irj2",
+              "id": "cmx3gl2ee8",
+              "charId": "cmx3gl27l2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -2999,7 +2999,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1j5bb",
+              "id": "cmx3gl2mob",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3014,8 +3014,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1j0z9",
-              "charId": "cmx3f1isq4",
+              "id": "cmx3gl2i89",
+              "charId": "cmx3gl28w4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3024,8 +3024,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1j3xa",
-              "charId": "cmx3f1iu56",
+              "id": "cmx3gl2l7a",
+              "charId": "cmx3gl2a96",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3075,8 +3075,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1k648",
-              "charId": "cmx3f1jz72",
+              "id": "cmx3gl3pr8",
+              "charId": "cmx3gl3is2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3085,7 +3085,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1kd9b",
+              "id": "cmx3gl3xib",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3100,8 +3100,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1k8z9",
-              "charId": "cmx3f1k0g4",
+              "id": "cmx3gl3sr9",
+              "charId": "cmx3gl3k24",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3110,8 +3110,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1kbua",
-              "charId": "cmx3f1k236",
+              "id": "cmx3gl3vua",
+              "charId": "cmx3gl3le6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3137,8 +3137,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1kk88",
-              "charId": "cmx3f1kdo2",
+              "id": "cmx3gl46c8",
+              "charId": "cmx3gl3y12",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3147,7 +3147,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1krib",
+              "id": "cmx3gl4dub",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3162,8 +3162,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1kn99",
-              "charId": "cmx3f1kex4",
+              "id": "cmx3gl4999",
+              "charId": "cmx3gl3zc4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3172,8 +3172,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1kq4a",
-              "charId": "cmx3f1kg86",
+              "id": "cmx3gl4c6a",
+              "charId": "cmx3gl40o6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3199,8 +3199,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1kzm8",
-              "charId": "cmx3f1kt72",
+              "id": "cmx3gl4m78",
+              "charId": "cmx3gl4fk2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3209,7 +3209,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1l6zb",
+              "id": "cmx3gl4u1b",
               "charId": null,
               "name": "Goblin",
               "initiative": 14,
@@ -3224,8 +3224,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1l2q9",
-              "charId": "cmx3f1kug4",
+              "id": "cmx3gl4p79",
+              "charId": "cmx3gl4gt4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3234,8 +3234,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1l5ka",
-              "charId": "cmx3f1kvp6",
+              "id": "cmx3gl4ska",
+              "charId": "cmx3gl4i36",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3261,8 +3261,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1lcp6",
-              "charId": "cmx3f1l7b2",
+              "id": "cmx3gl5046",
+              "charId": "cmx3gl4ud2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3271,7 +3271,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1lgz8",
+              "id": "cmx3gl54i8",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3286,8 +3286,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1lfj7",
-              "charId": "cmx3f1l8l4",
+              "id": "cmx3gl5327",
+              "charId": "cmx3gl4vn4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3337,8 +3337,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1mcx9",
-              "charId": "cmx3f1m4y4",
+              "id": "cmx3gl6339",
+              "charId": "cmx3gl5ui4",
               "name": "Test Warlock",
               "initiative": 16,
               "roll": 15,
@@ -3347,8 +3347,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1mfsa",
-              "charId": "cmx3f1m676",
+              "id": "cmx3gl661a",
+              "charId": "cmx3gl5vu6",
               "name": "Test Rogue",
               "initiative": 13,
               "roll": 9,
@@ -3357,8 +3357,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1ma48",
-              "charId": "cmx3f1m3q2",
+              "id": "cmx3gl6018",
+              "charId": "cmx3gl5sp2",
               "name": "Test Fighter",
               "initiative": 12,
               "roll": 10,
@@ -3367,7 +3367,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1mh7b",
+              "id": "cmx3gl67hb",
               "charId": null,
               "name": "Goblin",
               "initiative": 6,
@@ -3399,8 +3399,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1mpa8",
-              "charId": "cmx3f1mix2",
+              "id": "cmx3gl6g98",
+              "charId": "cmx3gl69f2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3409,7 +3409,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1mwkb",
+              "id": "cmx3gl6nmb",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3424,8 +3424,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1ms49",
-              "charId": "cmx3f1mk34",
+              "id": "cmx3gl6j69",
+              "charId": "cmx3gl6ar4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3434,8 +3434,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1mv6a",
-              "charId": "cmx3f1mld6",
+              "id": "cmx3gl6m5a",
+              "charId": "cmx3gl6c26",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3461,8 +3461,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1n7g8",
-              "charId": "cmx3f1mzn2",
+              "id": "cmx3gl6z98",
+              "charId": "cmx3gl6r12",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3471,8 +3471,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1na99",
-              "charId": "cmx3f1n0w4",
+              "id": "cmx3gl72a9",
+              "charId": "cmx3gl6sd4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3481,8 +3481,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1nd3a",
-              "charId": "cmx3f1n256",
+              "id": "cmx3gl757a",
+              "charId": "cmx3gl6to6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3508,8 +3508,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1nq78",
-              "charId": "cmx3f1nhk2",
+              "id": "cmx3gl7hm8",
+              "charId": "cmx3gl79n2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3518,8 +3518,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1nt19",
-              "charId": "cmx3f1njb4",
+              "id": "cmx3gl7kk9",
+              "charId": "cmx3gl7aw4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3528,8 +3528,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1nw5a",
-              "charId": "cmx3f1nkp6",
+              "id": "cmx3gl7nha",
+              "charId": "cmx3gl7c66",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3555,8 +3555,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1o7f8",
-              "charId": "cmx3f1o112",
+              "id": "cmx3gl7zh8",
+              "charId": "cmx3gl7sc2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3565,8 +3565,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1oae9",
-              "charId": "cmx3f1o294",
+              "id": "cmx3gl82h9",
+              "charId": "cmx3gl7tl4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3575,8 +3575,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1odma",
-              "charId": "cmx3f1o3i6",
+              "id": "cmx3gl85sa",
+              "charId": "cmx3gl7uv6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3602,8 +3602,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1on98",
-              "charId": "cmx3f1ogn2",
+              "id": "cmx3gl8fh8",
+              "charId": "cmx3gl88u2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3612,8 +3612,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1oq69",
-              "charId": "cmx3f1ohy4",
+              "id": "cmx3gl8if9",
+              "charId": "cmx3gl8a24",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3622,8 +3622,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1ot3a",
-              "charId": "cmx3f1oja6",
+              "id": "cmx3gl8lna",
+              "charId": "cmx3gl8bd6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3649,8 +3649,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1p4c8",
-              "charId": "cmx3f1ow62",
+              "id": "cmx3gl8x98",
+              "charId": "cmx3gl8ow2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3659,7 +3659,7 @@
               "manual": false
             },
             {
-              "id": "cmx3f1pbdb",
+              "id": "cmx3gl94fb",
               "charId": null,
               "name": "Goblin",
               "initiative": 15,
@@ -3674,8 +3674,8 @@
               "ac": null
             },
             {
-              "id": "cmx3f1p779",
-              "charId": "cmx3f1oxg4",
+              "id": "cmx3gl9059",
+              "charId": "cmx3gl8q54",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3684,8 +3684,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1p9ya",
-              "charId": "cmx3f1oyq6",
+              "id": "cmx3gl930a",
+              "charId": "cmx3gl8rf6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -3714,8 +3714,8 @@
         "combat": {
           "entries": [
             {
-              "id": "cmx3f1pld8",
-              "charId": "cmx3f1pd92",
+              "id": "cmx3gl9eq8",
+              "charId": "cmx3gl96d2",
               "name": "Test Fighter",
               "initiative": 20,
               "roll": 18,
@@ -3724,8 +3724,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1po99",
-              "charId": "cmx3f1peg4",
+              "id": "cmx3gl9hn9",
+              "charId": "cmx3gl97n4",
               "name": "Test Warlock",
               "initiative": 13,
               "roll": 12,
@@ -3734,8 +3734,8 @@
               "manual": false
             },
             {
-              "id": "cmx3f1pr3a",
-              "charId": "cmx3f1pfz6",
+              "id": "cmx3gl9kja",
+              "charId": "cmx3gl98z6",
               "name": "Test Rogue",
               "initiative": 11,
               "roll": 7,
@@ -4627,6 +4627,20 @@
           "statuses": "200,409",
           "serverRev": 1,
           "characters": 1
+        }
+      }
+    },
+    {
+      "id": "sync-convergence-fuzz",
+      "group": "sync",
+      "name": "Convergence fuzz (roadmap item 1): three simulated browsers make random edits with random timings (150 steps each, seeds 20261130/7/99) — all must converge with no edit lost; the DM-damage-vs-roll mini-scenario must pass in the new model and lose the damage in the old whole-character model",
+      "status": "PASS",
+      "failures": [],
+      "actual": {
+        "syncState": {
+          "runs": 3,
+          "failures": 0,
+          "oldModelLostDamage": true
         }
       }
     },

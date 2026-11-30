@@ -37,6 +37,7 @@ const path = require('path');
 const rules = require('./rules.js');
 const { CASES } = require('./cases.js');
 const harness = require('./harness.js');
+const convergence = require('./convergence.js');
 
 const OUT_DIR = __dirname;
 const args = process.argv.slice(2);
@@ -2546,6 +2547,25 @@ async function syncFieldFirstWriteRace(ctx) {
   };
 }
 
+// Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
+// browsers make random edits with random timings against the fake
+// cloud, then all must converge with no edit lost. Runs three seeded
+// runs (20261130, 7, 99 — deterministic) plus the deterministic
+// DM-damage-vs-roll mini-scenario in both models; the old model must
+// lose the damage, or the demonstration is broken. See
+// tests/independent/convergence.js for the assertions and the seam
+// where intent recording (roadmap item 2) will plug in.
+async function syncConvergenceFuzz(ctx) {
+  var result = await convergence.runConvergence({ code: ctx.code });
+  ctx.actual.runs = result.stats.runs;
+  ctx.actual.failures = result.failures.length;
+  ctx.actual.oldModelLostDamage = result.oldModelLostDamage;
+  ctx.actual.setOverwrites = result.stats.setOverwrites || 0;
+  if (!result.pass) {
+    ctx.fail('convergence fuzz failed (seed ' + result.seed + '): ' + JSON.stringify(result.failures.slice(0, 3)));
+  }
+}
+
 var SYNC_SCENARIOS = {
   'sync-r1': syncR1,
   'sync-r2': syncR2,
@@ -2573,6 +2593,7 @@ var SYNC_SCENARIOS = {
   'sync-field-updatecharacter-clash': syncFieldUpdateCharacterClash,
   'sync-field-ifmatch-cas': syncFieldIfmatchCas,
   'sync-field-first-write-race': syncFieldFirstWriteRace,
+  'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 
 async function runSyncCase(code, c) {
