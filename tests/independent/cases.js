@@ -1682,6 +1682,10 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-field-ifmatch-cas' },
     expected: { syncState: { statuses: '200,409', serverRev: 2, serverHp: 37 } } },
+  { id: 'sync-field-first-write-race', group: 'sync', name: 'First-write race: two writers POST baseRev 0 against an empty party store — exactly one gets 200 and one gets 409, and only the winner\'s character lands',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-first-write-race' },
+    expected: { syncState: { statuses: '200,409', serverRev: 1, characters: 1 } } },
 
   // Session-only "Last roll" and shared-log rendering (30 Nov 2026
   // fixes). The local cases run against the stub fetch; the shared-log

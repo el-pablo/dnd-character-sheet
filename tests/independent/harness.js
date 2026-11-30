@@ -635,11 +635,23 @@ function createSheet(code, opts) {
 // per accepted write — the concurrent-write tiebreaker), 409 on a
 // baseRev mismatch (with the current document), 409 stale_client for
 // a whole-document POST, tombstones for deletes, first-claim-wins
-// for tokens, uid dedupe for roll appends. Deep copies both ways, so
-// the two sheets in a two-browser case can only meet through this
-// store, never through a shared object reference. Nothing here
-// replicates the server's sanitising — that is the api/*.js routes'
-// job, tested at the API level.
+// for tokens, uid dedupe for roll appends.
+// ETags (SYNC_PROTOCOL.md §5): every stored document carries an ETag,
+// fresh per accepted write, tracked alongside the store (never inside
+// the document JSON — the client never sees it). A POST captures its
+// read (document + ETag) when it ARRIVES, then commits through a
+// conditional put after any delay: ifMatch the captured ETag, or a
+// create-only put when the store was empty at arrival. A stale ETag
+// (another writer landed in between) or an already-created key is a
+// 409 conflict with the current document — the same decision the
+// real server's Blob ifMatch / allowOverwrite:false put makes.
+// A doc seeded directly into the store (cloudSeed) gets its ETag
+// lazily on first access, so a seeded doc is never mistaken for a
+// first write. Deep copies both ways, so the two sheets in a
+// two-browser case can only meet through this store, never through a
+// shared object reference. Nothing here replicates the server's
+// sanitising — that is the api/*.js routes' job, tested at the API
+// level.
 // The store is inspectable (fc.store.map etc.) so a case can assert
 // what the "server" holds independently of what either browser thinks.
 // fc.calls counts GETs per document (versions reads included, under
@@ -731,6 +743,17 @@ function fakeAdjustHp(ch, delta) {
 }
 function createFakeCloud() {
   var store = { party: null, combat: null, map: null, rolls: null };
+  /* ETags, one per store (null = no document stored yet). Assigned
+     lazily: a doc seeded directly into the store gets its ETag on
+     first access, so seeding never looks like a first write. */
+  var etags = { party: null, combat: null, map: null, rolls: null };
+  var etagCounter = 0;
+  function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
+  function etagOf(name) {
+    if (!store[name]) return null;
+    if (!etags[name]) etags[name] = nextEtag();
+    return etags[name];
+  }
   var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0 };
   var posts = { party: 0, combat: 0, map: 0, rolls: 0 };
   /* Test-only fault injection (sync-protocol cases). One-shot delays
@@ -1030,30 +1053,38 @@ function createFakeCloud() {
         var bodyText = (opts && opts.body) || '{}';
         var pd = postDelays[name];
         if (pd) delete postDelays[name];
-        /* The whole POST is processed by processPost, either now or
-           when a one-shot delay expires — the baseRev check runs
-           against the server state at landing time. */
+        /* The read happens when the POST ARRIVES, like the real
+           server reading at request time: the document and its ETag
+           are captured now, and the conditional commit below runs
+           when the POST is processed (immediately, or when a
+           one-shot delay expires). A writer whose delay spans
+           another writer's landing put therefore commits against a
+           stale ETag and 409s — it does not silently overwrite. */
+        var readDoc = getDoc(name);
+        var readEtag = etagOf(name);
+        function conflictResp() {
+          var live = getDoc(name);
+          live.ok = false; live.error = 'conflict';
+          return jsonResp(409, live);
+        }
         var parsed;
         function processPost() {
           try { parsed = JSON.parse(bodyText); } catch (e) {
             return jsonResp(400, { error: 'invalid_json' });
           }
-          var cur = normStored(name) || emptyFor(name);
           if (!Array.isArray(parsed.ops)) {
             /* Whole-document POST from an old client: fail closed. */
-            var stale = JSON.parse(JSON.stringify(cur));
+            var stale = getDoc(name);
             stale.ok = false; stale.error = 'stale_client';
             return jsonResp(409, stale);
           }
-          if (parsed.baseRev !== cur.serverRev) {
-            var conf = JSON.parse(JSON.stringify(cur));
-            conf.ok = false; conf.error = 'conflict';
-            return jsonResp(409, conf);
+          if (parsed.baseRev !== readDoc.serverRev) {
+            return conflictResp();
           }
           var applied = [], rejected = [];
           for (var i = 0; i < parsed.ops.length; i++) {
             var r;
-            try { r = applyOp(name, cur, parsed.ops[i]); } catch (e) {
+            try { r = applyOp(name, readDoc, parsed.ops[i]); } catch (e) {
               if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || '') });
               throw e;
             }
@@ -1069,13 +1100,24 @@ function createFakeCloud() {
             }
           }
           if (applied.length) {
-            cur.serverRev = cur.serverRev + 1;
-            cur.writeId = fakeWriteCounter();
-            cur.rev = cur.serverRev;
-            cur.updatedAt = new Date().toISOString();
-            store[name] = cur;
+            /* Conditional commit (the ifMatch / allowOverwrite:false
+               put): the captured ETag must still be current, or —
+               for a first write — the key must still be absent.
+               Anything else is a lost race: 409 with the live doc,
+               and the applied ops are discarded with the copy. */
+            if (readEtag === null) {
+              if (etagOf(name) !== null) return conflictResp();
+            } else if (etagOf(name) !== readEtag) {
+              return conflictResp();
+            }
+            readDoc.serverRev = readDoc.serverRev + 1;
+            readDoc.writeId = fakeWriteCounter();
+            readDoc.rev = readDoc.serverRev;
+            readDoc.updatedAt = new Date().toISOString();
+            store[name] = readDoc;
+            etags[name] = nextEtag();
           }
-          var out = JSON.parse(JSON.stringify(cur));
+          var out = getDoc(name);
           out.ok = true; out.applied = applied; out.rejected = rejected;
           return jsonResp(200, out);
         }

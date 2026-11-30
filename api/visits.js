@@ -49,7 +49,8 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const doc = sanitise(await lib.readJsonBlob(KEY));
+      const r = await lib.readJsonBlob(KEY);
+      const doc = sanitise(r ? r.doc : null);
       return res.status(200).json({
         count: doc.visitors.length,
         visitors: doc.visitors.map(function (v) {
@@ -69,27 +70,56 @@ module.exports = async (req, res) => {
       if (!body || typeof body.visitorId !== 'string' || !ID_RE.test(body.visitorId)) {
         return res.status(400).json({ error: 'expected { visitorId }' });
       }
-      const doc = sanitise(await lib.readJsonBlob(KEY));
       const now = new Date().toISOString();
-      if (body.remove === true) {
-        doc.visitors = doc.visitors.filter(function (v) { return v.id !== body.visitorId; });
-      } else {
-        let entry = null;
-        doc.visitors.forEach(function (v) { if (v.id === body.visitorId) entry = v; });
-        if (!entry) {
-          entry = { id: body.visitorId, firstSeen: now, lastSeen: now };
-          doc.visitors.push(entry);
-          // Cap: drop the oldest firstSeen first.
-          if (doc.visitors.length > MAX_VISITORS) {
-            doc.visitors.sort(function (a, b) { return String(a.firstSeen || '').localeCompare(String(b.firstSeen || '')); });
-            doc.visitors = doc.visitors.slice(doc.visitors.length - MAX_VISITORS);
-          }
+      /* Upsert against the ETag of the read, like the ops stores:
+         a lost race re-reads and retries once; a second loss is
+         swallowed (a dropped visitor increment is acceptable for
+         analytics) and the count from the last read is returned.
+         Other failures still propagate as today. */
+      var payload = null;
+      var saved = false;
+      for (var attempt = 0; attempt < 2 && !saved; attempt++) {
+        var r = await lib.readJsonBlob(KEY);
+        var doc = sanitise(r ? r.doc : null);
+        if (body.remove === true) {
+          doc.visitors = doc.visitors.filter(function (v) { return v.id !== body.visitorId; });
         } else {
-          entry.lastSeen = now;
+          let entry = null;
+          doc.visitors.forEach(function (v) { if (v.id === body.visitorId) entry = v; });
+          if (!entry) {
+            entry = { id: body.visitorId, firstSeen: now, lastSeen: now };
+            doc.visitors.push(entry);
+            // Cap: drop the oldest firstSeen first.
+            if (doc.visitors.length > MAX_VISITORS) {
+              doc.visitors.sort(function (a, b) { return String(a.firstSeen || '').localeCompare(String(b.firstSeen || '')); });
+              doc.visitors = doc.visitors.slice(doc.visitors.length - MAX_VISITORS);
+            }
+          } else {
+            entry.lastSeen = now;
+          }
+        }
+        payload = { visitors: doc.visitors, updatedAt: now };
+        try {
+          if (r && r.etag) await lib.putJson(KEY, payload, { ifMatch: r.etag });
+          else await lib.putJson(KEY, payload, { firstWrite: true });
+          saved = true;
+        } catch (e) {
+          if (!lib.isPreconditionError(e)) {
+            if (!r || !r.etag) {
+              /* A first-write put failed and the SDK cannot say
+                 whether the key appeared (see lib/blob-store.js):
+                 re-read — key present means a racing first write,
+                 retry against it; key still absent is a real
+                 failure, rethrow. */
+              var again = await lib.readJsonBlob(KEY);
+              if (again && again.etag) continue;
+            }
+            throw e;
+          }
+          /* Precondition failure: another visitor landed first —
+             loop and retry against the fresh read. */
         }
       }
-      const payload = { visitors: doc.visitors, updatedAt: now };
-      await lib.putJson(KEY, payload);
       return res.status(200).json({ ok: true, count: payload.visitors.length, removed: body.remove === true, updatedAt: now, blobConfigured: info.blobConfigured });
     }
 

@@ -32,7 +32,8 @@
      clearDiceLog {id} — empties that character's dice log (the Clear
        log button).
    Writes are conditional (ops.commitOps): read → baseRev check →
-   apply → re-read check → put → verify, 409 if the rev moved.
+   apply → put with the read ETag as ifMatch (or a create-only put
+   for the first write) → 409 when the ETag moved.
    Data lives in the team's private Vercel Blob store (dnd-party).
    Blob plumbing (CORS, credential check, the web-stream reader, body
    parsing, error mapping) lives in lib/blob-store.js and is shared with
@@ -231,10 +232,11 @@ function applyOp(doc, op) {
 }
 
 async function readPartyDoc() {
-  var doc = (await lib.readJsonBlob(KEY)) || emptyParty();
+  var r = await lib.readJsonBlob(KEY);
+  var doc = (r && r.doc) || emptyParty();
   if (!Array.isArray(doc.characters)) doc.characters = [];
   if (!Array.isArray(doc.deletedCharacters)) doc.deletedCharacters = [];
-  return doc;
+  return { doc: doc, etag: r ? r.etag : null };
 }
 
 module.exports = async (req, res) => {
@@ -245,7 +247,8 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const party = await lib.readJsonBlob(KEY);
+      const r = await lib.readJsonBlob(KEY);
+      const party = r ? r.doc : null;
       if (!party) {
         return res.status(200).json(Object.assign(emptyParty(), { rev: 0, blobConfigured: info.blobConfigured, diag: info.diag }));
       }
@@ -268,7 +271,8 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var cur0 = (await lib.readJsonBlob(KEY)) || emptyParty();
+          var r0 = await lib.readJsonBlob(KEY);
+          var cur0 = (r0 && r0.doc) || emptyParty();
           return ops.conflictDoc(res, cur0, 'stale_client');
         }
         return res.status(parsed.status || 400).json({ error: parsed.error });

@@ -11,8 +11,16 @@
 const assert = require('node:assert');
 const path = require('node:path');
 
-// In-memory fake Blob store, keyed by pathname.
+// In-memory fake Blob store, keyed by pathname: { body, etag }.
+// Models the @vercel/blob v2 conditional-write semantics the server
+// now relies on (SYNC_PROTOCOL.md §5): every stored blob carries an
+// ETag, fresh per put; a put with a stale ifMatch throws
+// BlobPreconditionFailedError; a put with allowOverwrite:false on an
+// existing key throws BlobUnknownError — the real SDK's lossy mapping
+// of the API's `already_exists` code.
 const store = new Map();
+let etagCounter = 0;
+function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
 
 function webStreamOf(text) {
   // Response.body is a web ReadableStream — the same shape undici's fetch
@@ -22,20 +30,38 @@ function webStreamOf(text) {
 
 const blobPath = require.resolve('@vercel/blob');
 const fakeBlob = {
-  put: async (key, body) => {
-    store.set(key, typeof body === 'string' ? body : String(body));
-    return { url: 'https://example.blob/' + key, pathname: key };
+  put: async (key, body, options) => {
+    var opts = options || {};
+    if (opts.ifMatch !== undefined) {
+      var cur = store.get(key);
+      if (!cur || cur.etag !== opts.ifMatch) {
+        var e1 = new Error('Vercel Blob: Precondition failed: ETag mismatch.');
+        e1.name = 'BlobPreconditionFailedError';
+        throw e1;
+      }
+    } else if (opts.allowOverwrite === false) {
+      if (store.has(key)) {
+        var e2 = new Error('Vercel Blob: Unknown error, please visit https://vercel.com/help.');
+        e2.name = 'BlobUnknownError';
+        throw e2;
+      }
+    }
+    var etag = nextEtag();
+    store.set(key, { body: typeof body === 'string' ? body : String(body), etag: etag });
+    return { url: 'https://example.blob/' + key, pathname: key, etag: etag };
   },
   get: async (key, options) => {
     assert.strictEqual(options && options.access, 'private', 'get must use private access');
     assert.strictEqual(options && options.useCache, false, 'get must bypass the cache');
     if (!store.has(key)) return null; // SDK v2 returns null on 404
+    var rec = store.get(key);
     return {
       statusCode: 200,
-      stream: webStreamOf(store.get(key)),
+      stream: webStreamOf(rec.body),
       headers: new Headers({ 'content-type': 'application/json' }),
       // Metadata only — no .text() method, exactly like the real SDK.
-      blob: { url: 'https://example.blob/' + key, pathname: key, size: store.get(key).length, contentType: 'application/json' }
+      /* get() serves the etag WEAK (W/...) — see party-api-test.js. */
+      blob: { url: 'https://example.blob/' + key, pathname: key, size: rec.body.length, contentType: 'application/json', etag: 'W/' + rec.etag }
     };
   }
 };

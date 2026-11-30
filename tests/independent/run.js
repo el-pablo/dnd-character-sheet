@@ -2524,6 +2524,28 @@ async function syncFieldIfmatchCas(ctx) {
   };
 }
 
+// Racing first writes: two writers POST baseRev 0 against an EMPTY
+// party store. A's create-only put is held in flight; B's lands
+// first and creates the key. A's put must then 409 as a conflict
+// (not 500, and not a silent overwrite) — the server re-reads after
+// the already-exists failure to tell the race from a real failure.
+async function syncFieldFirstWriteRace(ctx) {
+  var fc = ctx.fc;
+  var firstA = { id: 'ch-first-a', name: 'First A', level: 5, race: 'Human', className: 'Fighter', hp: { current: 44, max: 44, temp: 0 }, ac: 16, deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false, diceLog: [] };
+  var firstB = { id: 'ch-first-b', name: 'First B', level: 5, race: 'Tiefling', className: 'Warlock', hp: { current: 32, max: 38, temp: 5 }, ac: 12, deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false, diceLog: [] };
+  fc.delayNextPost('party', 150);
+  var pA = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: firstA }] }) });
+  var pB = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: firstB }] }) });
+  var res = await Promise.all([pA, pB]);
+  var statuses = [res[0].status, res[1].status].sort().join(',');
+  var doc = fc.store.party;
+  ctx.actual = {
+    statuses: statuses,
+    serverRev: doc ? doc.serverRev : 0,
+    characters: doc ? doc.characters.length : 0,
+  };
+}
+
 var SYNC_SCENARIOS = {
   'sync-r1': syncR1,
   'sync-r2': syncR2,
@@ -2550,6 +2572,7 @@ var SYNC_SCENARIOS = {
   'sync-field-appendroll-dedupe': syncFieldAppendRollDedupe,
   'sync-field-updatecharacter-clash': syncFieldUpdateCharacterClash,
   'sync-field-ifmatch-cas': syncFieldIfmatchCas,
+  'sync-field-first-write-race': syncFieldFirstWriteRace,
 };
 
 async function runSyncCase(code, c) {

@@ -35,11 +35,13 @@ module.exports = async (req, res) => {
     for (var i = 0; i < ops.STORE_KEYS.length; i++) {
       var key = ops.STORE_KEYS[i];
       var doc = null;
-      try { doc = await lib.readJsonBlob(DOC_KEYS[key]); } catch (e) { doc = null; }
+      try { var rr = await lib.readJsonBlob(DOC_KEYS[key]); doc = rr ? rr.doc : null; } catch (e) { doc = null; }
       derived[key] = { rev: ops.serverRevOf(doc), writeId: (doc && doc.writeId) || null };
     }
-    /* Best-effort: seed the file so the next tick takes the fast path. */
-    try { await lib.putJson(ops.VERSIONS_KEY, derived); } catch (e) {}
+    /* Best-effort: seed the file so the next tick takes the fast path.
+       Create-only: if another writer seeded it first, the throw is
+       swallowed like any other seed failure. */
+    try { await lib.putJson(ops.VERSIONS_KEY, derived, { firstWrite: true }); } catch (e) {}
     return res.status(200).json(Object.assign(derived, { blobConfigured: info.blobConfigured, diag: info.diag }));
   } catch (e) {
     return lib.sendError(res, e, info);

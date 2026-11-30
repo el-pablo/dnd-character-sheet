@@ -410,12 +410,13 @@ function applyOp(doc, op) {
    sanitised shape, but the server's own version fields kept (sanitizeMap
    must never clobber them). */
 async function readMapDoc() {
-  var storedDoc = await lib.readJsonBlob(KEY);
+  var r = await lib.readJsonBlob(KEY);
+  var storedDoc = (r && r.doc) || null;
   var doc = sanitizeMap(storedDoc || emptyMap());
   doc.serverRev = ops.serverRevOf(storedDoc);
   doc.writeId = (storedDoc && storedDoc.writeId) || null;
   doc.updatedAt = (storedDoc && storedDoc.updatedAt) || null;
-  return doc;
+  return { doc: doc, etag: r ? r.etag : null };
 }
 
 module.exports = async (req, res) => {
@@ -426,7 +427,8 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const stored = await lib.readJsonBlob(KEY);
+      const r = await lib.readJsonBlob(KEY);
+      const stored = r ? r.doc : null;
       if (!stored) {
         return res.status(200).json(Object.assign(emptyMap(), { blobConfigured: info.blobConfigured, diag: info.diag }));
       }
@@ -443,7 +445,8 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var cur0 = (await lib.readJsonBlob(KEY)) || emptyMap();
+          var r0 = await lib.readJsonBlob(KEY);
+          var cur0 = (r0 && r0.doc) || emptyMap();
           var clean0 = sanitizeMap(cur0);
           clean0.serverRev = ops.serverRevOf(cur0);
           clean0.writeId = cur0.writeId || null;

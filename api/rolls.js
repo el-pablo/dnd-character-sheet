@@ -122,9 +122,10 @@ function applyOp(doc, op) {
 }
 
 async function readRollsDoc() {
-  var doc = (await lib.readJsonBlob(KEY)) || emptyRolls();
+  var r = await lib.readJsonBlob(KEY);
+  var doc = (r && r.doc) || emptyRolls();
   if (!Array.isArray(doc.entries)) doc.entries = [];
-  return doc;
+  return { doc: doc, etag: r ? r.etag : null };
 }
 
 module.exports = async (req, res) => {
@@ -135,7 +136,8 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const doc = await lib.readJsonBlob(KEY);
+      const r = await lib.readJsonBlob(KEY);
+      const doc = r ? r.doc : null;
       if (!doc) {
         return res.status(200).json(Object.assign(emptyRolls(), { rev: 0, blobConfigured: info.blobConfigured, diag: info.diag }));
       }
@@ -154,7 +156,8 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var cur0 = (await lib.readJsonBlob(KEY)) || emptyRolls();
+          var r0 = await lib.readJsonBlob(KEY);
+          var cur0 = (r0 && r0.doc) || emptyRolls();
           return ops.conflictDoc(res, cur0, 'stale_client');
         }
         return res.status(parsed.status || 400).json({ error: parsed.error });

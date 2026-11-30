@@ -3,7 +3,11 @@
 Built 29 Nov 2026. Supersedes the whole-document POST protocol.
 Amended 30 Nov 2026: field-level party sync (adjustHp /
 appendRoll / updateCharacter / clearDiceLog, §2) and the conditional
-write / CAS fix (§5). Source of truth for the client
+write / CAS fix (§5). Amended 30 Nov 2026 (2nd): Blob-native
+ETag/ifMatch conditional writes — the §5 residual window is CLOSED,
+the pre-write re-read and read-back verify are removed, first writes
+are create-only (allowOverwrite:false), and writeVersions uses the
+same conditional put. Source of truth for the client
 (`js/cloud.js`, `js/map-sync.js`, `js/rolls.js`, `js/sync-diff.js`)
 and the server (`api/party.js`, `api/combat.js`, `api/map.js`,
 `api/rolls.js`, `api/versions.js`, `lib/ops-store.js`). Staging only;
@@ -53,8 +57,15 @@ The server:
    still apply.
 4. Applies the ops to its own copy, in order. If at least one op
    applied: `serverRev += 1`, new `writeId`, `updatedAt = now`,
-   persist the document, update `versions.json` (CAS loop, §5).
-   If nothing applied: no bump, return the current document.
+   persist the document with a CONDITIONAL put — the ETag from the
+   read in step 1 as `ifMatch` (or a create-only put,
+   `allowOverwrite:false`, when the document did not exist at read
+   time) — then update `versions.json` (conditional put, §5). The
+   store itself refuses the put when the blob moved since the read
+   (`BlobPreconditionFailedError` → 409 `conflict` with the current
+   document), so a writer held open across another writer's whole
+   transaction cannot silently overwrite. If nothing applied: no
+   bump, return the current document.
 5. Returns the NEW document: `{ok:true, serverRev, writeId,
    updatedAt, ...doc, applied:[...], rejected:[...]}`. The client
    adopts exactly what the server returns.
@@ -299,29 +310,68 @@ silently lost.
 
 That detection used to be the ONLY defence. Since 30 Nov 2026 the
 write itself is conditional (`lib/ops-store.js` `commitOps`, shared
-by all four stores): read → check the stored serverRev still equals
-baseRev → apply the ops → re-read and check again immediately
-before the put → put → verify by re-reading (rev AND writeId must
-be ours) → write `versions.json`. On a rev mismatch the writer gets
-**409** `conflict` with the current document and nothing is applied,
-so the concurrent same-baseRev case now produces exactly one 409
-for the loser instead of two 200s (suite case
-`sync-field-ifmatch-cas`).
+by all four stores): read (document + ETag, from the same `get()` —
+`GetBlobResult.blob.etag`, no extra read) → check the stored
+serverRev still equals baseRev → apply the ops → put with the read
+ETag as `ifMatch` (`allowOverwrite: true` alongside, as the SDK's
+types note ifMatch implies it) → write `versions.json`. On a
+precondition failure the writer gets **409** `conflict` with the
+current document and nothing is applied, so the concurrent
+same-baseRev case now produces exactly one 409 for the loser
+instead of two 200s (suite case `sync-field-ifmatch-cas`).
 
-Honest residual limit: Blob offers no conditional put, so the window
-between the final re-read and the put cannot be closed — a writer
-held open across another writer's whole transaction can still
-overwrite it, and that case is still caught on the next poll by the
-`writeId` detector (the loser's op is missing from the server doc →
-re-flush), but it cannot be made to 409. The CAS narrows the
-both-200 case to that single step; it does not eliminate it.
+First-write rule: when the key did not exist at read time there is
+no ETag to match, so the put uses `allowOverwrite: false`
+(create-only). A racing first write — two writers POSTing baseRev 0
+against an empty store — then fails the second put instead of
+overwriting the first (suite case `sync-field-first-write-race`).
+The failure's error shape cannot be identified: the Blob API
+answers with code `already_exists`, but the installed SDK
+(`@vercel/blob` 2.9.0) has no case for it in `getBlobError`, so it
+surfaces as `BlobUnknownError` with the fixed message "Unknown
+error, please visit https://vercel.com/help." — the code and the
+"already exists" message are discarded. The server therefore
+re-reads once after a failed first-write put: key now present means
+a racing first write (409 `conflict` with the current document);
+key still absent means a real failure, rethrown. No message match
+is used for this — there is nothing to match on.
+
+Weak ETags (live finding, 30 Nov 2026): `get()` returns the ETag
+from the edge response header, and the edge serves it WEAK
+(`W/"..."`) for some blobs while the API stores the strong form
+(`"..."`) — diagnosed live with a temporary endpoint (since
+removed): party.json, map.json and visits.json came back weak via
+`get()` but strong via `head()` and `list()`; combat.json,
+rolls.json and versions.json were strong everywhere. `ifMatch`
+compares strictly, so a weak ETag 412s every conditional put on
+those keys (the first live deploy of this change 409d every
+party/map write while combat/rolls worked). `readJsonBlob`
+therefore strips a leading `W/` from the ETag: the opaque tag is
+identical, and the stripped value is exactly what `head()` /
+`list()` return. The quotes are kept — the stored form is quoted.
+The API-level test fakes model this (their `get` returns the weak
+form, their `put` compares strictly), so the strip is pinned by
+tests, not just by the live diagnosis. No extra `head()` call is
+made — the ETag still comes from the same `get()`.
+
+**The §5 residual window is CLOSED.** The previous build's honest
+limit — "Blob offers no conditional put, so the window between the
+final re-read and the put cannot be closed" — no longer applies:
+Blob's `put()` does offer a conditional write (`ifMatch`), and this
+build uses it, so the re-read → put step that could not be closed
+no longer exists. The pre-write re-read and the read-back verify
+are removed with it (two fewer Blob reads per write). `writeId`
+stays as the poll-side detector — defence in depth, and the signal
+that catches a writer whose put was never attempted — but the
+write itself can no longer be silently overwritten.
 
 `versions.json` itself is a read-modify-write, so a cross-store race
-could lose one store's entry: each store's writer runs a CAS loop
-(read → set its own key → write → read back and verify its own key,
-up to 3 attempts). If `versions.json` does not exist, GET
+could lose one store's entry: each store's writer runs the same
+conditional put (read the ETag → set its own key → put with
+ifMatch, or a create-only put when the file does not exist yet, up
+to 3 attempts). If `versions.json` does not exist, GET
 /api/versions derives the revs from the four documents directly and
-best-effort writes the file for next time.
+best-effort writes the file for next time (create-only put).
 
 ## 6. Shared dice log
 
@@ -363,3 +413,20 @@ Ably / live push. Map-image upload public-vs-private (B3 — needs
 Paul's decision). Calibration click bug (B2 — separate UI fix). Any
 production change. Any change to roll/dice/spell rules or sheet
 features beyond what sync needs.
+
+Open follow-ups (PR #1 review, 30 Nov 2026 — explicitly not
+blockers, not built here):
+- Recording HP-delta intent at the action: a heal issued at full HP
+  (e.g. a player typing their max into the HP box while temp HP is
+  present) is sent as a total-HP delta, so the temp/current split
+  can move while the total stays exact (§2a). Fixing it means the
+  client records whether the edit was damage, healing, or a direct
+  set at the point of the action, instead of deriving it from the
+  numbers at flush time.
+- No auth on the API: anyone with the staging/production URL can
+  POST ops. A shared secret or per-browser token has not been
+  designed or approved.
+- Deletes inferred from a character's absence in local state: the
+  client only deletes via an explicit `deleteCharacter` op; a
+  character that merely vanishes from a browser's local copy is
+  never treated as a delete.

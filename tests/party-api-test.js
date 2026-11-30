@@ -14,20 +14,44 @@
      clearDiceLog — the Clear log path;
      upsertCharacter — still the path for genuinely new characters
        (Foundry import);
-     CAS — two writers against the same baseRev: the writer whose
-       final pre-write check observes the other's put gets 409, and
-       only the winner's op lands.
+     CAS — two writers against the same baseRev: the writer whose put
+       carries the stale ETag gets BlobPreconditionFailedError from the
+       store and answers 409, and only the winner's op lands (the
+       conditional put, not a re-read check, decides the race).
+     Racing first writes — two writers POST baseRev 0 against an empty
+       store: the first create-only put wins, the second 409s as a
+       conflict (the SDK surfaces the already-exists failure as
+       BlobUnknownError, so the server re-reads to tell the race from
+       a real failure).
    Run: node tests/party-api-test.js
    Exits non-zero on any failure. */
 'use strict';
 const assert = require('node:assert');
 const path = require('node:path');
 
-// In-memory fake Blob store, keyed by pathname.
+// In-memory fake Blob store, keyed by pathname: { body, etag }.
+// Models the @vercel/blob v2 conditional-write semantics the server
+// now relies on (SYNC_PROTOCOL.md §5): every stored blob carries an
+// ETag, fresh per put; a put with a stale ifMatch throws
+// BlobPreconditionFailedError; a put with allowOverwrite:false on an
+// existing key throws BlobUnknownError — the real SDK's lossy mapping
+// of the API's `already_exists` code (getBlobError has no case for
+// it, so the code and the "already exists" message are discarded).
 const store = new Map();
-let partyGets = 0;
-let holdSecondPartyGet = null; // { released: false } — holds the 2nd party.json GET
-let heldReached = false;
+let etagCounter = 0;
+function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
+function preconditionError() {
+  var e = new Error('Vercel Blob: Precondition failed: ETag mismatch.');
+  e.name = 'BlobPreconditionFailedError';
+  return e;
+}
+function alreadyExistsError() {
+  var e = new Error('Vercel Blob: Unknown error, please visit https://vercel.com/help.');
+  e.name = 'BlobUnknownError';
+  return e;
+}
+let holdNextPut = null; // { tripped: false } — holds the next party.json PUT
+let putHeldReached = false;
 
 function webStreamOf(text) {
   return new Response(text).body;
@@ -35,26 +59,41 @@ function webStreamOf(text) {
 
 const blobPath = require.resolve('@vercel/blob');
 const fakeBlob = {
-  put: async (key, body) => {
-    store.set(key, typeof body === 'string' ? body : String(body));
-    return { url: 'https://example.blob/' + key, pathname: key };
+  put: async (key, body, options) => {
+    /* The hold parks BEFORE the conditional checks: the store
+       evaluates ifMatch / allowOverwrite when the put executes, not
+       when it was issued — a writer parked across another writer's
+       landing put must fail its precondition on release. */
+    if (key === 'party.json' && holdNextPut && !holdNextPut.tripped) {
+      holdNextPut.tripped = true;
+      putHeldReached = true;
+      await new Promise(function (res) { holdNextPut.release = res; });
+    }
+    var opts = options || {};
+    if (opts.ifMatch !== undefined) {
+      var cur = store.get(key);
+      if (!cur || cur.etag !== opts.ifMatch) throw preconditionError();
+    } else if (opts.allowOverwrite === false) {
+      if (store.has(key)) throw alreadyExistsError();
+    }
+    var etag = nextEtag();
+    store.set(key, { body: typeof body === 'string' ? body : String(body), etag: etag });
+    return { url: 'https://example.blob/' + key, pathname: key, etag: etag };
   },
   get: async (key, options) => {
     assert.strictEqual(options && options.access, 'private', 'get must use private access');
     assert.strictEqual(options && options.useCache, false, 'get must bypass the cache');
-    if (key === 'party.json') {
-      partyGets++;
-      if (holdSecondPartyGet && partyGets === 2 && !holdSecondPartyGet.released) {
-        heldReached = true;
-        await new Promise(function (res) { holdSecondPartyGet.release = res; });
-      }
-    }
     if (!store.has(key)) return null;
+    var rec = store.get(key);
     return {
       statusCode: 200,
-      stream: webStreamOf(store.get(key)),
+      stream: webStreamOf(rec.body),
       headers: new Headers({ 'content-type': 'application/json' }),
-      blob: { url: 'https://example.blob/' + key, pathname: key, size: store.get(key).length, contentType: 'application/json' }
+      /* The live edge serves get() etags WEAK (W/...) for some blobs
+      (party/map/visits, diagnosed 30 Nov 2026) while the API stores
+      the strong form — so get returns the weak form here and the
+      put below compares strictly, pinning readJsonBlob's W/ strip. */
+      blob: { url: 'https://example.blob/' + key, pathname: key, size: rec.body.length, contentType: 'application/json', etag: 'W/' + rec.etag }
     };
   }
 };
@@ -228,24 +267,23 @@ async function main() {
   ft = charByName(doc, 'Test Fighter');
   assert.deepStrictEqual(ft.diceLog, [], 'log cleared');
 
-  // CAS: two writers against the same baseRev. A's final pre-write
-  // check is held open; B lands first. A must 409 on release, and
-  // only B's op lands. (On the old code A has no pre-write check at
-  // all: it writes straight through, so A gets 200 and the assertion
-  // below fails — that is the hole this test pins down.)
+  // CAS: two writers against the same baseRev. A's put is held open;
+  // B lands first. A's put then carries a stale ETag, the store
+  // throws BlobPreconditionFailedError, and A must 409 — only B's op
+  // lands. (On the old code A has no conditional put at all: it
+  // writes straight through, so A gets 200 and the assertion below
+  // fails — that is the hole this test pins down.)
   var baseRev = doc.serverRev;
-  partyGets = 0;
-  holdSecondPartyGet = { released: false };
-  heldReached = false;
+  holdNextPut = { tripped: false };
+  putHeldReached = false;
   var pA = post(baseRev, [{ op: 'adjustHp', id: 'ch-warlock', delta: -7 }]);
-  // Wait until A's handler is parked on its pre-write check (or, on
-  // the old code, until it has simply finished — the hold never
-  // trips there, so the wait times out and we proceed anyway).
+  // Wait until A's handler is parked on its put (or, on the old code,
+  // until it has simply finished — the hold never trips there, so
+  // the wait times out and we proceed anyway).
   var waited = 0;
-  while (!heldReached && waited < 500) { await sleep(25); waited += 25; }
+  while (!putHeldReached && waited < 500) { await sleep(25); waited += 25; }
   var rB = await post(baseRev, [{ op: 'adjustHp', id: 'ch-warlock', delta: -7 }]);
-  if (holdSecondPartyGet.release) holdSecondPartyGet.release();
-  holdSecondPartyGet.released = true;
+  if (holdNextPut.release) holdNextPut.release();
   var rA = await pA;
   assert.strictEqual(rB.status, 200, 'B (first to land) must be 200, got ' + rB.status);
   assert.strictEqual(rA.status, 409, 'A (overtaken) must be 409, got ' + rA.status + ' ' + JSON.stringify(rA.json));
@@ -255,6 +293,29 @@ async function main() {
   // Warlock was healed to 38 above; only B's -7 landed.
   assert.strictEqual(wl.hp.current, 31, 'only the winner\'s -7 landed (38 - 7)');
   assert.strictEqual(doc.serverRev, baseRev + 1, 'exactly one rev bump for the race');
+
+  // Racing first writes: two writers POST baseRev 0 against an empty
+  // store. A's create-only put is held open; B's lands first. A's
+  // put then finds the key already exists and must 409 as a conflict
+  // (not 500) — the server re-reads after the throw to tell the race
+  // from a real failure, since the SDK reports it as BlobUnknownError.
+  store.clear();
+  etagCounter = 0;
+  holdNextPut = { tripped: false };
+  putHeldReached = false;
+  var pF1 = post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  var waitedF = 0;
+  while (!putHeldReached && waitedF < 500) { await sleep(25); waitedF += 25; }
+  var rF2 = await post(0, [{ op: 'upsertCharacter', character: WARLOCK }]);
+  if (holdNextPut.release) holdNextPut.release();
+  var rF1 = await pF1;
+  var firstStatuses = [rF1.status, rF2.status].sort().join(',');
+  assert.strictEqual(firstStatuses, '200,409', 'racing first writes: exactly one 200 and one 409, got ' + firstStatuses);
+  var loserF = rF1.status === 409 ? rF1 : rF2;
+  assert.strictEqual(loserF.json.error, 'conflict', 'the first-write loser answers conflict');
+  doc = await getParty();
+  assert.strictEqual(doc.characters.length, 1, 'exactly one character landed from the first-write race');
+  assert.strictEqual(doc.serverRev, 1, 'exactly one rev bump for the first-write race');
 
   console.log('party-api-test: all assertions passed');
 }
