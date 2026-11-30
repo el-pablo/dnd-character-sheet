@@ -406,6 +406,18 @@ function applyOp(doc, op) {
   throw badOp('unknown op: ' + String(op.op));
 }
 
+/* Read the stored map, normalised the way the GET path normalises it:
+   sanitised shape, but the server's own version fields kept (sanitizeMap
+   must never clobber them). */
+async function readMapDoc() {
+  var storedDoc = await lib.readJsonBlob(KEY);
+  var doc = sanitizeMap(storedDoc || emptyMap());
+  doc.serverRev = ops.serverRevOf(storedDoc);
+  doc.writeId = (storedDoc && storedDoc.writeId) || null;
+  doc.updatedAt = (storedDoc && storedDoc.updatedAt) || null;
+  return doc;
+}
+
 module.exports = async (req, res) => {
   lib.corsHeaders(res);
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -441,41 +453,25 @@ module.exports = async (req, res) => {
         }
         return res.status(parsed.status || 400).json({ error: parsed.error });
       }
-      var storedDoc = await lib.readJsonBlob(KEY);
-      /* Work on the sanitised shape, but keep the server's own
-         version fields — sanitizeMap must never clobber them. */
-      var doc = sanitizeMap(storedDoc || emptyMap());
-      doc.serverRev = ops.serverRevOf(storedDoc);
-      doc.writeId = (storedDoc && storedDoc.writeId) || null;
-      doc.updatedAt = (storedDoc && storedDoc.updatedAt) || null;
-      if (parsed.baseRev !== ops.serverRevOf(doc)) {
-        doc.rev = doc.serverRev;
-        return ops.conflictDoc(res, doc, 'conflict');
+      /* Conditional write (ops.commitOps): 409 when the rev moved
+         between the client's read and this write. */
+      var result = await ops.commitOps(lib, KEY, {
+        store: 'map', baseRev: parsed.baseRev, ops: parsed.ops,
+        readDoc: readMapDoc, applyOp: applyOp,
+        finalize: function (doc) { doc.rev = doc.serverRev; }
+      });
+      if (result.status === 'conflict') {
+        result.doc.rev = result.doc.serverRev;
+        return ops.conflictDoc(res, result.doc, 'conflict');
       }
-      var applied = [], rejected = [];
-      for (var i = 0; i < parsed.ops.length; i++) {
-        var r;
-        try { r = applyOp(doc, parsed.ops[i]); } catch (e) {
-          if (e && e.status) return res.status(e.status).json({ error: e.code || 'bad_op', detail: String(e.message || '').slice(0, 200) });
-          throw e;
-        }
-        if (r === 'applied') applied.push(parsed.ops[i].op);
-        else rejected.push(ops.rejectedOp(parsed.ops[i], String(r).replace('rejected:', '')));
+      if (result.status === 'bad') {
+        return res.status(400).json({ error: result.error, detail: result.detail });
       }
-      if (!applied.length) {
-        doc.rev = doc.serverRev;
-        return res.status(200).json(Object.assign({}, doc, {
-          ok: true, serverRev: ops.serverRevOf(doc), writeId: doc.writeId || null,
-          applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
-        }));
-      }
-      ops.stampDoc(doc);
+      var doc = result.doc;
       doc.rev = doc.serverRev;
-      await lib.putJson(KEY, doc);
-      await ops.writeVersions('map', doc.serverRev, doc.writeId);
       return res.status(200).json(Object.assign({}, doc, {
         ok: true,
-        applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
+        applied: result.applied, rejected: result.rejected, blobConfigured: info.blobConfigured
       }));
     }
 

@@ -683,6 +683,52 @@ function fakeWriteCounter() {
   fakeWriteCounter.n = (fakeWriteCounter.n || 0) + 1;
   return 'w-fake-' + fakeWriteCounter.n;
 }
+/* Server-generated uids for the 0 HP drop entries adjustHp appends
+   (SYNC_PROTOCOL §2): the client cannot know the outcome from stale
+   HP, so the op produces the log entry — same shape as logRoll in
+   js/dice.js, newest-first, capped at 60. */
+function fakeLogCounter() {
+  fakeLogCounter.n = (fakeLogCounter.n || 0) + 1;
+  return 'l-fake-' + fakeLogCounter.n;
+}
+/* The updateCharacter field whitelist, mirroring api/party.js: the
+   top-level fields the sheet mutates independently. hp is a set (a
+   whole-object replacement, e.g. a max change or a long rest); hp
+   changes from damage/healing go through adjustHp instead. diceLog
+   is never in the whitelist: new entries go through appendRoll, a
+   full clear through clearDiceLog. */
+var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', 'alignment', 'player', 'xp', 'speed', 'ac', 'abilities', 'saveProf', 'skills', 'initMisc', 'hitDice', 'deathSaves', 'conditions', 'inspiration', 'attacks', 'spells', 'spellSlots', 'spellcastingAbility', 'inventory', 'coins', 'features', 'proficiencies', 'notes', 'story', 'limitedFeatures', 'autoFeatures', 'appliedRaceASI', 'autoAC', 'hp'];
+/* Relative HP change, mirroring dmPartyHp (js/combat.js) and
+   api/party.js: temp HP absorbs first, current floors at 0, healing
+   caps at max and clears death saves when current goes above 0. */
+function fakeAdjustHp(ch, delta) {
+  if (!ch.hp || typeof ch.hp !== 'object') ch.hp = { current: 0, max: 1, temp: 0 };
+  var before = Math.max(0, +ch.hp.current || 0);
+  var max = Math.max(1, +ch.hp.max || 1);
+  var temp = Math.max(0, +ch.hp.temp || 0);
+  if (delta > 0) {
+    ch.hp.current = Math.min(max, before + delta);
+    if (ch.hp.current > 0) ch.deathSaves = { succ: 0, fail: 0 };
+  } else {
+    var amt = -delta;
+    var absorbed = Math.min(temp, amt);
+    ch.hp.temp = temp - absorbed;
+    ch.hp.current = Math.max(0, before - (amt - absorbed));
+    if (before > 0 && ch.hp.current === 0) {
+      if (!Array.isArray(ch.diceLog)) ch.diceLog = [];
+      /* The dealing browser logged the drop locally and its appendRoll
+         lands before this op in the same batch — a newest entry that
+         already is the drop means the entry exists; do not add a
+         second one. (Same rule as api/party.js.) */
+      var newest = ch.diceLog[0];
+      if (!newest || newest.label !== ch.name + ' drops to 0 HP' || +newest.total !== 0) {
+        ch.diceLog.unshift({ uid: fakeLogCounter(), t: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), label: ch.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
+        if (ch.diceLog.length > 60) ch.diceLog.length = 60;
+      }
+    }
+  }
+  ch.hp.max = max;
+}
 function createFakeCloud() {
   var store = { party: null, combat: null, map: null, rolls: null };
   var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0 };
@@ -750,6 +796,78 @@ function createFakeCloud() {
       var e0 = new Error('malformed op'); e0.status = 400; e0.code = 'bad_op'; throw e0;
     }
     if (name === 'party') {
+      if (op.op === 'adjustHp') {
+        var ach = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) ach = x; });
+        if (!ach) return 'rejected:not-found';
+        if (typeof op.delta !== 'number' || !isFinite(op.delta) || Math.floor(op.delta) !== op.delta || op.delta === 0) {
+          var eA = new Error('adjustHp needs a non-zero integer delta'); eA.status = 400; eA.code = 'bad_op'; throw eA;
+        }
+        fakeAdjustHp(ach, op.delta);
+        return 'applied';
+      }
+      if (op.op === 'appendRoll') {
+        var rch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) rch = x; });
+        if (!rch) return 'rejected:not-found';
+        var rent = op.entry;
+        if (!rent || typeof rent !== 'object' || !rent.uid || typeof rent.uid !== 'string' || !isFinite(+rent.total)) {
+          var eR = new Error('appendRoll needs a valid entry with a uid'); eR.status = 400; eR.code = 'bad_op'; throw eR;
+        }
+        if (!Array.isArray(rch.diceLog)) rch.diceLog = [];
+        var rseen = false;
+        rch.diceLog.forEach(function (x) { if (x && x.uid === rent.uid) rseen = true; });
+        if (rseen) return 'rejected:duplicate';
+        rch.diceLog.unshift({
+          uid: String(rent.uid).slice(0, 80),
+          t: typeof rent.t === 'string' ? rent.t : '',
+          label: String(rent.label || '').slice(0, 200),
+          total: +rent.total,
+          detail: String(rent.detail || '').slice(0, 500),
+          kind: (rent.kind === 'crit' || rent.kind === 'fumble') ? rent.kind : ''
+        });
+        if (rch.diceLog.length > 60) rch.diceLog.length = 60;
+        return 'applied';
+      }
+      if (op.op === 'updateCharacter') {
+        var uch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) uch = x; });
+        if (!uch) return 'rejected:not-found';
+        if (!op.fields || typeof op.fields !== 'object' || !Object.keys(op.fields).length) {
+          var eU = new Error('updateCharacter needs non-empty fields'); eU.status = 400; eU.code = 'bad_op'; throw eU;
+        }
+        var badField = null;
+        Object.keys(op.fields).forEach(function (f) { if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) badField = f; });
+        if (badField) {
+          var eU2 = new Error('updateCharacter field not whitelisted: ' + badField); eU2.status = 400; eU2.code = 'bad_op'; throw eU2;
+        }
+        Object.keys(op.fields).forEach(function (f) {
+          if (f === 'hp' && op.fields.hp && typeof op.fields.hp === 'object') {
+            var nhp = {
+              current: Math.max(0, +op.fields.hp.current || 0),
+              max: Math.max(1, +op.fields.hp.max || 1),
+              temp: Math.max(0, +op.fields.hp.temp || 0)
+            };
+            nhp.current = Math.min(nhp.max, nhp.current);
+            uch.hp = nhp;
+          } else if (f === 'deathSaves' && op.fields.deathSaves && typeof op.fields.deathSaves === 'object') {
+            uch.deathSaves = {
+              succ: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.succ || 0))),
+              fail: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.fail || 0)))
+            };
+          } else {
+            uch[f] = JSON.parse(JSON.stringify(op.fields[f]));
+          }
+        });
+        return 'applied';
+      }
+      if (op.op === 'clearDiceLog') {
+        var cch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) cch = x; });
+        if (!cch) return 'rejected:not-found';
+        cch.diceLog = [];
+        return 'applied';
+      }
       if (op.op === 'upsertCharacter') {
         var c = op.character;
         if (!c || typeof c !== 'object' || !c.id) { var e1 = new Error('bad upsert'); e1.status = 400; e1.code = 'bad_op'; throw e1; }

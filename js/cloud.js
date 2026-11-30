@@ -250,8 +250,21 @@
      3-way merge (local edits win for the characters they touch;
      everything else adopts the server; server tombstones drop the
      character locally). When this session made no edits, the merge is
-     a wholesale adopt — the server is the truth for a fresh load. */
-  function adoptPartyDoc(j, rejected) {
+     a wholesale adopt — the server is the truth for a fresh load.
+     Two adopts must NOT run the merge, because the server document
+     already contains this session's edits and a relative op rebased
+     onto it would apply twice (adjustHp -7 onto a server HP that
+     already includes the -7 lands -14): (a) the success path of
+     flushPartyOps, where the response document is exactly the result
+     of the ops just flushed — pass { flushed: true } and the local
+     state is kept as-is, the new document only becoming the baseline
+     for the re-diff (which then holds only edits made DURING the
+     flush); (b) a redundant re-adopt of the document this browser
+     already holds (a stale versions poll fetching my own last write)
+     — detected by serverRev + writeId matching what is already
+     adopted. In both cases server tombstones still drop the character
+     locally: a delete always wins. */
+  function adoptPartyDoc(j, rejected, opts) {
     var serverDoc = partyDocFrom(j);
     var activeBefore = state.activeId ? activeChar() : null;
     /* Rolls that arrived from another browser this session count as
@@ -288,7 +301,20 @@
       origSave();
     } else {
       var baseline = partyAdopted || partyLoadBaseline || { characters: [], deletedCharacters: [], ruleset: '5e2014' };
-      state.characters = mergeParty(baseline, serverDoc, state.characters);
+      var alreadyMine = !!(opts && opts.flushed) ||
+        !!(partyAdopted && j.serverRev !== undefined && +j.serverRev === partyServerRev && (j.writeId || null) === (partyWriteId || null));
+      if (alreadyMine) {
+        /* This document already contains my edits (see the header
+           comment): no merge — keep the live local state, dropping
+           only characters the server tombstoned. The re-diff below
+           then holds only edits made since this document. */
+        var tombMine = serverDoc.deletedCharacters || [];
+        if (tombMine.length) {
+          state.characters = state.characters.filter(function (c) { return tombMine.indexOf(c.id) === -1; });
+        }
+      } else {
+        state.characters = mergeParty(baseline, serverDoc, state.characters);
+      }
       /* Ruleset: adopt the server's unless this session changed it. */
       if ((state.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
       if (state.activeId && !activeChar()) state.activeId = null;
@@ -375,7 +401,11 @@
         partyConflict = false;
         partyConflictAttempts = 0;
         partyRetryDelay = 2000;
-        adoptPartyDoc(j, j.rejected);
+        /* The response document already contains the ops just flushed:
+           adopt it as the new baseline WITHOUT merging (see
+           adoptPartyDoc) — merging would rebase my own delta onto a
+           server HP that already includes it. */
+        adoptPartyDoc(j, j.rejected, { flushed: true });
         noteSaved();
         if (partyPending) {
           var d2 = diffParty(partyAdopted, state.characters, state.ruleset);

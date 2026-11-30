@@ -1655,6 +1655,34 @@ var CASES = [
     action: { type: 'sync-last-roll-adopt' },
     expected: { syncState: { bJoinNoRolls: true, bJoinShowsLast: false, bAfterShowsLast: true, bAfterShowsDex: true, bLocalRolls: 2, serverRolls: 2 } } },
 
+  // Field-level party sync (30 Nov 2026): the DM-damage-vs-roll
+  // lost-update regression and the three new party ops. The two
+  // UI-driven cases FAIL on the old whole-character upsert code (the
+  // 409 rebase keeps the whole local copy and silently drops the
+  // other browser's change); the op-level cases exercise the op
+  // contract directly through the fake cloud, the way
+  // sync-rolls-dedupe and sync-claim-rejected do.
+  { id: 'sync-field-dm-damage-vs-roll', group: 'sync', name: 'REGRESSION (live lost-update bug): DM deals 7 damage and saves; the player rolls before seeing it, 409s, rebases and retries — the DM damage AND the player roll must both survive',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-dm-damage-vs-roll' },
+    expected: { syncState: { serverHp: 37, serverTemp: 0, serverRolls: 1, serverRollTotal: 18, bHp: 37, bRolls: 1, serverRev: 3 } } },
+  { id: 'sync-field-concurrent-adjusthp', group: 'sync', name: 'Two concurrent adjustHp (-7 and -7) both count: the second writer 409s, rebases its delta onto the first writer\'s HP, and retries — server ends at 30, not 37',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-concurrent-adjusthp' },
+    expected: { syncState: { serverHp: 30, serverTemp: 0, bHp: 30, serverRev: 3 } } },
+  { id: 'sync-field-appendroll-dedupe', group: 'sync', name: 'appendRoll dedupe: the same personal-log entry uid appended twice lands once (second rejected duplicate, no rev bump)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-appendroll-dedupe' },
+    expected: { syncState: { firstApplied: true, firstRev: 2, entriesAfterFirst: 1, secondRejected: true, entriesAfterSecond: 1, secondRev: 2 } } },
+  { id: 'sync-field-updatecharacter-clash', group: 'sync', name: 'updateCharacter same-field clash: A sets Poisoned, B sets Prone on the same conditions field — last-write-wins per field, B\'s value stands and both browsers agree with the server',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-updatecharacter-clash' },
+    expected: { syncState: { serverConditions: 'Prone', bConditions: 'Prone', serverRev: 3 } } },
+  { id: 'sync-field-ifmatch-cas', group: 'sync', name: 'ifMatch CAS: two writers POST against the same baseRev — exactly one gets 200 and one gets 409, and only the winner\'s op lands',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-ifmatch-cas' },
+    expected: { syncState: { statuses: '200,409', serverRev: 2, serverHp: 37 } } },
+
   // Session-only "Last roll" and shared-log rendering (30 Nov 2026
   // fixes). The local cases run against the stub fetch; the shared-log
   // case runs against the fake cloud seeded with entries whose `at`

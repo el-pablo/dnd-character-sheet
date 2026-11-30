@@ -1,0 +1,265 @@
+/* Unit test for api/party.js — the field-level party sync ops and the
+   ifMatch CAS write (SYNC_PROTOCOL.md §2, §5).
+   Mocks @vercel/blob via require.cache so the real handler runs against
+   the exact @vercel/blob v2 return shape (get() returns a web
+   ReadableStream; see tests/blob-read-test.js). Covers:
+     adjustHp — temp absorbs first, current floors at 0, healing caps
+       at max and clears death saves, the 0 HP drop log entry is
+       produced server-side when current goes above 0 to 0;
+     appendRoll — one entry appended to the character's own dice log,
+       deduped by uid, capped at 60;
+     updateCharacter — top-level fields only, whitelisted, last-write-
+       wins per field (a second writer's value stands); diceLog is NOT
+       whitelisted and an unknown field is a 400;
+     clearDiceLog — the Clear log path;
+     upsertCharacter — still the path for genuinely new characters
+       (Foundry import);
+     CAS — two writers against the same baseRev: the writer whose
+       final pre-write check observes the other's put gets 409, and
+       only the winner's op lands.
+   Run: node tests/party-api-test.js
+   Exits non-zero on any failure. */
+'use strict';
+const assert = require('node:assert');
+const path = require('node:path');
+
+// In-memory fake Blob store, keyed by pathname.
+const store = new Map();
+let partyGets = 0;
+let holdSecondPartyGet = null; // { released: false } — holds the 2nd party.json GET
+let heldReached = false;
+
+function webStreamOf(text) {
+  return new Response(text).body;
+}
+
+const blobPath = require.resolve('@vercel/blob');
+const fakeBlob = {
+  put: async (key, body) => {
+    store.set(key, typeof body === 'string' ? body : String(body));
+    return { url: 'https://example.blob/' + key, pathname: key };
+  },
+  get: async (key, options) => {
+    assert.strictEqual(options && options.access, 'private', 'get must use private access');
+    assert.strictEqual(options && options.useCache, false, 'get must bypass the cache');
+    if (key === 'party.json') {
+      partyGets++;
+      if (holdSecondPartyGet && partyGets === 2 && !holdSecondPartyGet.released) {
+        heldReached = true;
+        await new Promise(function (res) { holdSecondPartyGet.release = res; });
+      }
+    }
+    if (!store.has(key)) return null;
+    return {
+      statusCode: 200,
+      stream: webStreamOf(store.get(key)),
+      headers: new Headers({ 'content-type': 'application/json' }),
+      blob: { url: 'https://example.blob/' + key, pathname: key, size: store.get(key).length, contentType: 'application/json' }
+    };
+  }
+};
+require.cache[blobPath] = {
+  id: blobPath, filename: blobPath, loaded: true, exports: fakeBlob
+};
+
+const handler = require(path.join(__dirname, '..', 'api', 'party.js'));
+
+function mockReq(method, body) {
+  const { Readable } = require('node:stream');
+  const req = new Readable({ read() {} });
+  req.method = method;
+  req.headers = {};
+  if (body !== undefined) {
+    req.push(body);
+    req.push(null);
+  }
+  return req;
+}
+function mockRes() {
+  const res = { statusCode: 0, headers: {}, body: '' };
+  res.setHeader = (k, v) => { res.headers[k] = v; };
+  res.status = (c) => { res.statusCode = c; return res; };
+  res.json = (o) => { res.body = JSON.stringify(o); res.ended = true; return res; };
+  res.end = () => { res.ended = true; return res; };
+  return res;
+}
+async function call(method, body) {
+  const req = mockReq(method, body);
+  const res = mockRes();
+  await handler(req, res);
+  return { status: res.statusCode, json: res.body ? JSON.parse(res.body) : null };
+}
+async function post(baseRev, ops) {
+  return call('POST', JSON.stringify({ baseRev: baseRev, ops: ops }));
+}
+async function getParty() {
+  var r = await call('GET');
+  assert.strictEqual(r.status, 200, 'GET /api/party must be 200');
+  return r.json;
+}
+function charByName(doc, name) {
+  return (doc.characters || []).find(function (c) { return c.name === name; });
+}
+function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+
+const FIGHTER = {
+  id: 'ch-fighter', name: 'Test Fighter', level: 5, race: 'Human', className: 'Fighter',
+  hp: { current: 44, max: 44, temp: 0 }, ac: 16,
+  deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false,
+  spellSlots: { 1: { max: 0, used: 0 }, 3: { max: 2, used: 1 } },
+  hitDice: { die: 10, total: 5, used: 0 }, diceLog: []
+};
+const WARLOCK = {
+  id: 'ch-warlock', name: 'Test Warlock', level: 5, race: 'Tiefling', className: 'Warlock',
+  hp: { current: 32, max: 38, temp: 5 }, ac: 12,
+  deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false,
+  spellSlots: { 3: { max: 2, used: 1 } },
+  hitDice: { die: 8, total: 5, used: 1 }, diceLog: []
+};
+
+async function main() {
+  // Seed: two characters via upsert (the Foundry-import path).
+  var r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }, { op: 'upsertCharacter', character: WARLOCK }]);
+  assert.strictEqual(r.status, 200, 'seed upserts must be 200, got ' + r.status + ' ' + JSON.stringify(r.json));
+  assert.strictEqual(r.json.serverRev, 1, 'seed write bumps rev to 1');
+  var doc = await getParty();
+  assert.strictEqual(doc.characters.length, 2, 'seed holds two characters');
+
+  // adjustHp: damage with temp absorption (Warlock 32/38 temp 5, -7).
+  r = await post(1, [{ op: 'adjustHp', id: 'ch-warlock', delta: -7 }]);
+  assert.strictEqual(r.status, 200, 'adjustHp must be 200');
+  assert.deepStrictEqual(r.json.applied, ['adjustHp']);
+  doc = await getParty();
+  var wl = charByName(doc, 'Test Warlock');
+  assert.strictEqual(wl.hp.temp, 0, 'temp absorbs the first 5 of the 7 damage');
+  assert.strictEqual(wl.hp.current, 30, 'current takes the remaining 2 (32 - 2)');
+  assert.strictEqual(wl.hp.max, 38, 'max untouched');
+
+  // adjustHp: healing caps at max and clears death saves.
+  // Put the Warlock at 0 HP with a failed death save first (via a set).
+  r = await post(2, [{ op: 'updateCharacter', id: 'ch-warlock', fields: { hp: { current: 0, max: 38, temp: 0 }, deathSaves: { succ: 0, fail: 1 } } }]);
+  assert.strictEqual(r.status, 200, 'hp/death-save set must be 200');
+  r = await post(3, [{ op: 'adjustHp', id: 'ch-warlock', delta: 99 }]);
+  assert.strictEqual(r.status, 200, 'heal must be 200');
+  doc = await getParty();
+  wl = charByName(doc, 'Test Warlock');
+  assert.strictEqual(wl.hp.current, 38, 'healing caps at max (0 + 99 -> 38)');
+  assert.deepStrictEqual(wl.deathSaves, { succ: 0, fail: 0 }, 'healing above 0 clears death saves');
+
+  // adjustHp: lethal damage produces the 0 HP drop entry SERVER-side.
+  r = await post(4, [{ op: 'adjustHp', id: 'ch-fighter', delta: -44 }]);
+  assert.strictEqual(r.status, 200, 'lethal adjustHp must be 200');
+  doc = await getParty();
+  var ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 0, 'lethal damage floors at 0');
+  assert.strictEqual((ft.diceLog || []).length, 1, 'one log entry was produced');
+  assert.strictEqual(ft.diceLog[0].label, 'Test Fighter drops to 0 HP', 'drop entry label');
+  assert.strictEqual(ft.diceLog[0].total, 0, 'drop entry total');
+  assert.ok(ft.diceLog[0].uid, 'drop entry has a uid');
+
+  // adjustHp: damage at 0 HP adds no second drop entry.
+  r = await post(5, [{ op: 'adjustHp', id: 'ch-fighter', delta: -5 }]);
+  assert.strictEqual(r.status, 200, 'damage at 0 must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 0, 'still 0');
+  assert.strictEqual((ft.diceLog || []).length, 1, 'no second drop entry when already at 0');
+
+  // adjustHp: unknown character is rejected, nothing applied.
+  r = await post(6, [{ op: 'adjustHp', id: 'ch-nope', delta: -7 }]);
+  assert.strictEqual(r.status, 200, 'rejected op still answers 200');
+  assert.strictEqual((r.json.rejected || []).length, 1, 'one rejection');
+  assert.strictEqual(r.json.rejected[0].reason, 'not-found', 'rejection reason is not-found');
+  assert.strictEqual(r.json.serverRev, 6, 'no rev bump when nothing applied');
+
+  // appendRoll: one entry, then the same uid again is a duplicate.
+  var entry = { uid: 'u-unit-1', t: '08:41', label: 'Strength check', total: 18, detail: 'd20 15 + 3', kind: '' };
+  r = await post(6, [{ op: 'appendRoll', id: 'ch-fighter', entry: entry }]);
+  assert.strictEqual(r.status, 200, 'appendRoll must be 200');
+  assert.deepStrictEqual(r.json.applied, ['appendRoll']);
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual((ft.diceLog || []).length, 2, 'drop entry + the roll');
+  assert.strictEqual(ft.diceLog[0].label, 'Strength check', 'newest entry is first');
+  assert.strictEqual(ft.diceLog[0].uid, 'u-unit-1', 'uid kept');
+  r = await post(7, [{ op: 'appendRoll', id: 'ch-fighter', entry: entry }]);
+  assert.strictEqual((r.json.rejected || []).length, 1, 'duplicate uid rejected');
+  assert.strictEqual(r.json.rejected[0].reason, 'duplicate', 'rejection reason is duplicate');
+  assert.strictEqual(r.json.serverRev, 7, 'no rev bump for a duplicate');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual((ft.diceLog || []).length, 2, 'log still holds two entries');
+
+  // appendRoll: cap at 60 (newest kept).
+  var ops = [];
+  for (var i = 0; i < 61; i++) ops.push({ op: 'appendRoll', id: 'ch-warlock', entry: { uid: 'u-cap-' + i, t: '08:41', label: 'Roll ' + i, total: i, detail: '', kind: '' } });
+  r = await post(7, ops);
+  assert.strictEqual(r.status, 200, 'bulk appendRoll must be 200');
+  doc = await getParty();
+  wl = charByName(doc, 'Test Warlock');
+  assert.strictEqual((wl.diceLog || []).length, 60, 'personal log caps at 60');
+  assert.strictEqual(wl.diceLog[0].label, 'Roll 60', 'newest entry first after the cap');
+  var revAfterCap = doc.serverRev;
+
+  // updateCharacter: whitelisted fields, last-write-wins per field.
+  r = await post(revAfterCap, [{ op: 'updateCharacter', id: 'ch-fighter', fields: { conditions: ['Poisoned'], inspiration: true } }]);
+  assert.strictEqual(r.status, 200, 'updateCharacter must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.deepStrictEqual(ft.conditions, ['Poisoned'], 'conditions set');
+  assert.strictEqual(ft.inspiration, true, 'inspiration set');
+  assert.strictEqual(ft.hp.current, 0, 'other fields untouched by the update');
+  r = await post(doc.serverRev, [{ op: 'updateCharacter', id: 'ch-fighter', fields: { conditions: ['Prone'] } }]);
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.deepStrictEqual(ft.conditions, ['Prone'], 'second write to the same field wins');
+  assert.strictEqual(ft.inspiration, true, 'the other field keeps its value');
+
+  // updateCharacter: diceLog is NOT whitelisted; unknown fields are 400.
+  r = await post(doc.serverRev, [{ op: 'updateCharacter', id: 'ch-fighter', fields: { diceLog: [] } }]);
+  assert.strictEqual(r.status, 400, 'diceLog through updateCharacter must be 400');
+  r = await post(doc.serverRev, [{ op: 'updateCharacter', id: 'ch-fighter', fields: { smuggled: 1 } }]);
+  assert.strictEqual(r.status, 400, 'an unknown field must be 400');
+
+  // clearDiceLog: the Clear log path.
+  r = await post(doc.serverRev, [{ op: 'clearDiceLog', id: 'ch-fighter' }]);
+  assert.strictEqual(r.status, 200, 'clearDiceLog must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.deepStrictEqual(ft.diceLog, [], 'log cleared');
+
+  // CAS: two writers against the same baseRev. A's final pre-write
+  // check is held open; B lands first. A must 409 on release, and
+  // only B's op lands. (On the old code A has no pre-write check at
+  // all: it writes straight through, so A gets 200 and the assertion
+  // below fails — that is the hole this test pins down.)
+  var baseRev = doc.serverRev;
+  partyGets = 0;
+  holdSecondPartyGet = { released: false };
+  heldReached = false;
+  var pA = post(baseRev, [{ op: 'adjustHp', id: 'ch-warlock', delta: -7 }]);
+  // Wait until A's handler is parked on its pre-write check (or, on
+  // the old code, until it has simply finished — the hold never
+  // trips there, so the wait times out and we proceed anyway).
+  var waited = 0;
+  while (!heldReached && waited < 500) { await sleep(25); waited += 25; }
+  var rB = await post(baseRev, [{ op: 'adjustHp', id: 'ch-warlock', delta: -7 }]);
+  if (holdSecondPartyGet.release) holdSecondPartyGet.release();
+  holdSecondPartyGet.released = true;
+  var rA = await pA;
+  assert.strictEqual(rB.status, 200, 'B (first to land) must be 200, got ' + rB.status);
+  assert.strictEqual(rA.status, 409, 'A (overtaken) must be 409, got ' + rA.status + ' ' + JSON.stringify(rA.json));
+  assert.strictEqual(rA.json.error, 'conflict', 'A answers conflict');
+  doc = await getParty();
+  wl = charByName(doc, 'Test Warlock');
+  // Warlock was healed to 38 above; only B's -7 landed.
+  assert.strictEqual(wl.hp.current, 31, 'only the winner\'s -7 landed (38 - 7)');
+  assert.strictEqual(doc.serverRev, baseRev + 1, 'exactly one rev bump for the race');
+
+  console.log('party-api-test: all assertions passed');
+}
+
+main().catch(function (e) {
+  console.error('party-api-test FAILED: ' + (e && e.stack || e));
+  process.exit(1);
+});

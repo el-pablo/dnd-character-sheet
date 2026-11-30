@@ -83,19 +83,20 @@ async function call(method, body) {
   assert.deepStrictEqual(r.json.characters, [], 'GET empty should return []');
   assert.strictEqual(r.json.blobConfigured, false, 'no store id in test env -> not configured');
 
-  // 2. POST a party, then GET it back through the web-stream reader.
-  r = await call('POST', JSON.stringify({ characters: PARTY.characters, ruleset: '5e2014' }));
+  // 2. POST a party as ops (upsertCharacter), then GET it back through
+  // the web-stream reader.
+  r = await call('POST', JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: PARTY.characters[0] }] }));
   assert.strictEqual(r.status, 200, 'POST should be 200');
   assert.strictEqual(r.json.ok, true, 'POST should return ok');
-  assert.strictEqual(r.json.count, 1, 'POST count should be 1');
+  assert.strictEqual(r.json.characters.length, 1, 'POST should return 1 character');
 
   r = await call('GET');
   assert.strictEqual(r.status, 200, 'GET after POST should be 200, not 500');
   assert.strictEqual(r.json.characters.length, 1, 'GET should return the saved character');
   assert.strictEqual(r.json.characters[0].name, 'Gubbo Test — delete me', 'GET should return the exact character');
 
-  // 3. POST an empty party (cleanup), then GET -> [] again.
-  r = await call('POST', JSON.stringify({ characters: [] }));
+  // 3. POST an empty party (cleanup via deleteCharacter), then GET -> [] again.
+  r = await call('POST', JSON.stringify({ baseRev: 1, ops: [{ op: 'deleteCharacter', id: 'test-1' }] }));
   assert.strictEqual(r.status, 200, 'cleanup POST should be 200');
   r = await call('GET');
   assert.strictEqual(r.status, 200, 'GET after cleanup should be 200');

@@ -93,11 +93,22 @@ const COMBAT = {
   assert.strictEqual(r.json.rev, 0, 'GET empty: rev 0');
   assert.strictEqual(r.json.blobConfigured, false, 'no store id in test env -> not configured');
 
-  // 2. POST combat, then GET it back through the web-stream reader.
-  r = await call('POST', JSON.stringify(COMBAT));
+  // 2. POST combat as ops, then GET it back through the web-stream reader.
+  r = await call('POST', JSON.stringify({
+    baseRev: 0,
+    ops: [
+      { op: 'setScalar', key: 'active', value: true },
+      { op: 'setScalar', key: 'round', value: 2 },
+      { op: 'setScalar', key: 'current', value: 1 },
+      { op: 'setScalar', key: 'fightMode', value: true },
+      { op: 'addEntry', entry: COMBAT.entries[0] },
+      { op: 'addEntry', entry: COMBAT.entries[1] },
+    ]
+  }));
   assert.strictEqual(r.status, 200, 'POST should be 200');
   assert.strictEqual(r.json.ok, true, 'POST should return ok');
-  assert.strictEqual(r.json.rev, 7, 'POST should echo rev');
+  assert.strictEqual(r.json.serverRev, 1, 'POST should bump serverRev to 1');
+  assert.strictEqual(r.json.rev, 1, 'POST should echo rev 1');
   assert.ok(r.json.updatedAt, 'POST should stamp updatedAt');
 
   r = await call('GET');
@@ -106,7 +117,7 @@ const COMBAT = {
   assert.strictEqual(r.json.round, 2, 'GET returns round');
   assert.strictEqual(r.json.current, 1, 'GET returns current');
   assert.strictEqual(r.json.fightMode, true, 'GET returns fightMode');
-  assert.strictEqual(r.json.rev, 7, 'GET returns rev');
+  assert.strictEqual(r.json.rev, 1, 'GET returns rev');
   assert.strictEqual(r.json.entries.length, 2, 'GET returns both entries');
   const hero = r.json.entries[0];
   assert.strictEqual(hero.name, 'Test Hero', 'hero entry kept');
@@ -118,21 +129,32 @@ const COMBAT = {
   assert.deepStrictEqual(goblin.hp, { current: 7, max: 7 }, 'foe HP lives in combat.json');
   assert.strictEqual(goblin.manual, true, 'foe manual flag kept');
 
-  // 3. POST without entries -> 400, and the stored combat is untouched.
+  // 3. POST without ops -> 400, and the stored combat is untouched.
   r = await call('POST', JSON.stringify({ active: true }));
-  assert.strictEqual(r.status, 400, 'POST without entries should be 400');
-  assert.strictEqual(r.json.error, 'expected { entries: [...] }');
+  assert.strictEqual(r.status, 400, 'POST without ops should be 400');
+  assert.strictEqual(r.json.error, 'expected { baseRev, ops: [...] }');
   r = await call('GET');
   assert.strictEqual(r.json.entries.length, 2, 'failed POST must not clobber stored combat');
 
-  // 4. POST an empty combat (End combat), then GET -> defaults again.
-  r = await call('POST', JSON.stringify({ active: false, round: 1, current: 0, entries: [], fightMode: false, rev: 8 }));
+  // 4. POST an empty combat (End combat) as ops, then GET -> defaults again.
+  r = await call('POST', JSON.stringify({
+    baseRev: 1,
+    ops: [
+      { op: 'setScalar', key: 'active', value: false },
+      { op: 'setScalar', key: 'round', value: 1 },
+      { op: 'setScalar', key: 'current', value: 0 },
+      { op: 'setScalar', key: 'fightMode', value: false },
+      { op: 'removeEntry', id: 'e-hero' },
+      { op: 'removeEntry', id: 'e-goblin' },
+    ]
+  }));
   assert.strictEqual(r.status, 200, 'cleanup POST should be 200');
+  assert.strictEqual(r.json.serverRev, 2, 'cleanup POST bumps serverRev to 2');
   r = await call('GET');
   assert.strictEqual(r.status, 200, 'GET after cleanup should be 200');
   assert.strictEqual(r.json.active, false, 'GET after cleanup: inactive');
   assert.deepStrictEqual(r.json.entries, [], 'GET after cleanup: no entries');
-  assert.strictEqual(r.json.rev, 8, 'GET after cleanup: rev kept (monotonic)');
+  assert.strictEqual(r.json.rev, 2, 'GET after cleanup: rev kept (monotonic, server-assigned)');
 
   // 5. blobConfigured reflects a store id even without VERCEL_OIDC_TOKEN.
   process.env.BLOB_STORE_ID = 'store_test';

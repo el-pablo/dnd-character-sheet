@@ -1,10 +1,13 @@
 # State-sync protocol (ops/diffs) — D&D character sheet
 
 Built 29 Nov 2026. Supersedes the whole-document POST protocol.
-Source of truth for the client (`js/cloud.js`, `js/map-sync.js`,
-`js/rolls.js`, `js/sync-diff.js`) and the server (`api/party.js`,
-`api/combat.js`, `api/map.js`, `api/rolls.js`, `api/versions.js`,
-`lib/ops-store.js`). Staging only; production untouched.
+Amended 30 Nov 2026: field-level party sync (adjustHp /
+appendRoll / updateCharacter / clearDiceLog, §2) and the conditional
+write / CAS fix (§5). Source of truth for the client
+(`js/cloud.js`, `js/map-sync.js`, `js/rolls.js`, `js/sync-diff.js`)
+and the server (`api/party.js`, `api/combat.js`, `api/map.js`,
+`api/rolls.js`, `api/versions.js`, `lib/ops-store.js`). Staging only;
+production untouched.
 
 ## 1. Documents
 
@@ -65,9 +68,76 @@ never merges a legacy post.
 ### Op shapes
 
 **Party** — `upsertCharacter {character}` (full character object, id
-required; rejected if id is tombstoned), `deleteCharacter {id}`
-(removes the character, adds the id to `deletedCharacters`),
-`setRuleset {ruleset}` (`5e2014` | `5e2024` | `essentials`).
+required; rejected if id is tombstoned; used ONLY for genuinely new
+characters and Foundry imports — never for an edit to an existing
+character), `deleteCharacter {id}` (removes the character, adds the
+id to `deletedCharacters`), `setRuleset {ruleset}` (`5e2014` |
+`5e2024` | `essentials`), plus the field-level ops (30 Nov 2026):
+- `adjustHp {id, delta}` — a RELATIVE hit-point change, not "HP is
+  now N". Server rules mirror `dmPartyHp` (`js/combat.js`): temp HP
+  absorbs first, current floors at 0, healing caps at max and clears
+  death saves when current rises above 0. When adjustHp takes current
+  from above 0 to 0 the server appends the "<name> drops to 0 HP"
+  entry to that character's dice log as part of the same op — unless
+  the newest log entry already is that drop (the dealing browser
+  logged it locally and its appendRoll lands first in the same batch;
+  see §2a). Concurrent damage and healing both count instead of
+  last-write-wins.
+- `appendRoll {id, entry}` — append ONE entry to that character's
+  personal dice log, server-side, deduped by `uid` (same discipline
+  as `rolls.json`: a repeat uid is rejected `duplicate`, no rev
+  bump), newest first, capped at 60 like the client. The personal
+  log stays on the character; it is NOT moved to `rolls.json` (the
+  shared log is a different surface with DM-hide semantics).
+- `updateCharacter {id, fields}` — top-level fields only, each field
+  replaced whole. Whitelist: `name, level, race, className,
+  background, alignment, player, xp, speed, ac, abilities, saveProf,
+  skills, initMisc, hitDice, deathSaves, conditions, inspiration,
+  attacks, spells, spellSlots, spellcastingAbility, inventory, coins,
+  features, proficiencies, notes, story, limitedFeatures,
+  autoFeatures, appliedRaceASI, autoAC, hp`. `diceLog` is never
+  whitelisted (appendRoll / clearDiceLog own it); an unknown field is
+  a 400. A clash on the SAME field from two browsers is
+  last-write-wins per field — the later accepted write wins that
+  field, and other fields are unaffected. Same-field clashes are
+  rare (two browsers rarely toggle the same condition in the same
+  poll window); that rarity is why last-write-wins is acceptable.
+- `clearDiceLog {id}` — empties that character's personal dice log
+  (the sheet's Clear log button, which can no longer go through
+  updateCharacter now that `diceLog` is excluded from it).
+
+### 2a. Field-level party diff and merge (30 Nov 2026)
+
+`diffParty` (`js/sync-diff.js`) emits fine-grained ops instead of
+whole-character upserts wherever possible: an HP change becomes
+adjustHp with the delta against the adopted doc, or a whole-hp SET
+via updateCharacter when the change is not a damage/heal delta (max
+changed, temp raised, or temp dropped while current rose — a long
+rest, a direct temp edit); new dice-log entries become appendRoll,
+oldest first (the server unshifts each one, so oldest-first restores
+the local newest-first order), matched by uid — entries without a uid
+are legacy (pre-seeded, e.g. Corvum's example log) and are never
+sent; other top-level field changes become updateCharacter with only
+the changed fields. Log ops are emitted BEFORE the hp op in the same
+batch, so the server's drop-entry guard (above) sees the dealing
+browser's own drop entry first.
+
+One known imprecision, documented not hidden: a typed-in current-HP
+value while temp HP is present is sent as a total-HP delta (current
++ temp), applied temp-first — so the temp/current split can move
+while the total stays exact. Damage and healing (the paths that
+matter in combat) are exact.
+
+`mergeParty` is a field-level 3-way merge per character: an hp delta
+is rebased onto the server's HP (server HP + my delta), a whole-hp
+set wins, my new dice-log entries go on top of the server's log
+(deduped by uid, capped at 60; a clear keeps only entries the server
+gained since my baseline), every other field I changed wins, and
+everything else is the server's. A DM's damage and a player's roll
+on the same character, made from the same stale baseline, now both
+survive a 409 rebase — the regression the whole-character merge
+used to lose silently (30 Nov 2026, suite case
+`sync-field-dm-damage-vs-roll`).
 
 **Combat** — `setScalar {key, value}` (key in `active`, `started`,
 `fightMode`, `round`, `current`; type-checked), `addEntry {entry}`
@@ -99,12 +169,15 @@ label, total, detail, kind, at}`; the server assigns `seq`
 (monotonic) and dedupes by `uid`; entries capped at the last 50),
 `setHidden {hidden}` (boolean; the DM hide flag).
 
-Merge granularity: per entity id for characters / entries / tokens;
-per field-group where fields are independent (token x/y is one
-group, `ownerVisitorId` another; combat scalars last-write-wins by
-flush order — the later accepted write wins). Concurrent edits to
-the SAME character from two browsers: the later flushed write wins
-for that character; different characters merge cleanly.
+Merge granularity: per entity id for entries / tokens; per
+field-group where fields are independent (token x/y is one group,
+`ownerVisitorId` another; combat scalars last-write-wins by flush
+order — the later accepted write wins). For CHARACTERS the merge is
+per FIELD (§2a): HP deltas rebase, dice-log entries append, and
+every other top-level field is last-write-wins per field. Concurrent
+edits to DIFFERENT characters merge cleanly; concurrent edits to the
+same character merge field by field, so only a same-field clash
+loses — and then only that field.
 
 ## 3. Client: diff at commit time
 
@@ -133,11 +206,26 @@ and the local copy has content, the diff flushes it up as ops.
 **Conflicts / rebase.** On 409 the client adopts the 409 document,
 recomputes the diff against it (the rebase — ops whose target
 vanished are dropped; a locally-held character the server
-tombstoned is dropped locally, never re-upserted), and retries with
-the new baseRev, bounded at 3 attempts. After 3 failures it stops
+tombstoned is dropped locally, never re-upserted; a pending HP delta
+is rebased onto the server's HP, §2a), and retries with the new
+baseRev, bounded at 3 attempts. After 3 failures it stops
 auto-retrying and surfaces the conflict in the UI ("Sync conflict —
 reload to see the latest changes"); the next successful poll
 adoption clears the flag and retries once.
+
+**An adopt must never double-apply my own flushed ops.** The
+document a successful flush returns already contains the ops just
+sent, so adopting it through the field-level merge would rebase my
+own HP delta onto a server HP that already includes it (-7 becomes
+-14). `adoptPartyDoc` therefore takes `{ flushed: true }` on the
+flush-success path and keeps the live local state as-is — the
+returned document only becomes the new baseline, and the re-diff
+afterwards holds only edits made during the POST flight. The same
+skip applies to a redundant re-adopt of a document this browser
+already holds (serverRev + writeId already adopted — reachable when
+a stale versions poll fetches my own last write). Server tombstones
+still drop the character locally in both cases: a delete always
+wins.
 
 **Failed saves.** A failed save (network, 5xx) shows a visible "Not
 saved to cloud — retrying" state and retries with back-off (2s, 5s,
@@ -182,10 +270,9 @@ open, 15 s idle — the existing intervals, unchanged). Each tick:
 3. A document is fetched ONLY when its `{rev, writeId}` differs
    from the adopted one. A fetch is then a plain GET; the returned
    doc is merged into local state with a 3-way merge (the local edit
-   set is `diff(adopted, local)`; for each entity the server changed,
-   a locally-touched entity keeps its local value — it will win on
-   flush — everything else adopts the server value; server
-   tombstones drop the entity locally).
+   set is `diff(adopted, local)`; for characters the merge is
+   field-level, §2a — for combat/map the per-entity rule in §2
+   applies; server tombstones drop the entity locally).
 
 Measured burn (idle tab, map closed): 1 versions read / 15 s =
 240 Simple ops/hour. Idle with the map open: same 240/hour (was
@@ -209,6 +296,25 @@ writeId differs from the adopted one, so the loser refetches, its
 3-way merge sees its op missing from the server doc, recomputes the
 diff, and re-flushes the lost op against the new baseRev. No op is
 silently lost.
+
+That detection used to be the ONLY defence. Since 30 Nov 2026 the
+write itself is conditional (`lib/ops-store.js` `commitOps`, shared
+by all four stores): read → check the stored serverRev still equals
+baseRev → apply the ops → re-read and check again immediately
+before the put → put → verify by re-reading (rev AND writeId must
+be ours) → write `versions.json`. On a rev mismatch the writer gets
+**409** `conflict` with the current document and nothing is applied,
+so the concurrent same-baseRev case now produces exactly one 409
+for the loser instead of two 200s (suite case
+`sync-field-ifmatch-cas`).
+
+Honest residual limit: Blob offers no conditional put, so the window
+between the final re-read and the put cannot be closed — a writer
+held open across another writer's whole transaction can still
+overwrite it, and that case is still caught on the next poll by the
+`writeId` detector (the loser's op is missing from the server doc →
+re-flush), but it cannot be made to 409. The CAS narrows the
+both-200 case to that single step; it does not eliminate it.
 
 `versions.json` itself is a read-modify-write, so a cross-store race
 could lose one store's entry: each store's writer runs a CAS loop

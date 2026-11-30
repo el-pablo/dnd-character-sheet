@@ -13,8 +13,14 @@
    Merge granularity: per entity id for characters / entries / tokens;
    per field-group where fields are independent (token x/y is one
    group, ownerVisitorId another; combat scalars last-write-wins by
-   flush order). Concurrent edits to the SAME character from two
-   browsers: the later flushed write wins for that character. */
+   flush order). For CHARACTERS the merge is per FIELD (30 Nov 2026):
+   HP is a relative delta (adjustHp) rebased onto the server's HP, new
+   dice-log entries are appended (appendRoll), and every other
+   top-level field is last-write-wins per field (updateCharacter) —
+   so a DM's damage and a player's roll on the same character, made
+   from the same stale baseline, both survive a 409 rebase. A
+   whole-character upsert is only ever sent for a genuinely new
+   character (or a Foundry import). See SYNC_PROTOCOL.md §2. */
 
 /* JSON equality that treats key order as irrelevant (both sides come
    through JSON round-trips, but belt and braces). */
@@ -31,6 +37,95 @@ function syncById(list) {
 }
 
 /* ---- Party -------------------------------------------------------- */
+/* The top-level fields updateCharacter may replace whole
+   (SYNC_PROTOCOL.md §2). hp is a SET (a max change, a long rest); hp
+   changes from damage/healing go through adjustHp instead. diceLog is
+   never here: new entries go through appendRoll, a full clear through
+   clearDiceLog. */
+var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', 'alignment', 'player', 'xp', 'speed', 'ac', 'abilities', 'saveProf', 'skills', 'initMisc', 'hitDice', 'deathSaves', 'conditions', 'inspiration', 'attacks', 'spells', 'spellSlots', 'spellcastingAbility', 'inventory', 'coins', 'features', 'proficiencies', 'notes', 'story', 'limitedFeatures', 'autoFeatures', 'appliedRaceASI', 'autoAC', 'hp'];
+
+/* hp as stored on a character, with safe defaults. */
+function partyHpOf(c) {
+  var hp = (c && c.hp && typeof c.hp === 'object') ? c.hp : {};
+  return {
+    current: Math.max(0, +hp.current || 0),
+    max: Math.max(1, +hp.max || 1),
+    temp: Math.max(0, +hp.temp || 0)
+  };
+}
+/* Apply a relative HP delta with the same rules as dmPartyHp
+   (js/combat.js) and the server's adjustHp: temp absorbs first,
+   current floors at 0, healing caps at max. Returns the new hp. */
+function partyApplyHpDelta(hp, delta) {
+  var cur = partyHpOf({ hp: hp });
+  if (delta > 0) {
+    cur.current = Math.min(cur.max, cur.current + delta);
+  } else {
+    var amt = -delta;
+    var absorbed = Math.min(cur.temp, amt);
+    cur.temp -= absorbed;
+    cur.current = Math.max(0, cur.current - (amt - absorbed));
+  }
+  return cur;
+}
+/* How an hp change (adopted -> local) is expressed as an op:
+   - max changed, temp raised, or temp dropped while current rose
+     (a long rest, a direct temp edit): a whole-hp SET via
+     updateCharacter — the change is not a damage/heal delta.
+   - anything else (damage with temp absorption, damage with no temp,
+     healing, a typed-in current value): adjustHp with the TOTAL delta
+     (current + temp), so concurrent damage and healing both count
+     instead of last-write-wins. The one known imprecision: a typed-in
+     current value while temp HP is present is applied as a total-HP
+     change (temp absorbs first), so the temp/current split can move
+     while the total stays exact — see SYNC_PROTOCOL.md §2. */
+function partyHpOp(aChar, lChar) {
+  var a = partyHpOf(aChar), l = partyHpOf(lChar);
+  if (syncSame(a, l)) return null;
+  if (l.max !== a.max) return { kind: 'set' };
+  var totalDelta = (l.current + l.temp) - (a.current + a.temp);
+  if (l.temp !== a.temp) {
+    if (l.temp < a.temp && totalDelta < 0) return { kind: 'delta', delta: totalDelta };
+    return { kind: 'set' };
+  }
+  if (totalDelta === 0) return null;
+  return { kind: 'delta', delta: totalDelta };
+}
+/* The fine-grained form of one character's change (adopted -> local):
+   an hp op (adjustHp delta or whole-hp set), dice-log ops, and the
+   changed whitelisted fields. Shared by diffParty (what to send) and
+   mergeParty (what I touched, for the 3-way rebase). */
+function partyCharFieldDiff(aChar, lChar) {
+  var out = { hpOp: null, logOps: [], fields: {} };
+  if (!aChar || !lChar) return out;
+  out.hpOp = partyHpOp(aChar, lChar);
+  /* Dice log: new entries (uids in local but not in adopted) become
+     appendRoll, oldest first — the server unshifts each one, so
+     sending oldest-first restores the local newest-first order.
+     Entries without a uid are legacy (pre-seeded, e.g. Corvum's
+     example log): they can only have come from the server, so there
+     is nothing new to send. A local log that is empty while the
+     adopted one is not is a Clear — clearDiceLog. */
+  var aLog = Array.isArray(aChar.diceLog) ? aChar.diceLog : [];
+  var lLog = Array.isArray(lChar.diceLog) ? lChar.diceLog : [];
+  if (!lLog.length && aLog.length) {
+    out.logOps.push({ op: 'clearDiceLog', id: lChar.id });
+  } else {
+    var aUids = {};
+    aLog.forEach(function (e) { if (e && e.uid) aUids[e.uid] = true; });
+    var fresh = [];
+    lLog.forEach(function (e) { if (e && e.uid && !aUids[e.uid]) fresh.push(e); });
+    for (var i = fresh.length - 1; i >= 0; i--) {
+      out.logOps.push({ op: 'appendRoll', id: lChar.id, entry: syncClone(fresh[i]) });
+    }
+  }
+  PARTY_UPDATE_FIELDS.forEach(function (f) {
+    if (f === 'hp') return; /* hp goes through hpOp above */
+    if (!syncSame(aChar[f], lChar[f])) out.fields[f] = syncClone(lChar[f]);
+  });
+  return out;
+}
+
 function diffParty(adopted, localChars, localRuleset) {
   var ops = [];
   var removals = []; /* ids to drop locally: server tombstoned them */
@@ -42,12 +137,25 @@ function diffParty(adopted, localChars, localRuleset) {
   Object.keys(lChars).forEach(function (id) {
     if (tomb.indexOf(id) !== -1) removals.push(id);
   });
-  /* Upserts: new or changed characters (excluding tombstoned ones). */
+  /* Fine-grained ops per changed character (upsert only for genuinely
+     new characters). Log ops come FIRST: when the change is lethal
+     damage the dealing browser logged the drop locally, and the
+     server's adjustHp must see that entry before it decides whether
+     to add its own — otherwise the drop is logged twice. */
   Object.keys(lChars).forEach(function (id) {
     if (tomb.indexOf(id) !== -1) return;
-    if (!aChars[id] || !syncSame(aChars[id], lChars[id])) {
+    if (!aChars[id]) {
       ops.push({ op: 'upsertCharacter', character: syncClone(lChars[id]) });
+      return;
     }
+    if (syncSame(aChars[id], lChars[id])) return;
+    var d = partyCharFieldDiff(aChars[id], lChars[id]);
+    d.logOps.forEach(function (op) { ops.push(op); });
+    if (d.hpOp) {
+      if (d.hpOp.kind === 'delta') ops.push({ op: 'adjustHp', id: id, delta: d.hpOp.delta });
+      else d.fields.hp = syncClone(partyHpOf(lChars[id]));
+    }
+    if (Object.keys(d.fields).length) ops.push({ op: 'updateCharacter', id: id, fields: d.fields });
   });
   /* Deletes: in the adopted doc but gone locally. */
   Object.keys(aChars).forEach(function (id) {
@@ -61,16 +169,73 @@ function diffParty(adopted, localChars, localRuleset) {
   return { ops: ops, removals: removals };
 }
 
+/* Field-level 3-way merge for one character this session touched:
+   `a` is the baseline it was touched against, `s` is the server's
+   version, `l` is the live local object. The merged content is
+   written INTO `l` (identity preserved, so the open sheet stays
+   bound). Rules per field: an hp delta is rebased onto the server's
+   HP; a whole-hp set wins; my new dice-log entries go on top of the
+   server's log; every other field I changed wins, everything else is
+   the server's. */
+function mergePartyChar(a, s, l) {
+  var merged = syncClone(s);
+  var d = partyCharFieldDiff(a, l);
+  if (d.hpOp) {
+    if (d.hpOp.kind === 'delta') {
+      merged.hp = partyApplyHpDelta(s.hp, d.hpOp.delta);
+      /* The server's adjustHp clears death saves when the rebased HP
+         rises above 0 from 0 — mirror it here when I did not touch
+         death saves myself (my own death-save change wins below). */
+      if (!d.fields.deathSaves && partyHpOf(s).current === 0 && merged.hp.current > 0) {
+        merged.deathSaves = { succ: 0, fail: 0 };
+      }
+    } else {
+      merged.hp = syncClone(partyHpOf(l));
+    }
+  }
+  /* Dice log: my new entries on top of the server's log (deduped by
+     uid, newest first, capped at 60). A clear keeps only entries the
+     server gained since my baseline (another browser's new rolls). */
+  var aLog = Array.isArray(a.diceLog) ? a.diceLog : [];
+  var sLog = Array.isArray(s.diceLog) ? s.diceLog : [];
+  var lLog = Array.isArray(l.diceLog) ? l.diceLog : [];
+  if (!lLog.length && aLog.length) {
+    var aUids = {};
+    aLog.forEach(function (e) { if (e && e.uid) aUids[e.uid] = true; });
+    merged.diceLog = sLog.filter(function (e) { return e && e.uid && !aUids[e.uid]; });
+  } else {
+    var aUids2 = {};
+    aLog.forEach(function (e) { if (e && e.uid) aUids2[e.uid] = true; });
+    var seen = {};
+    var myNew = [];
+    lLog.forEach(function (e) {
+      if (e && e.uid && !aUids2[e.uid] && !seen[e.uid]) { seen[e.uid] = true; myNew.push(syncClone(e)); }
+    });
+    var rest = [];
+    sLog.forEach(function (e) {
+      if (e && e.uid) {
+        if (!seen[e.uid]) { seen[e.uid] = true; rest.push(syncClone(e)); }
+      } else {
+        rest.push(syncClone(e)); /* legacy entries: keep the server's copy */
+      }
+    });
+    merged.diceLog = myNew.concat(rest).slice(0, 60);
+  }
+  /* Every other field I changed wins; everything else is the server's. */
+  Object.keys(d.fields).forEach(function (f) {
+    if (f === 'hp') return; /* handled above */
+    merged[f] = syncClone(d.fields[f]);
+  });
+  /* Write the merged content into the live local object, preserving
+     its identity (the open sheet is bound to it). */
+  Object.keys(merged).forEach(function (k) { l[k] = merged[k]; });
+  Object.keys(l).forEach(function (k) { if (!(k in merged)) delete l[k]; });
+}
+
 /* Merge a newer server party doc into local characters. Returns the
    new local character list (the caller assigns it to state.characters
    and saves locally). */
 function mergeParty(adopted, server, localChars) {
-  var localOps = diffParty(adopted, localChars).ops;
-  var touched = {};
-  localOps.forEach(function (op) {
-    if (op.character) touched[op.character.id] = true;
-    if (op.id) touched[op.id] = true;
-  });
   var aChars = syncById(adopted && adopted.characters);
   var sChars = syncById(server && server.characters);
   var lChars = syncById(localChars);
@@ -81,22 +246,37 @@ function mergeParty(adopted, server, localChars) {
   Object.keys(sChars).forEach(function (id) {
     seen[id] = true;
     if (tomb.indexOf(id) !== -1) return; /* cannot happen; defensive */
-    if (touched[id]) {
-      /* This session edited this character: the local object is the
-         live one the open sheet is bound to — keep its identity, so
-         edits made after this adoption still reach state.characters
-         instead of a detached copy. (Cloning here used to orphan the
-         open sheet: the next roll edited the old object, the flush
-         diffed the new clones and found nothing, and the roll was
-         silently lost.) */
-      if (lChars[id]) { out.push(lChars[id]); return; }
-      return; /* local deleted it: the delete stands, do not resurrect */
+    var s = sChars[id], l = lChars[id], a = aChars[id];
+    if (!l) {
+      /* Local does not hold it: adopt it when local never had it
+         (new from the server); when local HAD it and no longer does,
+         local deleted it — the delete stands, do not resurrect. */
+      if (!a) out.push(syncClone(s));
+      return;
     }
-    /* Unchanged remotely (same content as the local copy): keep the
-       local object for the same reason. Only a genuine remote change
-       replaces the object — and then the caller re-binds the sheet. */
-    if (lChars[id] && syncSame(lChars[id], sChars[id])) { out.push(lChars[id]); return; }
-    out.push(syncClone(sChars[id]));
+    if (!a) {
+      /* Both sides added it (same id, e.g. the same Foundry import
+         on two browsers): keep the live local object — its flush
+         will upsert it. */
+      out.push(l);
+      return;
+    }
+    if (syncSame(a, l)) {
+      /* Untouched locally: adopt the server's value. Content-identical
+         to local: keep the live local object for the same reason as
+         before (sheet bindings). Only a genuine remote change
+         replaces the object — and then the caller re-binds the sheet. */
+      if (syncSame(l, s)) { out.push(l); return; }
+      out.push(syncClone(s));
+      return;
+    }
+    /* Touched locally: field-level 3-way merge (see mergePartyChar).
+       This is the rebase that used to keep the whole local copy and
+       silently drop the other browser's change: a DM's damage to a
+       character the player also rolled on now survives, because the
+       merge keeps the server's HP and the player's new log entry. */
+    mergePartyChar(a, s, l);
+    out.push(l);
   });
   /* Local-only characters the server has never seen (pending adds). */
   Object.keys(lChars).forEach(function (id) {

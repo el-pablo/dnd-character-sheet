@@ -9,6 +9,30 @@
        delete elsewhere wins over a stale upsert).
      deleteCharacter {id} — removes the character and tombstones the id.
      setRuleset {ruleset} — "5e2014" | "5e2024" | "essentials".
+     adjustHp {id, delta} — RELATIVE hp change (SYNC_PROTOCOL.md §2):
+       damage is a negative delta, healing positive. Temp HP absorbs
+       first, current floors at 0, healing caps at max and clears
+       death saves when current goes above 0 — the same rules as
+       dmPartyHp (js/combat.js). When the op takes current from above
+       0 to 0 the server appends the "drops to 0 HP" entry to that
+       character's dice log itself (the client cannot know the outcome
+       from stale HP), unless the newest entry already is one (the
+       dealing browser logged it locally in the same batch — the
+       client emits its log ops before its hp op, so the server sees
+       it first). Rejected when the character is not found.
+     appendRoll {id, entry} — append ONE entry to that character's own
+       dice log (newest first, capped at 60), deduped by uid. A roll
+       never rewrites the whole character. Rejected duplicate / not-found.
+     updateCharacter {id, fields} — top-level fields only, each
+       replaced whole, from the whitelist below. Same-field clashes
+       are last-write-wins per field (SYNC_PROTOCOL.md §2). hp may be
+       set whole here (a max change, a long rest); damage/healing go
+       through adjustHp. diceLog is NOT whitelisted — use appendRoll /
+       clearDiceLog.
+     clearDiceLog {id} — empties that character's dice log (the Clear
+       log button).
+   Writes are conditional (ops.commitOps): read → baseRev check →
+   apply → re-read check → put → verify, 409 if the rev moved.
    Data lives in the team's private Vercel Blob store (dnd-party).
    Blob plumbing (CORS, credential check, the web-stream reader, body
    parsing, error mapping) lives in lib/blob-store.js and is shared with
@@ -33,6 +57,50 @@ function badOp(msg) {
   var e = new Error(msg);
   e.status = 400; e.code = 'bad_op';
   return e;
+}
+
+/* The updateCharacter field whitelist: the top-level fields the sheet
+   mutates independently (SYNC_PROTOCOL.md §2). hp is a set (a max
+   change, a long rest); damage/healing go through adjustHp. diceLog
+   is never here — new entries go through appendRoll, a full clear
+   through clearDiceLog. */
+var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', 'alignment', 'player', 'xp', 'speed', 'ac', 'abilities', 'saveProf', 'skills', 'initMisc', 'hitDice', 'deathSaves', 'conditions', 'inspiration', 'attacks', 'spells', 'spellSlots', 'spellcastingAbility', 'inventory', 'coins', 'features', 'proficiencies', 'notes', 'story', 'limitedFeatures', 'autoFeatures', 'appliedRaceASI', 'autoAC', 'hp'];
+
+var srvUidCounter = 0;
+function serverLogUid() {
+  srvUidCounter++;
+  return 'l-srv-' + Date.now().toString(36) + '-' + srvUidCounter;
+}
+
+/* Relative HP change, mirroring dmPartyHp (js/combat.js) and the
+   sheet's hpChange (js/bindings.js): temp HP absorbs first, current
+   floors at 0, healing caps at max and clears death saves when
+   current goes above 0. Returns true when current went from above 0
+   to 0 (the caller logs the drop). */
+function applyHpDelta(c, delta) {
+  if (!c.hp || typeof c.hp !== 'object') c.hp = { current: 0, max: 1, temp: 0 };
+  var before = Math.max(0, +c.hp.current || 0);
+  var max = Math.max(1, +c.hp.max || 1);
+  var temp = Math.max(0, +c.hp.temp || 0);
+  if (delta > 0) {
+    c.hp.current = Math.min(max, before + delta);
+    c.hp.max = max;
+    c.hp.temp = temp;
+    if (c.hp.current > 0) c.deathSaves = { succ: 0, fail: 0 };
+    return false;
+  }
+  var amt = -delta;
+  var absorbed = Math.min(temp, amt);
+  c.hp.temp = temp - absorbed;
+  c.hp.current = Math.max(0, before - (amt - absorbed));
+  c.hp.max = max;
+  return before > 0 && c.hp.current === 0;
+}
+
+function findChar(doc, id) {
+  var found = null;
+  (doc.characters || []).forEach(function (x) { if (x && x.id === id) found = x; });
+  return found;
 }
 
 /* Apply one op to the party doc. Returns 'applied' or
@@ -68,7 +136,105 @@ function applyOp(doc, op) {
     doc.ruleset = op.ruleset;
     return 'applied';
   }
+  if (op.op === 'adjustHp') {
+    var hid = String(op.id || '');
+    if (!hid) throw badOp('adjustHp needs an id');
+    if (typeof op.delta !== 'number' || !isFinite(op.delta) || Math.floor(op.delta) !== op.delta || op.delta === 0) {
+      throw badOp('adjustHp needs a non-zero integer delta');
+    }
+    var hch = findChar(doc, hid);
+    if (!hch) return 'rejected:not-found';
+    var dropped = applyHpDelta(hch, op.delta);
+    if (dropped) {
+      /* The dealing browser logged the drop locally when it knew
+         (dmPartyHp / hpChange) and its appendRoll lands before this
+         op in the same batch — so a newest entry that already is the
+         drop means the entry exists; do not add a second one. */
+      if (!Array.isArray(hch.diceLog)) hch.diceLog = [];
+      var newest = hch.diceLog[0];
+      if (!newest || newest.label !== (hch.name || '') + ' drops to 0 HP' || +newest.total !== 0) {
+        hch.diceLog.unshift({
+          uid: serverLogUid(),
+          t: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+          label: (hch.name || 'Character') + ' drops to 0 HP',
+          total: 0, detail: 'Unconscious — death saves begin', kind: ''
+        });
+        if (hch.diceLog.length > 60) hch.diceLog.length = 60;
+      }
+    }
+    return 'applied';
+  }
+  if (op.op === 'appendRoll') {
+    var rid = String(op.id || '');
+    if (!rid) throw badOp('appendRoll needs an id');
+    var rch = findChar(doc, rid);
+    if (!rch) return 'rejected:not-found';
+    var rent = op.entry;
+    if (!rent || typeof rent !== 'object' || !rent.uid || typeof rent.uid !== 'string' || !isFinite(+rent.total)) {
+      throw badOp('appendRoll needs a valid entry with a uid');
+    }
+    if (!Array.isArray(rch.diceLog)) rch.diceLog = [];
+    var rseen = false;
+    rch.diceLog.forEach(function (x) { if (x && x.uid === rent.uid) rseen = true; });
+    if (rseen) return 'rejected:duplicate';
+    rch.diceLog.unshift({
+      uid: String(rent.uid).slice(0, 80),
+      t: typeof rent.t === 'string' ? rent.t : '',
+      label: String(rent.label || '').slice(0, 200),
+      total: +rent.total,
+      detail: String(rent.detail || '').slice(0, 500),
+      kind: (rent.kind === 'crit' || rent.kind === 'fumble') ? rent.kind : ''
+    });
+    if (rch.diceLog.length > 60) rch.diceLog.length = 60;
+    return 'applied';
+  }
+  if (op.op === 'updateCharacter') {
+    var uid3 = String(op.id || '');
+    if (!uid3) throw badOp('updateCharacter needs an id');
+    var uch = findChar(doc, uid3);
+    if (!uch) return 'rejected:not-found';
+    if (!op.fields || typeof op.fields !== 'object' || !Object.keys(op.fields).length) {
+      throw badOp('updateCharacter needs non-empty fields');
+    }
+    var badField = null;
+    Object.keys(op.fields).forEach(function (f) { if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) badField = f; });
+    if (badField) throw badOp('updateCharacter field not whitelisted: ' + badField);
+    Object.keys(op.fields).forEach(function (f) {
+      if (f === 'hp' && op.fields.hp && typeof op.fields.hp === 'object') {
+        var nhp = {
+          current: Math.max(0, +op.fields.hp.current || 0),
+          max: Math.max(1, +op.fields.hp.max || 1),
+          temp: Math.max(0, +op.fields.hp.temp || 0)
+        };
+        nhp.current = Math.min(nhp.max, nhp.current);
+        uch.hp = nhp;
+      } else if (f === 'deathSaves' && op.fields.deathSaves && typeof op.fields.deathSaves === 'object') {
+        uch.deathSaves = {
+          succ: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.succ || 0))),
+          fail: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.fail || 0)))
+        };
+      } else {
+        uch[f] = JSON.parse(JSON.stringify(op.fields[f]));
+      }
+    });
+    return 'applied';
+  }
+  if (op.op === 'clearDiceLog') {
+    var cid = String(op.id || '');
+    if (!cid) throw badOp('clearDiceLog needs an id');
+    var cch = findChar(doc, cid);
+    if (!cch) return 'rejected:not-found';
+    cch.diceLog = [];
+    return 'applied';
+  }
   throw badOp('unknown op: ' + String(op.op));
+}
+
+async function readPartyDoc() {
+  var doc = (await lib.readJsonBlob(KEY)) || emptyParty();
+  if (!Array.isArray(doc.characters)) doc.characters = [];
+  if (!Array.isArray(doc.deletedCharacters)) doc.deletedCharacters = [];
+  return doc;
 }
 
 module.exports = async (req, res) => {
@@ -81,7 +247,7 @@ module.exports = async (req, res) => {
     if (req.method === 'GET') {
       const party = await lib.readJsonBlob(KEY);
       if (!party) {
-        return res.status(200).json(Object.assign(emptyParty(), { blobConfigured: info.blobConfigured, diag: info.diag }));
+        return res.status(200).json(Object.assign(emptyParty(), { rev: 0, blobConfigured: info.blobConfigured, diag: info.diag }));
       }
       return res.status(200).json({
         serverRev: ops.serverRevOf(party),
@@ -107,35 +273,22 @@ module.exports = async (req, res) => {
         }
         return res.status(parsed.status || 400).json({ error: parsed.error });
       }
-      var doc = (await lib.readJsonBlob(KEY)) || emptyParty();
-      if (!Array.isArray(doc.characters)) doc.characters = [];
-      if (!Array.isArray(doc.deletedCharacters)) doc.deletedCharacters = [];
-      if (parsed.baseRev !== ops.serverRevOf(doc)) {
-        return ops.conflictDoc(res, doc, 'conflict');
+      /* Conditional write (ops.commitOps): 409 when the rev moved
+         between the client's read and this write. */
+      var result = await ops.commitOps(lib, KEY, {
+        store: 'party', baseRev: parsed.baseRev, ops: parsed.ops,
+        readDoc: readPartyDoc, applyOp: applyOp
+      });
+      if (result.status === 'conflict') {
+        return ops.conflictDoc(res, result.doc, 'conflict');
       }
-      var applied = [], rejected = [];
-      for (var i = 0; i < parsed.ops.length; i++) {
-        var r;
-        try { r = applyOp(doc, parsed.ops[i]); } catch (e) {
-          if (e && e.status) return res.status(e.status).json({ error: e.code || 'bad_op', detail: String(e.message || '').slice(0, 200) });
-          throw e;
-        }
-        if (r === 'applied') applied.push(parsed.ops[i].op);
-        else rejected.push(ops.rejectedOp(parsed.ops[i], String(r).replace('rejected:', '')));
+      if (result.status === 'bad') {
+        return res.status(400).json({ error: result.error, detail: result.detail });
       }
-      if (!applied.length) {
-        return res.status(200).json(Object.assign({}, doc, {
-          ok: true, serverRev: ops.serverRevOf(doc), writeId: doc.writeId || null,
-          rev: ops.serverRevOf(doc),
-          applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
-        }));
-      }
-      ops.stampDoc(doc);
-      await lib.putJson(KEY, doc);
-      await ops.writeVersions('party', doc.serverRev, doc.writeId);
+      var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {
-        ok: true, rev: doc.serverRev,
-        applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
+        ok: true, rev: ops.serverRevOf(doc),
+        applied: result.applied, rejected: result.rejected, blobConfigured: info.blobConfigured
       }));
     }
 
