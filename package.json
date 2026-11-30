@@ -1,0 +1,1 @@
+{"dependencies":{"@vercel/blob":"^2.8.0"},"description":"Shared D&D 5e party character sheet with cloud persistence on Vercel Blob","name":"dnd-character-sheet","private":true,"version":"1.0.0","devDependencies":{"playwright":"^1.65.1"}}

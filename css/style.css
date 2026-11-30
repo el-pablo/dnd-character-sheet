@@ -1,0 +1,287 @@
+:root{
+  --bg:#f3ead8; --bg2:#ece0c8; --card:#fffaf0; --card2:#f7ecd7; --ink:#241a12; --muted:#6f5d49;
+  --line:#d8c6a3; --line2:#c4ab7d; --accent:#8a2323; --accent2:#6d1818; --gold:#9a741f; --gold-bg:#f3e3b8;
+  --good:#2e6b30; --bad:#9c1f1f; --chip:#efe3cb; --input:#fffdf7; --shadow:0 6px 22px rgba(60,35,10,.14);
+  --roll-bg:#241a12; --roll-ink:#f7ecd7;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#171310; --bg2:#1e1915; --card:#241e18; --card2:#2b231b; --ink:#f0e6d2; --muted:#b8a88e;
+    --line:#4a3b28; --line2:#5d4a30; --accent:#c0453e; --accent2:#a3332d; --gold:#d2a94e; --gold-bg:#3a2f18;
+    --good:#7fc483; --bad:#e88; --chip:#33291d; --input:#1c1712; --shadow:0 6px 22px rgba(0,0,0,.45);
+    --roll-bg:#f0e6d2; --roll-ink:#241a12;
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;font-size:15px;line-height:1.45}
+h1,h2,h3,.serif{font-family:"Source Serif 4",Georgia,serif}
+.display{font-family:Cinzel,Georgia,serif;letter-spacing:.02em}
+button{font:inherit;cursor:pointer;min-height:40px;border-radius:8px;border:1px solid var(--line2);background:var(--card);color:var(--ink);padding:8px 14px;font-weight:600}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent2);color:#fff}
+button.primary:hover{background:var(--accent2)}
+button.ghost{background:transparent}
+button.small{min-height:36px;padding:5px 10px;font-size:13px}
+button.danger{color:var(--bad)}
+input,select,textarea{font:inherit;color:var(--ink);background:var(--input);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:40px;width:100%}
+input[type=number]{text-align:center}
+textarea{min-height:90px;resize:vertical;line-height:1.5}
+/* Long text fields (story details, notes, features, proficiencies):
+   locked = collapsed preview (first ~3 lines, Show more/less);
+   editing = auto-growing textarea capped at 420px. */
+textarea.autogrow{resize:none;overflow-y:hidden;max-height:420px}
+.longtext-block{margin-bottom:10px}
+.longtext-preview{white-space:pre-wrap;word-wrap:break-word;line-height:1.5}
+.longtext-preview.clamped{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.longtext-preview.clickable{cursor:pointer}
+.longtext-meta{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px}
+.longtext-meta .longtext-count{margin-right:auto}
+.longtext-empty{padding:2px 0}
+/* Fight mode (experiment): darker, red accent. Tasteful on purpose —
+   no flashing, no sound, no blocking modals. The theme is a body
+   class, so it never touches character data. */
+body.fight-mode{--bg:#1a0e0c;--bg2:#241413;--card:#2b1712;--card2:#351d17;--ink:#f6e9d8;--muted:#cba48f;--line:#5c3325;--line2:#7c4230;--accent:#d8402a;--accent2:#b02a1a;--gold:#e8b13c;--gold-bg:#3d2c12;--good:#7fc483;--bad:#ff7a6b;--chip:#3a221a;--input:#241310;--shadow:0 6px 22px rgba(0,0,0,.5);--roll-bg:#d8402a;--roll-ink:#fff}
+body.fight-mode .sheet-head{border-color:var(--accent);border-top:5px solid var(--accent)}
+.fight-badge{display:inline-block;background:var(--accent);color:#fff;font-weight:800;letter-spacing:.08em;font-size:13px;border-radius:99px;padding:6px 12px;margin-bottom:10px}
+.hpbar-big{height:16px;background:var(--bg2);border:1px solid var(--line);border-radius:99px;overflow:hidden;margin:6px 0}
+body.fight-mode .hpbar-big{height:24px}
+.hpbar-big .hpfill.bloodied-fill{background:var(--bad)}
+.bloodied-tag{background:var(--bad);color:#fff;border-color:var(--bad)}
+.turn-order{display:grid;gap:6px}
+.turn-row{display:flex;align-items:center;gap:8px;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+.turn-row.turn-current{background:var(--gold-bg);border-color:var(--gold)}
+.turn-row .tname{flex:1;font-weight:700}
+.turn-row .tinit{white-space:nowrap;font-weight:700}
+.turn-now{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--gold);background:var(--card);border:1px solid var(--gold);border-radius:99px;padding:3px 8px;white-space:nowrap}
+.turn-next{font-size:11px;font-weight:700;color:var(--muted);white-space:nowrap}
+/* Party HP strip (fight mode only): one compact HP line per character
+   in the party roster, in the sticky nav under the quick bar, so the
+   whole party's HP is visible on every tab during combat. It is a
+   horizontally scrollable row, never a wrapping stack — on a narrow
+   phone it scrolls sideways instead of pushing the summary bar off
+   the screen. Manual foes have no HP, so they are not in the strip. */
+.party-hp-strip{display:flex;gap:8px;align-items:stretch;overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 8px;box-shadow:var(--shadow);margin-bottom:8px;scrollbar-width:thin}
+.party-hp-strip>*{flex:0 0 auto}
+.party-hp-label{align-self:center;font-size:11px;font-weight:800;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);white-space:nowrap;padding:0 4px}
+.party-hp-line{min-width:168px;max-width:220px;display:grid;gap:3px;text-align:left;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:7px 10px;cursor:pointer}
+.party-hp-line:hover{border-color:var(--accent)}
+.party-hp-line.party-hp-active{border-color:var(--gold);background:var(--gold-bg)}
+.party-hp-line.party-hp-bloodied{border-color:var(--bad)}
+.party-hp-line.party-hp-down{border-color:var(--bad);background:var(--card)}
+.ph-name{font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ph-you{color:var(--gold);font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase}
+.ph-hp{font-weight:700;font-size:13px;white-space:nowrap}
+.ph-bar{height:8px;background:var(--bg2);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.ph-fill{display:block;height:100%;background:var(--good)}
+.ph-fill.bloodied-fill{background:var(--bad)}
+.ph-tag{font-size:11px;font-weight:800;color:var(--bad);white-space:nowrap}
+.down-box{border:2px solid var(--bad);background:var(--card)}
+.down-box h2{border-bottom-color:var(--bad)}
+/* Initiative prompt: the banner a player sees on their sheet while
+   combat is waiting for their roll — on every tab, not just Combat. */
+.init-prompt{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--card);border:2px solid var(--gold);border-radius:10px;padding:10px 12px;margin:0 0 12px;font-size:15px}
+/* DM combat view: the DM's own screen for running an encounter.
+   Foes live here only — never in the roster, never in a character
+   sheet, never in the party file. Party rows here let the DM damage
+   or heal a character without opening their sheet. */
+.dm-foe-hp{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.dm-foe-hp input[type=number]{max-width:80px}
+.dm-party-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-bottom:6px}
+.dm-party-row .dp-name{font-weight:700;min-width:110px}
+.dm-party-row .dp-hp{font-weight:700;white-space:nowrap}
+.dm-party-row .hpbar{flex:1;min-width:80px}
+.dm-party-row input[type=number]{max-width:80px}
+label{font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);display:block;margin-bottom:4px}
+.wrap{max-width:1180px;margin:0 auto;padding:14px 14px 90px}
+.toolbar{position:sticky;top:0;z-index:40;background:var(--bg);border-bottom:2px solid var(--accent);padding:10px 0 12px;margin-bottom:16px}
+.toolbar-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.toolbar .spacer{flex:1}
+.lbl-short{display:none}
+.more-menu{margin-top:8px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;display:grid;gap:8px;box-shadow:var(--shadow)}
+.more-menu[hidden]{display:none}
+.more-title{font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
+.more-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.more-row select{width:auto;min-height:40px}
+@media (max-width:560px){
+  .toolbar{padding:6px 0 8px}
+  .toolbar-row{flex-wrap:nowrap;gap:6px}
+  .toolbar-row .spacer{flex:0 0 2px}
+  .toolbar button{min-height:36px;padding:6px 9px;font-size:13px}
+  .rollmode button{min-height:36px;padding:6px 7px;font-size:12px}
+  .lbl-full{display:none}
+  .lbl-short{display:inline}
+}
+.rollmode{display:flex;border:1px solid var(--line2);border-radius:9px;overflow:hidden}
+.rollmode button{border:0;border-radius:0;min-height:40px;background:var(--card);padding:8px 12px}
+.rollmode button.on{background:var(--roll-bg);color:var(--roll-ink)}
+.hint{font-size:13px;color:var(--muted);margin:8px 0 0}
+/* Roster */
+.roster-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.hero-card{background:var(--card);border:1px solid var(--line);border-top:5px solid var(--accent);border-radius:12px;padding:16px;box-shadow:var(--shadow);cursor:pointer;text-align:left;width:100%}
+.hero-card:hover{border-color:var(--accent)}
+.hero-card h3{margin:0 0 2px;font-size:21px}
+.hero-meta{color:var(--muted);font-size:13px;margin-bottom:10px}
+.stat-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.stat-pill{background:var(--chip);border-radius:8px;padding:6px 10px;font-size:13px;font-weight:600}
+.hpbar{height:12px;background:var(--bg2);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.hpfill{height:100%;background:var(--good);transition:width .2s}
+.cond-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.cond-tag{background:var(--gold-bg);color:var(--ink);border:1px solid var(--gold);font-size:11px;font-weight:700;border-radius:99px;padding:3px 8px}
+.card-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.empty{background:var(--card);border:1.5px dashed var(--line2);border-radius:12px;padding:28px 20px;text-align:center}
+.empty h2{margin:0 0 6px}
+/* Sheet layout */
+.sheet-head{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:var(--shadow);margin-bottom:14px}
+.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px}
+.grid-head2{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:10px}
+.cols{display:grid;grid-template-columns:340px 1fr;gap:14px;align-items:start}
+.col-stack{display:grid;gap:14px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
+.panel h2{margin:0 0 10px;font-size:19px;border-bottom:2px solid var(--accent);padding-bottom:6px}
+.panel h3{margin:14px 0 6px;font-size:15px}
+.abilities{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.ability{background:var(--card2);border:1px solid var(--line2);border-radius:10px;padding:8px 6px;text-align:center}
+.ability .aname{font-size:11px;font-weight:800;letter-spacing:.08em;color:var(--muted)}
+.ability .amod{font-family:Cinzel,serif;font-size:26px;font-weight:800;line-height:1.1;cursor:pointer;border-radius:8px;padding:2px}
+.ability .amod:hover{background:var(--gold-bg)}
+.ability input{max-width:64px;margin:4px auto 0;padding:4px;font-weight:700}
+.save-line,.skill-line{display:flex;align-items:center;gap:8px;padding:5px 4px;border-radius:7px}
+.save-line:hover,.skill-line:hover{background:var(--card2)}
+.prof-dot{width:36px;height:36px;min-height:36px;border-radius:50%;padding:0;font-size:15px;flex:none;display:flex;align-items:center;justify-content:center}
+.prof-dot.p1{background:var(--ink);color:var(--bg)}
+.prof-dot.p2{background:var(--accent);color:#fff;border-color:var(--accent2)}
+.roll-num{min-width:44px;text-align:center;font-weight:800;font-size:16px;cursor:pointer;border-radius:7px;padding:6px 2px;background:var(--chip)}
+.roll-num:hover{background:var(--gold-bg)}
+.line-name{flex:1;font-size:14px}
+.line-name small{color:var(--muted)}
+.big-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.big-stat{background:var(--card2);border:1px solid var(--line2);border-radius:10px;text-align:center;padding:10px 4px}
+.big-stat .v{font-family:Cinzel,serif;font-size:26px;font-weight:800}
+.big-stat .k{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.hp-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.hp-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.hp-actions input{flex:1;min-width:80px}
+.pips{display:flex;gap:6px;align-items:center}
+.pip{width:36px;height:36px;min-height:36px;border-radius:50%;padding:0;font-size:14px}
+.pip.on-s{background:var(--good);color:#fff;border-color:var(--good)}
+.pip.on-f{background:var(--bad);color:#fff;border-color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
+td{padding:5px 4px;border-bottom:1px solid var(--line);vertical-align:middle}
+td input,td select{min-height:36px;padding:5px 7px}
+.slot-row{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
+.slot-pips{display:flex;gap:5px;flex-wrap:wrap}
+.slot-pip{width:36px;height:36px;min-height:36px;border-radius:8px;padding:0;font-size:13px}
+.slot-pip.used{background:var(--bg2);color:var(--muted);text-decoration:line-through}
+/* Spells grouped by level: compact rows, Cast inline, notes as a small
+   muted second line. */
+.spell-group-h{margin:14px 0 6px;font-size:15px}
+.spell-group{display:grid;gap:4px}
+.spell-row{display:flex;gap:6px;align-items:center}
+.spell-row .spell-name{flex:1;min-width:0}
+.spell-row .spell-lvl{max-width:52px;text-align:center}
+.spell-prep{display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap}
+.spell-notes{padding:0 0 2px 2px}
+.cond-grid{display:flex;flex-wrap:wrap;gap:6px}
+.cond-btn.on{background:var(--accent);color:#fff;border-color:var(--accent2)}
+.dice-row{display:flex;flex-wrap:wrap;gap:6px}
+.dice-row button{min-width:52px}
+.log{max-height:300px;overflow:auto;display:grid;gap:6px}
+.log-item{background:var(--card2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px}
+.log-item .lt{font-weight:800;font-size:16px}
+.log-item.crit{border-color:var(--gold);background:var(--gold-bg)}
+.log-item.fumble{border-color:var(--bad)}
+.muted{color:var(--muted)} .small-txt{font-size:13px}
+.toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(20px);background:var(--roll-bg);color:var(--roll-ink);border-radius:12px;padding:12px 18px;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:.2s;z-index:90;max-width:92vw;text-align:center}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast .tt{font-family:Cinzel,serif;font-size:24px;font-weight:800}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:80;display:none;align-items:center;justify-content:center;padding:16px}
+.modal-bg.open{display:flex}
+.modal{background:var(--card);border-radius:14px;padding:20px;max-width:440px;width:100%;box-shadow:var(--shadow)}
+.modal h2{margin:0 0 8px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.three{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.mt{margin-top:12px}.mb{margin-bottom:12px}
+details.panel summary{cursor:pointer;font-family:"Source Serif 4",serif;font-weight:700;font-size:17px;min-height:40px;display:flex;align-items:center}
+
+/* Sheet summary + tabs (D&D Beyond-style layout, own styling) */
+.ability-strip{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:12px}
+.summary-stats{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+.hp-box{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.sheet-nav{position:sticky;top:62px;z-index:30;background:var(--bg);padding:8px 0 0;margin-bottom:14px}
+.quickbar{display:flex;gap:8px;align-items:center;overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 10px;box-shadow:var(--shadow);margin-bottom:8px;scrollbar-width:thin}
+.quickbar>*{flex:0 0 auto}
+.qb-pill{white-space:nowrap;font-weight:700;font-size:13px;background:var(--chip);border:1px solid var(--line);border-radius:99px;padding:6px 10px}
+button.qb-pill{cursor:pointer}
+.sheet-tabs{display:flex;gap:6px;overflow-x:auto;background:var(--card);border:1px solid var(--line);border-bottom:2px solid var(--accent);border-radius:10px;padding:6px;scrollbar-width:thin}
+.sheet-tabs button{flex:0 0 auto;min-height:44px;border:0;background:transparent;padding:8px 16px}
+.sheet-tabs button.on{background:var(--accent);color:#fff}
+.tab-panel{margin-top:14px}
+.tab-panel[hidden]{display:none}
+/* .quickbar uses display:flex, which overrides the UA [hidden] rule — so
+   the collapsed summary bar never actually hid (both bars stacked).
+   This restores Hide/Show. */
+.quickbar[hidden]{display:none}
+/* Stats tab: use the width. Ability scores run full-width as a 6-up
+   strip; below that, saving throws + senses sit beside the skills,
+   which flow in two columns — so the tab is short and balanced instead
+   of one long column down the left (the old 340px + 1fr grid put
+   abilities + all 18 skills in the narrow left column and only Senses
+   in the right one). */
+.stats-grid{display:grid;gap:14px}
+.stats-abilities .abilities{grid-template-columns:repeat(6,1fr)}
+.stats-lower{display:grid;grid-template-columns:1fr 1.15fr;gap:14px;align-items:start}
+.skills-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+/* Inventory picker modal */
+.modal.wide{max-width:680px}
+.picker-cats{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.picker-cats button.on{background:var(--accent);color:#fff}
+.picker-list{max-height:46vh;overflow:auto;display:grid;gap:6px;margin-top:10px}
+.picker-row{display:flex;align-items:center;gap:8px;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+.picker-row .pname{flex:1;font-weight:700;font-size:14px}
+.picker-row .pname small{display:block;font-weight:400;color:var(--muted);font-size:12px}
+.picker-row .pmeta{white-space:nowrap;font-size:13px;color:var(--muted)}
+.picker-row .pmeta b{color:var(--ink)}
+/* Quick weapon rolls: always-visible sticky row under the summary bar.
+   Horizontally scrollable, 44px+ tap targets, for mid-combat rolling. */
+input[readonly]{background:var(--card2)}
+.lock-btn{white-space:nowrap}
+@media (max-width:560px){
+  .sheet-nav{top:50px}
+  .ability-strip{grid-template-columns:repeat(3,1fr)}
+  .sheet-tabs button{min-height:44px;padding:8px 12px}
+  .skills-grid{grid-template-columns:1fr}
+}
+@media (max-width:860px){
+  .cols{grid-template-columns:1fr}
+  .grid-head{grid-template-columns:1fr 1fr}
+  .grid-head2{grid-template-columns:1fr 1fr}
+  .abilities{grid-template-columns:repeat(3,1fr)}
+  .stats-lower{grid-template-columns:1fr}
+  .stats-abilities .abilities{grid-template-columns:repeat(3,1fr)}
+}
+@media (max-width:420px){ .abilities{grid-template-columns:repeat(2,1fr)} .big-stats{grid-template-columns:repeat(3,1fr)} }
+/* ============ Battle map ============
+   The map canvas is a fixed-height viewport; the world inside it is
+   panned (translate) and zoomed (scale) per browser. The grid is a
+   CSS repeating gradient over the image, sized in image pixels.
+   Tokens are absolutely positioned in the world, in grid squares. */
+.map-canvas{position:relative;overflow:hidden;border:1px solid var(--line2);border-radius:12px;background:#20242a;touch-action:none;user-select:none;-webkit-user-select:none}
+.map-world{position:relative;transform-origin:0 0}
+.map-img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:fill;display:block;pointer-events:none}
+.map-grid{position:absolute;left:0;top:0;pointer-events:none;background-image:linear-gradient(to right,rgba(255,255,255,.45) 1px,transparent 1px),linear-gradient(to bottom,rgba(255,255,255,.45) 1px,transparent 1px)}
+.map-ruler-svg{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+.map-ruler-line{stroke:#ffd54a;stroke-width:3;stroke-linecap:round}
+.map-ruler-dot{fill:#ffd54a;stroke:#241a12;stroke-width:1}
+.map-ruler-label{fill:#ffd54a;font-size:15px;font-weight:700;paint-order:stroke;stroke:#241a12;stroke-width:3px}
+.map-token{position:absolute;display:flex;align-items:center;justify-content:center;border-radius:50%;border:2px solid rgba(255,255,255,.85);color:#fff;font-weight:800;cursor:grab;touch-action:none;box-shadow:0 2px 8px rgba(0,0,0,.45);z-index:2}
+.map-token:active{cursor:grabbing}
+.map-token.mine{outline:3px solid var(--gold);outline-offset:1px}
+.map-token.locked{cursor:not-allowed;opacity:.8}
+.map-token.unlinked{border-style:dashed}
+.map-token-initials{font-size:13px;line-height:1;pointer-events:none}
+.map-token-tag{position:absolute;top:100%;left:50%;transform:translateX(-50%);font-size:10px;font-weight:700;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:99px;padding:1px 6px;white-space:nowrap;pointer-events:none}
+.map-calibrate-box{background:var(--gold-bg);border:1px solid var(--gold);border-radius:9px;padding:10px;margin-top:10px}
+.map-claims{display:grid;gap:6px}
+.map-claim-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 10px}

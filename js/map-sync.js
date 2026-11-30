@@ -1,0 +1,511 @@
+"use strict";
+/* ============ Battle-map sync — ops protocol ============
+   See SYNC_PROTOCOL.md. The shared map lives in Blob as map.json — a
+   SEPARATE key from party.json and combat.json, so a map save can
+   never overwrite a character save or a combat update.
+   Clients never POST a whole map: at flush time the local map is
+   diffed against the last-adopted server state (js/sync-diff.js) and
+   only the resulting ops are sent (moveToken / claimToken / setGrid /
+   ...). The server applies them to its authoritative copy, bumps
+   serverRev, and returns the new document, which the client adopts.
+   Polling rides the unified version-check tick in js/cloud.js: each
+   tick reads /api/versions once and fetches map.json only when its
+   {rev, writeId} moved. There is no separate map poller any more
+   (startMapPoller / stopMapPoller are shims onto the unified poller).
+   Guards carried over from the whole-document build:
+   - INIT GATE: a browser may not write until it has successfully read
+     the server in this session. A stale localStorage copy of the map
+     (from an earlier session) must never overwrite the live shared
+     map on load or on poll.
+   - Late-init guard: no remote state is applied until the load-time
+     reconciliation finishes.
+   - Hung-request guard: all map fetches go through a 10-second
+     timeout, so a stalled request cannot wedge sync.
+   - Re-render is deferred while the user is typing, so a poll never
+     yanks the view mid-typing.
+   - Re-render AND remote-state application are deferred while a
+     drag, pan or calibration is in progress: a shared-state change
+     arriving mid-drag used to re-render the map, detach the dragged
+     token and silently lose the release (28 Nov 2026 breaker
+     finding). The incoming state is stashed (mapPendingRemote) and
+     applied when the drag ends, with the dragged token's final
+     position applied on top of it.
+   - Identity ("You are playing X") is re-derived from the SERVER on
+     every adopt: losing a claim shows "now played on another browser
+     — Re-claim", not a silent refusal on the next drag.
+   Local storage (dnd-map-v1) is the fallback when the cloud is
+   unreachable (staging before its store was connected, offline) — the
+   UI says which it is. Poll-only in this build: moves reach other
+   browsers on their next poll, within ~4 seconds. */
+var map = emptyMapState();
+var _msaved = lsGetJSON(STORAGE_KEYS.map);
+if (_msaved && typeof _msaved === "object") map = ensureMapShape(_msaved);
+function saveMapLocal() { lsSetJSON(STORAGE_KEYS.map, map); }
+var mapSyncTimer = null;
+var mapSaving = false;
+var mapCloudConfigured = false;
+var mapCloudKnownAbsent = false;
+var mapRenderPending = false;
+var mapInitDone = false;
+var mapInitInFlight = false;
+/* A remote map state that arrived while the user was dragging,
+   panning or calibrating (see mapInteractionActive): held here until
+   the interaction ends, then applied by mapFlushPendingRemote. */
+var mapPendingRemote = null;
+/* Session-local: true only once this browser has mutated the map in
+   this session. A rev carried in from localStorage is never, by
+   itself, evidence that this browser's copy is newer. */
+var mapDirty = false;
+/* Per-store ops state (see js/cloud.js for the same shape on
+   party/combat): adopted is the last server doc adopted; pending is
+   set by mapMutate and cleared by a successful flush. */
+var mapAdopted = null;
+var mapServerRev = 0;
+var mapWriteId = null;
+var mapConflict = false;
+var mapConflictAttempts = 0;
+var mapRetryTimer = null;
+var mapRetryDelay = 2000;
+var mapFlushStreak = 0;
+/* The map as loaded from localStorage, before any edit this session:
+   the baseline a first adopt merges against when this session already
+   made edits. */
+var mapLoadBaseline = null;
+try { mapLoadBaseline = syncClone(map); } catch (e) {}
+/* A claim this browser lost to another browser (re-derived from the
+   server on every adopt): {charId, name, owner}. Cleared when the
+   claim comes back. renderMap shows the Re-claim banner for it. */
+var mapClaimLost = null;
+/* Tokens this browser deliberately took over (the picker confirmed
+   "Take over"): their claimToken ops carry force:true. An ordinary
+   first claim never does — see diffMap. Cleared on a successful
+   flush (the claim either stuck or was reverted by then). */
+var mapForceClaims = {};
+function mapMarkForceClaim(tokenId) { if (tokenId) mapForceClaims[tokenId] = true; }
+var MAP_SHARED = "Shared map — every browser in the party sees the same map.";
+var MAP_LOCAL = "Map is saved in this browser only — the cloud store is not set up for this link.";
+var MAP_FAILED = "Map cloud sync failed — using this browser’s copy. The map may be out of sync with the group.";
+var MAP_RETRYING = "Map not saved to cloud — retrying. Your changes are safe in this browser.";
+var MAP_CONFLICT = "Map sync conflict — reload to see the latest map.";
+window.__mapSyncText = MAP_LOCAL;
+function setMapStatus(t) {
+  window.__mapSyncText = t;
+  try {
+    document.querySelectorAll(".map-sync-status").forEach(function (el) { el.textContent = t; });
+  } catch (e) {}
+  try { if (window.DND_SYNC && window.DND_SYNC.renderSyncStatus) window.DND_SYNC.renderSyncStatus(); } catch (e) {}
+}
+/* Sync-stats hooks (js/cloud.js owns the counters): count this
+   store's document fetches and successful saves for the More-menu
+   readout. Guarded — map-sync.js also loads in harnesses where the
+   sync module may be absent. */
+function mapNoteDocFetch() { try { if (window.DND_SYNC && window.DND_SYNC.noteDocFetch) window.DND_SYNC.noteDocFetch("map"); } catch (e) {} }
+function mapNoteSaved() { try { if (window.DND_SYNC && window.DND_SYNC.noteSaved) window.DND_SYNC.noteSaved(); } catch (e) {} }
+function mapNoteVersionsPoll() { try { if (window.DND_SYNC && window.DND_SYNC.noteVersionsPoll) window.DND_SYNC.noteVersionsPoll(); } catch (e) {} }
+function mapFetchTimeout(url, opts, ms) {
+  return Promise.race([
+    fetch(url, opts),
+    new Promise(function (_, reject) {
+      setTimeout(function () { reject(new Error("fetch timeout")); }, ms || 10000);
+    })
+  ]);
+}
+function mapPostJson(url, obj) {
+  return mapFetchTimeout(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(obj)
+  }).then(function (r) { return r.json().then(function (j) { return { status: r.status, j: j }; }); });
+}
+function mapSendBeaconJson(url, obj) {
+  try {
+    if (typeof navigator !== "undefined" && navigator.sendBeacon) {
+      var blob = new Blob([JSON.stringify(obj)], { type: "application/json" });
+      return navigator.sendBeacon(url, blob);
+    }
+  } catch (e) {}
+  return false;
+}
+function mapIsTyping() {
+  try {
+    var ae = document.activeElement;
+    if (!ae || !ae.tagName) return false;
+    var tag = String(ae.tagName).toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select";
+  } catch (e) { return false; }
+}
+function requestMapRender() {
+  /* Never re-render mid-typing or mid-drag: a poll that rebuilds the
+     map DOM while a pointer is down detaches the dragged token and
+     loses the release. The render is marked pending and runs when
+     the interaction ends (the drag-end handler calls
+     requestMapRender, and the next poll flushes it). */
+  if (mapIsTyping() || (typeof mapInteractionActive === "function" && mapInteractionActive())) { mapRenderPending = true; return; }
+  mapRenderPending = false;
+  try { if (typeof mapView !== "undefined" && mapView && typeof renderMap === "function") renderMap(); } catch (e) {}
+}
+/* The poller is the unified version-check tick in js/cloud.js (4 s
+   while the Maps view is open or a fight is running, 15 s idle).
+   These are shims so existing callers (openMap, mapMutate, the test
+   harness) keep working. */
+function startMapPoller() {
+  if (typeof window !== "undefined" && window.DND_SYNC && window.DND_SYNC.startPoller) window.DND_SYNC.startPoller();
+}
+function stopMapPoller() {
+  if (typeof window !== "undefined" && window.DND_SYNC && window.DND_SYNC.stopPoller) window.DND_SYNC.stopPoller();
+}
+function mapDocFrom(j) {
+  var clean = ensureMapShape(j);
+  clean.serverRev = Math.max(0, +j.serverRev || 0);
+  clean.writeId = j.writeId || null;
+  clean.rev = clean.serverRev;
+  clean.updatedAt = j.updatedAt || null;
+  return clean;
+}
+/* Re-derive this browser's map identity from the adopted server
+   state: if the character I play is now owned by another browser,
+   flag the lost claim (toast once per loss; renderMap shows the
+   Re-claim banner). If the claim comes back, clear the flag. */
+function mapCheckIdentity() {
+  var ident = null;
+  try { ident = mapIdentity(); } catch (e) { ident = null; }
+  if (!ident || !ident.charId) { mapClaimLost = null; return; }
+  var t = tokenByCharId(map, ident.charId);
+  if (!t) { mapClaimLost = null; return; }
+  var mine = null;
+  try { mine = mapVisitorId(); } catch (e) { mine = null; }
+  if (t.ownerVisitorId && mine && t.ownerVisitorId !== mine) {
+    if (!mapClaimLost || mapClaimLost.charId !== ident.charId || mapClaimLost.owner !== t.ownerVisitorId) {
+      mapClaimLost = { charId: ident.charId, name: ident.name || t.name, owner: t.ownerVisitorId };
+      try { showToast(ident.name || t.name, "—", "is now played on another browser — Re-claim it from the character picker", ""); } catch (e) {}
+    }
+    return;
+  }
+  mapClaimLost = null;
+}
+/* Adopt a server map document with the 3-way merge (see
+   js/sync-diff.js). When this session made no map edits, the server
+   is the truth for a fresh load. */
+function adoptMapDoc(j, rejected) {
+  var serverDoc = mapDocFrom(j);
+  if (rejected && rejected.length) {
+    /* A rejected op's effect is reverted locally to the server's
+       value, so the diff never re-sends it forever: a refused claim
+       takes the server's owner (with a plain toast), a token the
+       server no longer has is dropped locally, a release the server
+       refused (someone else holds it now) takes the server's owner. */
+    rejected.forEach(function (r) {
+      var tid = r.id;
+      if (!tid) return;
+      var st = null;
+      (serverDoc.tokens || []).forEach(function (x) { if (x.id === tid) st = x; });
+      if (st) {
+        var lt = tokenById(map, tid);
+        if (lt) lt.ownerVisitorId = st.ownerVisitorId;
+        if (r.op === "claimToken") {
+          try { showToast("Already claimed", "—", "Another browser holds that character — your claim did not stick.", ""); } catch (e) {}
+        }
+      } else {
+        map.tokens = (map.tokens || []).filter(function (t) { return t.id !== tid; });
+      }
+    });
+  }
+  if (!mapAdopted && !mapDirty) {
+    /* Fresh load, no edits this session: server wins wholesale. */
+    map = serverDoc;
+  } else {
+    var baseline = mapAdopted || mapLoadBaseline || emptyMapState();
+    map = mergeMap(baseline, serverDoc, map);
+  }
+  map.rev = serverDoc.serverRev;
+  map.serverRev = serverDoc.serverRev;
+  map.writeId = serverDoc.writeId;
+  mapAdopted = syncClone(serverDoc);
+  mapServerRev = serverDoc.serverRev;
+  mapWriteId = serverDoc.writeId;
+  var d = diffMap(mapAdopted, map);
+  mapDirty = d.ops.length > 0;
+  saveMapLocal();
+  setMapStatus(MAP_SHARED);
+  startMapPoller();
+  mapCheckIdentity();
+  requestMapRender();
+}
+function scheduleMapRetry() {
+  if (mapRetryTimer) return;
+  var delay = mapRetryDelay;
+  mapRetryDelay = Math.min(15000, mapRetryDelay * 2 + 1000);
+  mapRetryTimer = setTimeout(function () {
+    mapRetryTimer = null;
+    if (mapDirty) flushMapOps(false);
+  }, delay);
+}
+function flushMapOps(chained) {
+  if (mapCloudKnownAbsent) return Promise.resolve(false);
+  if (!mapInitDone) return Promise.resolve(false);
+  /* The init gate rests on a successful read, not the flag: without
+     an adopted baseline the diff would treat the whole local map as
+     new and could duplicate the server's tokens. */
+  if (!mapAdopted) return Promise.resolve(false);
+  if (mapSaving) return Promise.resolve(false);
+  if (!chained) mapFlushStreak = 0;
+  var d = diffMap(mapAdopted, map, mapForceClaims);
+  if (d.removals.length) {
+    var rem = {};
+    d.removals.forEach(function (id) { rem[id] = true; });
+    map.tokens = (map.tokens || []).filter(function (t) { return !rem[t.id]; });
+    saveMapLocal();
+    d = diffMap(mapAdopted, map, mapForceClaims);
+  }
+  if (!d.ops.length) {
+    mapDirty = false;
+    setMapStatus(MAP_SHARED);
+    return Promise.resolve(true);
+  }
+  mapDirty = true;
+  mapSaving = true;
+  setMapStatus("Saving map…");
+  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: d.ops }).then(function (res) {
+    mapSaving = false;
+    var j = res.j;
+    if (j && j.ok) {
+      mapCloudConfigured = true;
+      mapConflict = false;
+      mapConflictAttempts = 0;
+      mapRetryDelay = 2000;
+      /* The batch landed: a force-claim in it either stuck or was
+         reverted by the adopt below, so the flags are spent. */
+      mapForceClaims = {};
+      adoptMapDoc(j, j.rejected);
+      mapNoteSaved();
+      if (mapDirty) {
+        var d2 = diffMap(mapAdopted, map, mapForceClaims);
+        if (d2.ops.length) {
+          if (mapFlushStreak < 2) {
+            mapFlushStreak++;
+            return flushMapOps(true);
+          }
+          scheduleMapRetry();
+        }
+      }
+      if (!mapDirty) setMapStatus(MAP_SHARED);
+      startMapPoller();
+      return true;
+    }
+    if (res.status === 409 && j && (j.error === "conflict" || j.error === "stale_client")) {
+      adoptMapDoc(j);
+      mapConflictAttempts++;
+      if (mapConflictAttempts <= 3) return flushMapOps(true);
+      mapConflict = true;
+      setMapStatus(MAP_CONFLICT);
+      try { showToast("Map sync conflict", "—", "Your last map change could not be merged. Reload to see the latest map.", ""); } catch (e) {}
+      return false;
+    }
+    if (j && j.error === "blob_not_configured") {
+      mapCloudKnownAbsent = true;
+      mapCloudConfigured = false;
+      setMapStatus(MAP_LOCAL);
+    } else {
+      scheduleMapRetry();
+      setMapStatus(MAP_RETRYING);
+    }
+    return false;
+  }).catch(function () {
+    mapSaving = false;
+    scheduleMapRetry();
+    setMapStatus(MAP_RETRYING);
+    return false;
+  });
+}
+function mapSaveNow() {
+  return flushMapOps(false);
+}
+function queueMapSave() {
+  clearTimeout(mapSyncTimer);
+  mapSyncTimer = setTimeout(function () { flushMapOps(false); }, 800);
+}
+/* THE mutation commit: every map change (token drop, claim, grid
+   change, image change) goes through here. It saves locally, marks
+   this session dirty, and queues the cloud save. There is no rev bump
+   any more: serverRev is the only ordering signal. */
+function mapMutate() {
+  mapDirty = true;
+  mapFlushStreak = 0;
+  saveMapLocal();
+  queueMapSave();
+  startMapPoller();
+}
+/* Apply a remote state stashed during an interaction, now that the
+   interaction has ended. Returns true when a state was applied. */
+function mapFlushPendingRemote() {
+  if (!mapPendingRemote) return false;
+  if (typeof mapInteractionActive === "function" && mapInteractionActive()) return false;
+  var j = mapPendingRemote;
+  mapPendingRemote = null;
+  adoptMapDoc(j);
+  return true;
+}
+/* Fetch map.json only when its {rev, writeId} moved (revs is the
+   /api/versions answer; null means "fetch unconditionally", the
+   fallback when versions is unreadable). */
+function mapFetchIfMoved(revs) {
+  if (!mapInitDone || mapCloudKnownAbsent) return Promise.resolve(false);
+  if (revs) {
+    var r = revs.map;
+    if (r && r.rev === mapServerRev && (r.writeId || null) === (mapWriteId || null)) return Promise.resolve(false);
+  }
+  if (mapRenderPending) requestMapRender();
+  mapNoteDocFetch();
+  return mapFetchTimeout("/api/map").then(function (r) { return r.json(); }).then(function (j) {
+    if (!j || j.error) {
+      if (j && j.error === "blob_not_configured") {
+        mapCloudKnownAbsent = true;
+        mapCloudConfigured = false;
+        setMapStatus(MAP_LOCAL);
+      } else {
+        setMapStatus(MAP_FAILED);
+      }
+      return false;
+    }
+    mapCloudConfigured = !!j.blobConfigured;
+    if (!j.updatedAt && !(j.tokens || []).length && !j.name && !(j.map && j.map.image)) {
+      /* No shared map yet: push this browser's, but only if this
+         session mutated it — a stale localStorage map from an earlier
+         session must not resurrect itself onto an empty server. */
+      if (!mapAdopted) {
+        mapAdopted = mapDocFrom(j);
+        mapServerRev = mapAdopted.serverRev;
+        mapWriteId = mapAdopted.writeId;
+      }
+      if (((map.tokens || []).length || map.name || (map.map && map.map.image)) && mapDirty) flushMapOps(false);
+      else setMapStatus(MAP_SHARED);
+      return true;
+    }
+    /* A drag, pan or calibration is in progress: do NOT rebuild the
+       map under the user's pointer. Stash the remote state and apply
+       it when the interaction ends (mapFlushPendingRemote); the
+       interaction's own end handler applies its final position on top
+       of the flushed state, so nothing is lost either way. */
+    if (typeof mapInteractionActive === "function" && mapInteractionActive()) { mapPendingRemote = j; return true; }
+    adoptMapDoc(j);
+    if (mapDirty) flushMapOps(false);
+    return true;
+  }).catch(function () {
+    setMapStatus(MAP_FAILED);
+    return false;
+  });
+}
+function mapPollNow() {
+  if (!mapInitDone) return Promise.resolve(false);
+  if (mapCloudKnownAbsent) return Promise.resolve(false);
+  mapNoteVersionsPoll();
+  return mapFetchTimeout("/api/versions").then(function (r) { return r.json(); }).then(function (v) {
+    if (v && !v.error) return mapFetchIfMoved(v);
+    return mapFetchIfMoved(null);
+  }).catch(function () { return mapFetchIfMoved(null); });
+}
+function mapInit() {
+  if (mapInitInFlight) return;
+  /* A fresh init is a fresh check: clear the sticky "no store" flag —
+     the fetch below will set it again immediately if the store really
+     is absent. */
+  mapCloudKnownAbsent = false;
+  mapInitInFlight = true;
+  mapNoteDocFetch();
+  mapFetchTimeout("/api/map").then(function (r) { return r.json(); }).then(function (j) {
+    mapInitInFlight = false;
+    if (!j || j.error) {
+      if (j && j.error === "blob_not_configured") {
+        mapInitDone = true;
+        mapCloudKnownAbsent = true;
+        mapCloudConfigured = false;
+        setMapStatus(MAP_LOCAL);
+        /* No store exists: the local map is authoritative, so tokens
+           for the open map can be created now. (Any other error leaves
+           the gate closed — the server state is unknown, and creating
+           tokens from a stale local copy could duplicate them.) */
+        mapSyncTokensIfOpen();
+      } else {
+        /* Transient failure: initDone stays false, the sync tick
+           retries the init. */
+        setMapStatus(MAP_FAILED);
+      }
+      return;
+    }
+    mapInitDone = true;
+    mapCloudConfigured = !!j.blobConfigured;
+    if (!j.updatedAt && !(j.tokens || []).length && !j.name && !(j.map && j.map.image)) {
+      if (!mapAdopted) {
+        mapAdopted = mapDocFrom(j);
+        mapServerRev = mapAdopted.serverRev;
+        mapWriteId = mapAdopted.writeId;
+      }
+      if (((map.tokens || []).length || map.name || (map.map && map.map.image)) && mapDirty) flushMapOps(false);
+      else { setMapStatus(MAP_SHARED); startMapPoller(); }
+      mapSyncTokensIfOpen();
+      return;
+    }
+    /* Mutations since the fetch started — or made before the fetch
+       started but in this session — are newer than the snapshot:
+       adopt the server doc as the baseline and flush our ops on top
+       of it. Otherwise the server is the truth for a fresh load. */
+    adoptMapDoc(j);
+    mapSyncTokensIfOpen();
+    if (mapDirty) flushMapOps(false);
+    else setMapStatus(MAP_SHARED);
+    startMapPoller();
+  }).catch(function () {
+    mapInitInFlight = false;
+    /* initDone stays false: the sync tick retries the init. */
+    setMapStatus(MAP_FAILED);
+  });
+}
+function mapFlushBeacon() {
+  if (!mapInitDone || mapCloudKnownAbsent || !mapDirty || !mapAdopted) return false;
+  var d = diffMap(mapAdopted, map, mapForceClaims);
+  if (!d.ops.length) return false;
+  return mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: d.ops });
+}
+/* After a successful init, if the map view is already open (the user
+   opened it while the first read was in flight), create the missing
+   tokens now — openMap gates the same call on mapInitDone, so a stale
+   local copy can never resurrect deleted tokens (sync review F5). */
+function mapSyncTokensIfOpen() {
+  try {
+    if (typeof mapView !== "undefined" && mapView && typeof syncTokensWithParty === "function" &&
+        typeof state !== "undefined" && state.characters) {
+      if (syncTokensWithParty(map, state.characters)) { mapMutate(); requestMapRender(); }
+    }
+  } catch (e) {}
+}
+if (typeof window !== "undefined" && window.DND_SYNC && window.DND_SYNC.register) {
+  window.DND_SYNC.register({
+    name: "map", initDone: function () { return mapInitDone; }, init: mapInit,
+    knownAbsent: function () { return mapCloudKnownAbsent; },
+    markAbsent: function () { mapCloudKnownAbsent = true; },
+    getRev: function () { return mapServerRev; }, getWriteId: function () { return mapWriteId; },
+    fetchIfMoved: mapFetchIfMoved, flushBeacon: mapFlushBeacon
+  });
+}
+if (typeof document !== "undefined" && document.addEventListener) {
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) mapPollNow();
+  });
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("focus", function () { mapPollNow(); });
+}
+window.DND_MAP_SYNC = {
+  init: mapInit,
+  pollNow: mapPollNow,
+  saveNow: mapSaveNow,
+  mutate: mapMutate,
+  isCloud: function () { return mapCloudConfigured; },
+  statusText: function () { return window.__mapSyncText; },
+  getMap: function () { return map; }
+};
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", function () { mapInit(); });
+} else {
+  mapInit();
+}

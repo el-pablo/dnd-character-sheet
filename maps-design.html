@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>D&amp;D Battle Map — Design</title>
+<style>
+  :root{--ink:#241d16;--muted:#6b5f52;--paper:#fdfaf3;--card:#fffdf6;--line:#d8cbb2;--accent:#8a2f2f;--accent-soft:#f3e8e8;--blue:#33526b;--blue-soft:#e8eef3;--green:#2e5d33;--green-soft:#e8f0e8}
+  @media (prefers-color-scheme: dark){:root{--ink:#ece4d6;--muted:#a99d8a;--paper:#1c1813;--card:#262019;--line:#4a4034;--accent:#d98a8a;--accent-soft:#3a2323;--blue:#9db8cc;--blue-soft:#22303c;--green:#9cc39c;--green-soft:#223026}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:880px;margin:0 auto;padding:20px 18px 60px}
+  h1{font-family:Georgia,"Times New Roman",serif;font-size:30px;line-height:1.2;margin:6px 0 4px}
+  h2{font-family:Georgia,"Times New Roman",serif;font-size:22px;margin:34px 0 8px;padding-bottom:6px;border-bottom:2px solid var(--line)}
+  h3{font-size:17px;margin:22px 0 6px}
+  p{margin:8px 0}
+  .sub{color:var(--muted);margin:0 0 4px}
+  .badge{display:inline-block;background:var(--accent);color:#fff;font-weight:700;font-size:13px;padding:3px 10px;border-radius:20px;letter-spacing:.02em}
+  .badge.green{background:var(--green)}
+  nav{margin:18px 0 6px;padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:10px;font-size:14px;line-height:1.9}
+  nav a{color:var(--accent);text-decoration:none;margin-right:14px;white-space:nowrap}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14.5px}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+  th{background:var(--accent-soft)}
+  code{font:13.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--accent-soft);padding:1px 5px;border-radius:4px}
+  pre{background:#221d17;color:#f0e8da;padding:14px;border-radius:8px;overflow-x:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
+  @media (prefers-color-scheme: dark){pre{background:#14100c}}
+  pre .cm{color:#9a8f7d}
+  figure{margin:18px 0;padding:12px 8px 6px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+  figure svg{width:100%;height:auto;display:block}
+  figcaption{font-size:13.5px;color:var(--muted);padding:8px 6px 4px;line-height:1.5}
+  .callout{border-left:4px solid var(--accent);background:var(--accent-soft);padding:10px 14px;margin:14px 0;border-radius:0 8px 8px 0}
+  .callout.blue{border-color:var(--blue);background:var(--blue-soft)}
+  .callout.green{border-color:var(--green);background:var(--green-soft)}
+  ul{margin:8px 0;padding-left:22px}
+  li{margin:4px 0}
+  .toc-note{font-size:13.5px;color:var(--muted)}
+  footer{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);font-size:13.5px;color:var(--muted)}
+  @media (max-width:560px){h1{font-size:25px}h2{font-size:20px}body{font-size:15.5px}table{font-size:13.5px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<p><span class="badge">DESIGN ONLY — NOT BUILT, NOT DEPLOYED</span></p>
+<h1>D&amp;D Battle Map — Design</h1>
+<p class="sub">Written 28 Nov 2026. The build starts only after Paul approves this design. No app code has been written for maps and nothing has been deployed to staging or production for this feature.</p>
+
+<nav aria-label="Contents">
+<strong>Contents:</strong><br>
+<a href="#scope">Scope</a><a href="#arch">1 · Architecture</a><a href="#state">2 · State shape</a><a href="#realtime">3 · Realtime transport</a><a href="#ownership">4 · Token ownership</a><a href="#images">5 · Map images</a><a href="#grid">6 · Grid &amp; ruler</a><a href="#future">7 · Future-proofing</a><a href="#testing">8 · Testing plan</a><a href="#rollout">9 · Rollout</a><a href="#decisions">10 · Open decisions</a>
+</nav>
+
+<h2 id="scope">Scope decided by Paul — 28 Nov 2026</h2>
+<table>
+<tr><th>Phase</th><th>Decision</th></tr>
+<tr><td>1. Static map — upload an image, grid overlay with size/offset calibration, pan and zoom</td><td><strong>YES</strong></td></tr>
+<tr><td>2. Tokens — the six party characters as tokens, drag to move with grid snap, sizes for large creatures</td><td><strong>YES, each player moves their own token</strong></td></tr>
+<tr><td>3. Combat integration — foes as tokens, turn highlighting, HP bars on tokens</td><td><strong>NO for now</strong></td></tr>
+<tr><td>4. Fog of war + player view — DM reveals areas, players see only revealed parts</td><td><strong>NO for now</strong></td></tr>
+<tr><td>5. Extras — ruler, AoE templates, pings</td><td><strong>Ruler YES; AoE templates NO; pings NO</strong></td></tr>
+<tr><td>Sync</td><td><strong>True live dragging</strong> (realtime service, not polling)</td></tr>
+</table>
+<p><strong>And Paul's standing instruction: he will want ALL of these eventually, so design with them in mind.</strong> This document builds only the scope above, but the state shape, module boundaries and realtime channel are designed so combat integration, fog of war, AoE templates and pings can be added later without rework. <a href="#future">Section 7</a> spells out, per deferred feature, what is ready and what will still be hard.</p>
+<p><strong>What "Maps" means here:</strong> a 2D top-down battle map. Upload a map image, lay a grid over it, drop tokens for the party, move them around, measure with a ruler. It is <em>not</em> Foundry's walls-and-lighting engine — that stays out of scope permanently.</p>
+<div class="callout"><strong>Ground rules for the build</strong> (from the sheet's history): staging first, independent UI-only test suite, two-browser proof, promote only the exact tested build. Production currently holds a live combat encounter (Pam rolled 20, waiting for initiative) and the six real characters — the map build must not touch them.</div>
+
+<h2 id="arch">1 · Architecture</h2>
+<h3>1.1 Where the map code lives</h3>
+<p>The sheet was refactored on 27 Nov 2026 into small modules (<code>index.html</code> is 74 lines; <code>js/storage.js</code>, <code>js/constants.js</code>, <code>js/util.js</code>, <code>js/characters.js</code>, <code>js/dice.js</code>, <code>js/foundry.js</code>, <code>js/render.js</code>, <code>js/combat.js</code>, <code>js/bindings.js</code>, <code>js/cloud.js</code>, <code>js/reference.js</code>; <code>data/srd.js</code>; <code>api/party.js</code>, <code>api/combat.js</code>, <code>api/visits.js</code> sharing <code>lib/blob-store.js</code>). Maps follow the same shape — new modules, no rewrites of existing ones.</p>
+<p><strong>New files:</strong></p>
+<table>
+<tr><th>File</th><th>Job</th></tr>
+<tr><td><code>js/map.js</code></td><td>Map state and pure logic. The <code>map.json</code> shape, grid maths (pixels to feet), token model, ownership rules, ruler maths. No DOM, no network — testable on its own.</td></tr>
+<tr><td><code>js/map-render.js</code></td><td>The Maps view. Renders the map image, grid overlay, tokens and ruler; handles pan/zoom and pointer dragging; renders the DM view and the player view from the same state (§1.3).</td></tr>
+<tr><td><code>js/map-sync.js</code></td><td>Map sync. Saves <code>map.json</code> to the cloud (debounced POST, rev counter, dirty flag — the same pattern <code>js/cloud.js</code> uses for combat), polls for other browsers' changes, and owns the realtime transport (§3).</td></tr>
+<tr><td><code>js/realtime.js</code></td><td>Transport abstraction. One interface (<code>connect</code>, <code>publish</code>, <code>on</code>, <code>status</code>) with two implementations behind it: <code>PollTransport</code> (the existing 4-second poll) and <code>AblyTransport</code> (true live dragging). The map code never talks to Ably directly — it talks to this interface, so the transport can be swapped without touching the map.</td></tr>
+<tr><td><code>api/map.js</code></td><td>GET / POST <code>map.json</code> in the Blob store. Mirrors <code>api/combat.js</code>: same CORS, validation, sanitising, size cap, error mapping, reusing <code>lib/blob-store.js</code>.</td></tr>
+<tr><td><code>api/map-image.js</code></td><td>Map image upload. Validates type/size, stores the image as a separate blob, returns its URL. Also deletes an image blob when its map is replaced or deleted.</td></tr>
+<tr><td><code>api/realtime-token.js</code></td><td>Mints short-lived Ably tokens for browsers. The Ably root key lives only here (server-side, from a Vercel environment variable) and never reaches a browser.</td></tr>
+</table>
+<p><strong>Changed files (wiring only):</strong></p>
+<table>
+<tr><th>File</th><th>Change</th></tr>
+<tr><td><code>index.html</code></td><td>Add a "🗺 Maps" button in the toolbar next to "Party Roster", a <code>&lt;main id="viewMap"&gt;</code> element, and <code>&lt;script&gt;</code> tags for the four new JS files (in document order, after <code>js/cloud.js</code>).</td></tr>
+<tr><td><code>js/bindings.js</code></td><td>Wire the Maps button to <code>openMap()</code>. Nothing else.</td></tr>
+<tr><td><code>js/storage.js</code></td><td>Three new keys (see §1.2). No existing key changes.</td></tr>
+<tr><td><code>css/style.css</code></td><td>Map styles (map canvas, tokens, grid, ruler, DM/player banners).</td></tr>
+</table>
+<div class="callout"><strong>Modules the map code must NOT touch:</strong> <code>js/cloud.js</code> party sync (<code>save</code> / <code>serverSave</code>), <code>js/combat.js</code> (tracker, initiative flow, fight mode), <code>js/dice.js</code> and the roll-mode reset, <code>api/party.js</code>, <code>api/combat.js</code>, <code>api/visits.js</code> (visitor counting), <code>js/foundry.js</code>, <code>js/reference.js</code>, <code>js/characters.js</code> (read-only: the map reads characters, never edits them).</div>
+
+<h3>1.2 Local storage keys (new, in <code>js/storage.js</code>)</h3>
+<table>
+<tr><th>Key</th><th>Contents</th></tr>
+<tr><td><code>dnd-map-v1</code></td><td>Local fallback copy of the map state (same shape as <code>map.json</code>), used when the cloud store is absent — staging, offline. Never the source of truth when the cloud is available.</td></tr>
+<tr><td><code>dnd-map-identity-v1</code></td><td>This browser's chosen identity: <code>{ charId, name, chosenAt }</code> — "I am Mwg Drwg". See §4.</td></tr>
+<tr><td><code>dnd-map-dm-v1</code></td><td><code>"1"</code> when this browser has the "I am the DM" toggle on, else absent. Local only, never synced.</td></tr>
+<tr><td><code>dnd-map-view-v1</code></td><td>This browser's pan/zoom (<code>{ zoom, panX, panY }</code>). Per-browser, never synced — each player views the map at their own zoom.</td></tr>
+</table>
+
+<h3>1.3 One map, two render paths (DM vs player)</h3>
+<p><code>js/map-render.js</code> renders from one shared state object but through two paths: <code>renderMapDM(state)</code> and <code>renderMapPlayer(state)</code>. Today, with fog of war off, both paths render the same full map — the split exists so that fog of war later is a change inside the player path (hide unrevealed areas), not a fork of the renderer. The server-side enforcement point for fog is reserved in <code>api/map.js</code> (see §7, fog of war). The DM path additionally shows the calibration controls, the image-upload button, the identity/claims panel, and a "DM view" banner; the player path shows a "Player view" banner and the "Which character are you?" picker.</p>
+
+<figure>
+<svg viewBox="0 0 920 580" role="img" aria-label="Module diagram: how the new map code sits alongside the existing sheet modules">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a2f2f"/></marker></defs>
+<rect x="16" y="16" width="440" height="542" rx="10" fill="#f7f1e3" stroke="#b09a7a"/>
+<text x="36" y="44" font-size="13" font-weight="bold" fill="#6b5f52">PLAYER'S BROWSER — the sheet page</text>
+<rect x="36" y="58" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="77" font-size="13.5" text-anchor="middle" fill="#241d16">index.html</text>
+<text x="236" y="94" font-size="12" text-anchor="middle" fill="#6b5f52">toolbar + Maps button + map view</text>
+<rect x="36" y="118" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="137" font-size="13.5" text-anchor="middle" fill="#241d16">js/map-render.js</text>
+<text x="236" y="154" font-size="12" text-anchor="middle" fill="#6b5f52">draws map, grid, tokens; pan, zoom, dragging</text>
+<rect x="36" y="178" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="197" font-size="13.5" text-anchor="middle" fill="#241d16">js/map.js — state, grid maths, tokens, ownership, ruler</text>
+<text x="236" y="214" font-size="12" text-anchor="middle" fill="#6b5f52">pure logic — no DOM, no network</text>
+<rect x="36" y="238" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="257" font-size="13.5" text-anchor="middle" fill="#241d16">js/map-sync.js</text>
+<text x="236" y="274" font-size="12" text-anchor="middle" fill="#6b5f52">saves map.json, polls, rev counter + dirty flag</text>
+<rect x="36" y="298" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="317" font-size="13.5" text-anchor="middle" fill="#241d16">js/realtime.js — transport: poll or Ably</text>
+<text x="236" y="334" font-size="12" text-anchor="middle" fill="#6b5f52">one interface; the map never talks to Ably directly</text>
+<rect x="36" y="358" width="400" height="46" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="236" y="377" font-size="13.5" text-anchor="middle" fill="#241d16">js/storage.js — map, identity, DM + view keys</text>
+<text x="236" y="394" font-size="12" text-anchor="middle" fill="#6b5f52">local fallback when the cloud store is absent</text>
+<rect x="36" y="418" width="400" height="46" rx="6" fill="#fffdf6" stroke="#33526b"/>
+<text x="236" y="437" font-size="13.5" text-anchor="middle" fill="#241d16">Existing modules — read only</text>
+<text x="236" y="454" font-size="12" text-anchor="middle" fill="#6b5f52">characters, render, combat, dice, cloud, reference</text>
+<rect x="36" y="478" width="400" height="64" rx="6" fill="#f3e8e8" stroke="#8a2f2f" stroke-dasharray="5 4"/>
+<text x="236" y="500" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#8a2f2f">Guard rail</text>
+<text x="236" y="519" font-size="12.5" text-anchor="middle" fill="#241d16">Map code never writes to party sync, combat,</text>
+<text x="236" y="534" font-size="12.5" text-anchor="middle" fill="#241d16">dice / roll mode, or visitor counting.</text>
+<line x1="236" y1="104" x2="236" y2="118" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<line x1="236" y1="164" x2="236" y2="178" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<line x1="236" y1="224" x2="236" y2="238" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<line x1="236" y1="284" x2="236" y2="298" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<line x1="236" y1="344" x2="236" y2="358" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="480" y="16" width="210" height="420" rx="10" fill="#eef2f7" stroke="#7a93b0"/>
+<text x="500" y="44" font-size="13" font-weight="bold" fill="#33526b">VERCEL — serverless functions</text>
+<rect x="500" y="58" width="170" height="56" rx="6" fill="#fffdf6" stroke="#33526b"/>
+<text x="585" y="81" font-size="13.5" text-anchor="middle" fill="#241d16">api/map.js</text>
+<text x="585" y="98" font-size="12" text-anchor="middle" fill="#6b5f52">GET / POST map.json</text>
+<rect x="500" y="130" width="170" height="56" rx="6" fill="#fffdf6" stroke="#33526b"/>
+<text x="585" y="153" font-size="13.5" text-anchor="middle" fill="#241d16">api/map-image.js</text>
+<text x="585" y="170" font-size="12" text-anchor="middle" fill="#6b5f52">upload + delete images</text>
+<rect x="500" y="202" width="170" height="56" rx="6" fill="#fffdf6" stroke="#33526b"/>
+<text x="585" y="225" font-size="13.5" text-anchor="middle" fill="#241d16">api/realtime-token.js</text>
+<text x="585" y="242" font-size="12" text-anchor="middle" fill="#6b5f52">mints Ably tokens</text>
+<rect x="500" y="274" width="170" height="56" rx="6" fill="#fffdf6" stroke="#33526b"/>
+<text x="585" y="297" font-size="13.5" text-anchor="middle" fill="#241d16">lib/blob-store.js</text>
+<text x="585" y="314" font-size="12" text-anchor="middle" fill="#6b5f52">shared Blob plumbing</text>
+<text x="585" y="356" font-size="12" text-anchor="middle" fill="#33526b">All three API routes use</text>
+<text x="585" y="372" font-size="12" text-anchor="middle" fill="#33526b">lib/blob-store.js — it is</text>
+<text x="585" y="388" font-size="12" text-anchor="middle" fill="#33526b">reused, not changed.</text>
+<text x="585" y="412" font-size="12" text-anchor="middle" fill="#33526b">api/map-image.js is called</text>
+<text x="585" y="428" font-size="12" text-anchor="middle" fill="#33526b">by js/map-render.js (upload).</text>
+<rect x="716" y="120" width="188" height="76" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="810" y="147" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Blob store: dnd-party</text>
+<text x="810" y="166" font-size="12" text-anchor="middle" fill="#241d16">map.json + map images</text>
+<text x="810" y="182" font-size="12" text-anchor="middle" fill="#6b5f52">the durable truth</text>
+<rect x="716" y="260" width="188" height="76" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="810" y="287" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Ably realtime</text>
+<text x="810" y="306" font-size="12" text-anchor="middle" fill="#241d16">live drag events</text>
+<text x="810" y="322" font-size="12" text-anchor="middle" fill="#6b5f52">hints only — never the truth</text>
+<polyline points="436,261 460,261 460,86 500,86" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="462" y="150" font-size="11.5" fill="#8a2f2f">POST map.json,</text>
+<text x="462" y="164" font-size="11.5" fill="#8a2f2f">poll every 4s</text>
+<polyline points="436,321 472,321 472,230 500,230" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="474" y="300" font-size="11.5" fill="#8a2f2f">asks for</text>
+<text x="474" y="313" font-size="11.5" fill="#8a2f2f">a token</text>
+<line x1="585" y1="330" x2="585" y2="452" stroke="#33526b" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="500" y="452" width="170" height="60" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="585" y="477" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Blob store</text>
+<text x="585" y="494" font-size="12" text-anchor="middle" fill="#241d16">map.json + images live here</text>
+<polyline points="670,230 690,230 690,482 700,482" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="692" y="350" font-size="11.5" fill="#8a2f2f">token</text>
+<polyline points="436,381 460,381 460,500 700,500" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr)"/>
+<text x="462" y="470" font-size="11.5" fill="#8a2f2f">subscribes +</text>
+<text x="462" y="483" font-size="11.5" fill="#8a2f2f">publishes live events</text>
+<rect x="716" y="452" width="188" height="60" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="810" y="477" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Ably realtime</text>
+<text x="810" y="494" font-size="12" text-anchor="middle" fill="#241d16">live drag events</text>
+</svg>
+<figcaption><strong>Diagram 1 — Module diagram.</strong> New map code (red borders) sits alongside the existing sheet modules; it reads the existing modules but never writes to them. The browser talks to three new server functions; all three reuse the shared Blob plumbing. The Ably token route is the only place the Ably root key ever lives. (Same diagram as Mermaid source in <code>MAPS_DESIGN.md</code>.)</figcaption>
+</figure>
+
+<h2 id="state">2 · State shape — <code>map.json</code></h2>
+<p>One map per party (the group plays one encounter at a time on one map). Stored as <code>map.json</code> in the Blob store, next to <code>party.json</code> and <code>combat.json</code> but as a separate key, so a map save can never overwrite a character save or a combat update. Same <code>rev</code> + <code>updatedAt</code> discipline as <code>combat.json</code>.</p>
+<pre>{
+  "version": 1,
+  "rev": 0,
+  "updatedAt": "2026-11-28T14:00:00.000Z",
+  "name": "Tavern Brawl",
+  "map": {
+    "image": {
+      "url": "https://dnd-party.public.blob.vercel-storage.com/maps/a1b2c3d4.jpg",
+      "blobKey": "maps/a1b2c3d4.jpg",
+      "width": 2048, "height": 1536, "bytes": 2457600, "format": "jpeg"
+    },
+    "grid": { "sizePx": 40, "offsetX": 12, "offsetY": 8, "feetPerSquare": 5, "visible": true }
+  },
+  "tokens": [
+    {
+      "id": "tok-mwg-01", "kind": "character", "charId": "char-mwg-drwg", "foeId": null,
+      "name": "Mwg Drwg", "x": 12, "y": 7, "size": 1,
+      "color": "#2e7d32", "initials": "MD",
+      "ownerVisitorId": "v-9f2c41aa77e04b1c8d3a5f6e",
+      "hp": { "current": 74, "max": 74, "temp": 14 }, "ac": 16,
+      "conditions": [], "visible": true
+    }
+  ],
+  "ruler": null,
+  "dm": { "visitorId": "v-9f2c41aa77e04b1c8d3a5f6e", "claimedAt": "2026-11-28T14:00:00.000Z" },
+  "fog": { "enabled": false, "revealed": [] },
+  "combat": { "linked": false, "encounterId": null, "turnTokenId": null, "showHpBars": false },
+  "templates": [],
+  "pings": []
+}</pre>
+<h3>Field notes</h3>
+<ul>
+<li><strong><code>version</code></strong> — the schema version. A future schema change bumps it; older clients ignore fields they do not know, so adding fog/templates/pings later does not break a browser on the current build.</li>
+<li><strong><code>rev</code></strong> — monotonic counter, bumped once per local mutation, exactly like <code>combat.rev</code>. It is per-browser in origin but ordered by the server's <code>updatedAt</code> on ties (same rule as combat).</li>
+<li><strong><code>map.image</code></strong> — the uploaded image. <code>url</code> is the public Blob URL the browsers load; <code>blobKey</code> is the key to delete on replace. <code>width</code>/<code>height</code>/<code>bytes</code>/<code>format</code> are recorded at upload so the sheet never has to guess. If <code>image</code> is <code>null</code>, the Maps view shows an empty state ("Upload a map image, or paste an image URL").</li>
+<li><strong><code>map.grid</code></strong> — <code>sizePx</code> is pixels per square on the uploaded image at zoom 1; <code>offsetX</code>/<code>offsetY</code> are pixels from the image's top-left corner to the first grid intersection; <code>feetPerSquare</code> is 5 by default; <code>visible</code> toggles the grid overlay. See §6 for calibration.</li>
+<li><strong><code>tokens[]</code></strong> — one entry per token on the map.
+<ul>
+<li><code>id</code> is the token's own id (never the character id — a character could in future have more than one token, e.g. a summoned creature).</li>
+<li><code>kind</code> is <code>"character"</code> now; <code>"foe"</code> is reserved for combat integration (§7).</li>
+<li><code>charId</code> links the token to a character in <code>party.json</code>. <code>foeId</code> is reserved (a future link into <code>combat.json</code> foe entries).</li>
+<li><code>x</code>, <code>y</code> are the token's position <strong>in grid squares</strong> (top-left square of the token), as numbers that may be fractional mid-drag and are snapped to whole squares on release. Positions are stored in squares, not pixels — so changing the grid calibration moves the grid under the tokens instead of moving the tokens (§6).</li>
+<li><code>size</code> is the token's footprint in squares: 1 = Medium, 2 = Large, 3 = Huge, 4 = Gargantuan.</li>
+<li><code>color</code> / <code>initials</code> are display only, derived from the character at token creation (initials from the name; colour picked from a fixed palette by character order).</li>
+<li><code>ownerVisitorId</code> is the anonymous visitor id (§4) of the browser that claimed this token, or <code>null</code> when unclaimed.</li>
+<li><code>hp</code> / <code>ac</code> / <code>conditions</code> are <strong>display copies only</strong>. The party (<code>party.json</code>) remains the only place HP, AC and conditions are edited. The map refreshes these copies from the party on every party poll, and never writes them back. This mirrors the combat tracker's rule (character HP lives in the party, the tracker only reads it) and avoids two sources of truth for the same number. They are present now so that combat integration later (HP bars on tokens) is wiring up data that already exists.</li>
+<li><code>visible</code> is reserved for fog of war (§7): <code>false</code> would mean "this token is in an unrevealed area".</li>
+</ul></li>
+<li><strong><code>ruler</code></strong> — <code>null</code> when the ruler is off, otherwise <code>{ "from": { "x": 9, "y": 5 }, "to": { "x": 12, "y": 9 }, "by": "v-…", "at": "…" }</code>. Coordinates are grid squares. The live preview while dragging the ruler is local only (not synced); the finished measurement is published so everyone sees the DM's measurement. See §6.</li>
+<li><strong><code>dm</code></strong> — a soft record of who last acted as DM (visitor id + time). It is a hint for display ("DM: Paul's browser"), not a permission — DM authority is a local toggle (§4), not a server-enforced role.</li>
+<li><strong>RESERVED — <code>fog</code></strong>: <code>{ "enabled": false, "revealed": [] }</code>. When fog ships, <code>revealed</code> becomes a list of revealed areas, each <code>{ "id", "shape": "rect" | "polygon", "points": [[x, y], …] }</code> in grid-square coordinates. The field exists from day one so adding fog means filling in a field, not restructuring the file every browser syncs.</li>
+<li><strong>RESERVED — <code>combat</code></strong>: <code>{ "linked": false, "encounterId": null, "turnTokenId": null, "showHpBars": false }</code>. When combat integration ships, <code>linked</code> ties the map to the live encounter in <code>combat.json</code>; <code>turnTokenId</code> is the token whose turn it is; <code>showHpBars</code> turns on the HP bars that the token <code>hp</code> copies already carry.</li>
+<li><strong>RESERVED — <code>templates</code></strong>: AoE templates, each <code>{ "id", "kind": "circle" | "cone" | "line", "origin": { "x", "y" }, "size": 6, "rotation": 0, "color": "#…", "by": "v-…" }</code>. Empty until AoE templates ship.</li>
+<li><strong>RESERVED — <code>pings</code></strong>: each <code>{ "id", "x", "y", "by": "v-…", "at": "…", "expiresAt": "…" }</code>. Empty until pings ship.</li>
+</ul>
+<h3>What is NOT in <code>map.json</code></h3>
+<ul>
+<li><strong>Pan/zoom</strong> — per-browser, in localStorage (<code>dnd-map-view-v1</code>). Each player views the map at their own zoom; syncing it would yank everyone's view whenever one person zooms.</li>
+<li><strong>Drag-in-progress positions</strong> — live drag events travel over the realtime channel only (see §3). Only the snapped position on release is written to <code>map.json</code>. If the channel drops, nothing is lost: the release still saves.</li>
+<li><strong>Character data</strong> — names, HP, AC are copied from the party at token creation and refreshed from it; the party is never duplicated into <code>map.json</code>.</li>
+</ul>
+<h3>Server rules (<code>api/map.js</code>)</h3>
+<p>Mirrors <code>api/combat.js</code>: max body 256 KB; max 50 tokens; sanitise to known fields only (a client cannot smuggle extra fields into the shared file); <code>rev</code> must be a non-negative number; token coordinates must be numbers inside the map bounds (0–200 squares each way — a map bigger than that is a data error); <code>size</code> 1–4; image URL must be a Blob URL from this store or <code>null</code>. A malformed POST is a 400, not a silent overwrite.</p>
+
+<h2 id="realtime">3 · Realtime transport — true live dragging</h2>
+<h3>3.1 Recommendation: Ably</h3>
+<table>
+<tr><th></th><th>Ably (free)</th><th>Pusher Channels (Sandbox, free)</th></tr>
+<tr><td>Messages</td><td>6,000,000 / month</td><td>200,000 / day</td></tr>
+<tr><td>Concurrent connections</td><td>200</td><td>100</td></tr>
+<tr><td>Monthly active users</td><td>500</td><td>not stated</td></tr>
+<tr><td>Max message size</td><td>64 KB</td><td>10 KB</td></tr>
+<tr><td>Card required</td><td>No</td><td>No</td></tr>
+<tr><td>Time limit</td><td>None</td><td>None</td></tr>
+<tr><td>Paid entry point</td><td>$29 / month (Standard)</td><td>$49 / month (Startup)</td></tr>
+<tr><td>What happens over the free limit</td><td>Service degrades (throttled to 1,600 messages/hour until month end). <strong>Never billed on the free tier.</strong></td><td>Not verified — do not rely on it.</td></tr>
+</table>
+<p><strong>Why Ably:</strong> at the group's scale both free tiers are far more than enough, but Ably gives more headroom on every axis that matters (monthly allowance, connections, message size), supports token authentication cleanly (the root key never leaves the server), and its free tier degrades instead of billing. A drag event is a tiny message (token id + two numbers, well under 1 KB).</p>
+<p><strong>Cost at the group's scale: $0.</strong> Six players, one map channel, drag events only while someone is actively dragging. Even heavy use — say 1,000 drag events per player per session, six players, four sessions a month — is about 24,000 messages a month against a 6,000,000 allowance (0.4%). The group would have to drag solidly for days to approach the limit. If the limit were ever hit, Ably throttles rather than charging, and the sheet falls back to poll sync (see §3.3) — nobody gets a bill.</p>
+<div class="callout blue"><strong>What is needed from Paul (the one account step):</strong>
+<ol>
+<li>Create a free Ably account at ably.com (email sign-up, no card).</li>
+<li>Create an app in the Ably dashboard and copy its <strong>API key</strong> (the root key).</li>
+<li>Hand the key to me through the <strong>secure entry</strong> (never pasted in chat) so I can store it as the Vercel environment variable <code>ABLY_API_KEY</code> on the production project (and the staging project, so live dragging can be proven on staging too).</li>
+<li>That is the only step. No code changes are needed after the key is set — <code>api/realtime-token.js</code> mints tokens from it, and browsers connect with those tokens.</li>
+</ol></div>
+<p><strong>Alternatives considered and rejected:</strong></p>
+<ul>
+<li><strong>Faster polling (e.g. every 1 second):</strong> not live, and it burns the Hobby function allowance — six browsers polling once a second is ~500,000 invocations a day against a 1,000,000-a-month allowance. It would also still feel laggy. Rejected honestly: do not call faster polling "live".</li>
+<li><strong>Self-hosted WebSocket server on Vercel:</strong> Vercel serverless functions cannot hold WebSocket connections on Hobby. There is nowhere to host it for free in this stack.</li>
+<li><strong>PartyKit:</strong> shut down its hosted platform in October 2026. Not available.</li>
+<li><strong>Pusher:</strong> a sound second choice (see table). Ably wins on allowance and token auth.</li>
+</ul>
+
+<h3>3.2 How live dragging works</h3>
+<ul>
+<li>One Ably channel per party: <code>dnd-party-map</code>. Every browser with the Maps view open subscribes to it.</li>
+<li>Events are <strong>typed</strong> — the event name says what happened, so future features can travel down the same channel without a second service:
+<ul>
+<li><code>token-move</code> — <code>{ tokenId, x, y, dragId, by }</code> (sent throttled, ~15 per second max, while a drag is in progress; <code>x</code>/<code>y</code> are fractional square coordinates mid-drag).</li>
+<li><code>token-drop</code> — <code>{ tokenId, x, y, dragId, by }</code> (sent once, on release, with the snapped square).</li>
+<li><code>map-updated</code> — <code>{ rev }</code> (sent after a <code>map.json</code> save, so other browsers know to re-fetch rather than waiting for their poll).</li>
+<li>Reserved names, not sent yet: <code>fog-reveal</code>, <code>ping</code>, <code>turn-advanced</code>, <code>template-added</code>.</li>
+</ul></li>
+<li><strong>Live events are hints, not truth.</strong> A browser receiving <code>token-move</code> moves the rendered token on screen and nothing else. The authoritative position is always the snapped position in <code>map.json</code>, written on release. If a live event is lost, duplicated, or arrives out of order, the next <code>map.json</code> poll corrects it. A live event never writes to localStorage and never bumps <code>rev</code>.</li>
+<li><strong>Drag session id:</strong> every drag mints a <code>dragId</code>. Receivers ignore <code>token-move</code> events whose <code>dragId</code> is older than the last <code>token-drop</code> they applied for that token — so a stale event from a superseded drag cannot yank a token back.</li>
+<li><strong>Throttling:</strong> a browser sends at most ~15 <code>token-move</code> events per second while dragging (coalesced: only the latest position in each ~66 ms window is sent). This keeps message counts trivial and makes the motion smooth (15 updates a second is smooth to the eye for a token glide).</li>
+</ul>
+
+<h3>3.3 When the transport is down — fallback</h3>
+<p>The poll sync path (see §3.4) is always running underneath. If Ably is unreachable, slow, or the key is not configured, the Maps view shows a plain status line: <strong>"Live dragging off — moves sync within a few seconds."</strong> versus <strong>"Live — dragging is shared instantly."</strong> when it is up.</p>
+<p>What degrades, honestly:</p>
+<ul>
+<li>Tokens no longer glide on other screens while you drag. They jump to their new square when you release (the release still saves to <code>map.json</code>, and other browsers pick it up on their next poll, within ~4 seconds).</li>
+<li>Nothing else degrades: the map, grid, tokens, ruler, ownership and calibration all work exactly the same. No token is ever lost — the durable save is the poll path, not the live channel.</li>
+<li>If Ably drops <strong>mid-drag</strong>: the drag continues locally (the token follows your finger/mouse on your own screen, because local rendering never depends on the network). On release, the snapped position saves through the poll path. Other browsers see the token jump to its final square within ~4 seconds. When the transport reconnects, the browser re-syncs from <code>map.json</code> (the truth) and carries on.</li>
+</ul>
+
+<h3>3.4 The poll sync underneath (always on)</h3>
+<p><code>js/map-sync.js</code> mirrors the combat sync in <code>js/cloud.js</code>, including the hard-won guards:</p>
+<ul>
+<li>Every map mutation (token drop, claim, grid change, image change, ruler publish) bumps <code>map.rev</code> once and queues a debounced (800 ms) POST to <code>/api/map</code>.</li>
+<li>While the Maps view is open, each browser polls <code>/api/map</code> every 4 seconds (and on tab focus/visibility change); when the view is closed it idles at 15 seconds.</li>
+<li><strong>Dirty flag (the 27 Nov 2026 lesson):</strong> a browser may only push map state it mutated <strong>in this session</strong>. A stale localStorage copy of the map (from an earlier session, with a higher <code>rev</code>) must never overwrite the live shared map on load or on poll — the combat sync had exactly this bug (a stale browser switched fight mode off for everyone) and the fix was a session-local dirty flag. Map sync gets the same flag from day one. A browser that loads while offline never pushes until it has genuinely mutated something in that session.</li>
+<li><strong>Late-init guard:</strong> no remote state is applied until the load-time reconciliation finishes, so a fresh browser cannot wipe a map someone else just edited while its first fetch was in flight (same race the combat sync hit and fixed).</li>
+<li><strong>Hung-request guard:</strong> all map fetches go through the same 10-second timeout as party/combat, so a stalled request cannot wedge sync.</li>
+<li>Re-render is deferred while the user is typing (e.g. in the map-name field), so a poll never yanks the view mid-typing.</li>
+</ul>
+
+<figure>
+<svg viewBox="0 0 920 640" role="img" aria-label="Data and sync flow: how a token move travels from one player's browser to everyone else's">
+<defs><marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a2f2f"/></marker></defs>
+<text x="40" y="34" font-size="13" font-weight="bold" fill="#8a2f2f">LIVE — the fast lane (Ably)</text>
+<text x="500" y="34" font-size="13" font-weight="bold" fill="#2e5d33">DURABLE — the source of truth (Blob)</text>
+<rect x="260" y="52" width="400" height="48" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="460" y="82" font-size="13.5" text-anchor="middle" fill="#241d16">Player A starts dragging her token</text>
+<rect x="40" y="140" width="380" height="64" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="230" y="166" font-size="13.5" text-anchor="middle" fill="#241d16">Live event: token-move (x, y)</text>
+<text x="230" y="185" font-size="12" text-anchor="middle" fill="#6b5f52">throttled — about 15 per second</text>
+<rect x="40" y="230" width="380" height="64" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="230" y="256" font-size="13.5" text-anchor="middle" fill="#241d16">Ably channel dnd-party-map</text>
+<text x="230" y="275" font-size="12" text-anchor="middle" fill="#6b5f52">carries the event to every browser</text>
+<rect x="40" y="320" width="380" height="64" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="230" y="346" font-size="13.5" text-anchor="middle" fill="#241d16">Player B's browser moves the token</text>
+<text x="230" y="365" font-size="12" text-anchor="middle" fill="#6b5f52">on screen — render only, nothing saved</text>
+<rect x="500" y="140" width="380" height="64" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="690" y="166" font-size="13.5" text-anchor="middle" fill="#241d16">Release: token snaps to a square</text>
+<text x="690" y="185" font-size="12" text-anchor="middle" fill="#6b5f52">map.rev goes up by 1</text>
+<rect x="500" y="230" width="380" height="64" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="690" y="256" font-size="13.5" text-anchor="middle" fill="#241d16">POST /api/map — map.json saved</text>
+<text x="690" y="275" font-size="12" text-anchor="middle" fill="#6b5f52">debounced 800 ms after the drop</text>
+<rect x="500" y="320" width="380" height="64" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="690" y="346" font-size="13.5" text-anchor="middle" fill="#241d16">Blob store: map.json updated</text>
+<text x="690" y="365" font-size="12" text-anchor="middle" fill="#6b5f52">this is the truth — everything else follows it</text>
+<rect x="500" y="410" width="380" height="64" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="690" y="436" font-size="13.5" text-anchor="middle" fill="#241d16">Player B polls /api/map every 4 seconds</text>
+<text x="690" y="455" font-size="12" text-anchor="middle" fill="#6b5f52">and applies the final position</text>
+<polyline points="380,100 230,100 230,140" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr2)"/>
+<polyline points="540,100 690,100 690,140" fill="none" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr2)"/>
+<line x1="230" y1="204" x2="230" y2="230" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr2)"/>
+<line x1="230" y1="294" x2="230" y2="320" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr2)"/>
+<line x1="690" y1="204" x2="690" y2="230" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr2)"/>
+<line x1="690" y1="294" x2="690" y2="320" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr2)"/>
+<line x1="690" y1="384" x2="690" y2="410" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr2)"/>
+<polyline points="420,352 465,352 465,442 500,442" fill="none" stroke="#8a2f2f" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arr2)"/>
+<text x="462" y="392" font-size="11.5" fill="#8a2f2f" text-anchor="middle">same final</text>
+<text x="462" y="406" font-size="11.5" fill="#8a2f2f" text-anchor="middle">position</text>
+<rect x="40" y="500" width="840" height="52" rx="6" fill="#f7f1e3" stroke="#b09a7a"/>
+<text x="460" y="522" font-size="13" font-weight="bold" text-anchor="middle" fill="#241d16">Live events are hints — map.json is the truth.</text>
+<text x="460" y="541" font-size="12.5" text-anchor="middle" fill="#241d16">A lost live event is corrected by the next poll. Nothing is ever saved by the live channel.</text>
+<rect x="40" y="566" width="840" height="58" rx="6" fill="#fffdf6" stroke="#33526b" stroke-dasharray="5 4"/>
+<text x="460" y="588" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#33526b">Staging: no Blob store, so /api/map returns 503.</text>
+<text x="460" y="606" font-size="12.5" text-anchor="middle" fill="#241d16">localStorage fallback + paste-an-image-URL. Cross-browser sync is proven in the test harness's fake cloud.</text>
+</svg>
+<figcaption><strong>Diagram 2 — Data / sync flow.</strong> A token move travels two ways at once: the fast lane (Ably, left) makes it glide live on other screens, and the durable lane (right) writes the snapped position to <code>map.json</code> in the Blob store, which every browser polls. The dashed arrow shows both lanes landing on the same final position. (Same diagram as Mermaid source in <code>MAPS_DESIGN.md</code>.)</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 920 620" role="img" aria-label="Realtime drag sequence: step by step from player starting to drag to other browsers seeing the token glide, including a transport drop mid-drag">
+<defs><marker id="arr3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a2f2f"/></marker></defs>
+<rect x="60" y="16" width="160" height="40" rx="6" fill="#f3e8e8" stroke="#8a2f2f"/>
+<text x="140" y="41" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Player A</text>
+<rect x="300" y="16" width="160" height="40" rx="6" fill="#f3e8f0" stroke="#8a2f2f"/>
+<text x="380" y="41" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Ably channel</text>
+<rect x="540" y="16" width="160" height="40" rx="6" fill="#e8f0e8" stroke="#2e5d33"/>
+<text x="620" y="41" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Vercel API + Blob</text>
+<rect x="740" y="16" width="160" height="40" rx="6" fill="#eef2f7" stroke="#33526b"/>
+<text x="820" y="41" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">Player B</text>
+<line x1="140" y1="56" x2="140" y2="600" stroke="#b09a7a" stroke-width="1.5"/>
+<line x1="380" y1="56" x2="380" y2="600" stroke="#b09a7a" stroke-width="1.5"/>
+<line x1="620" y1="56" x2="620" y2="600" stroke="#b09a7a" stroke-width="1.5"/>
+<line x1="820" y1="56" x2="820" y2="600" stroke="#b09a7a" stroke-width="1.5"/>
+<line x1="140" y1="90" x2="380" y2="90" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="260" y="80" font-size="12" text-anchor="middle" fill="#241d16">token-move (x, y) — throttled</text>
+<line x1="380" y1="135" x2="820" y2="135" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="600" y="125" font-size="12" text-anchor="middle" fill="#241d16">token-move — token glides</text>
+<line x1="140" y1="180" x2="380" y2="180" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="260" y="170" font-size="12" text-anchor="middle" fill="#241d16">token-move (x, y)</text>
+<line x1="380" y1="225" x2="820" y2="225" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="600" y="215" font-size="12" text-anchor="middle" fill="#241d16">token-move — token glides</text>
+<rect x="140" y="252" width="380" height="40" rx="6" fill="#fff8e1" stroke="#b09a7a" stroke-dasharray="5 4"/>
+<text x="330" y="277" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#241d16">Transport drops mid-drag</text>
+<polyline points="140,322 185,322 185,340 140,340" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="195" y="318" font-size="12" fill="#241d16">keeps dragging locally — nothing freezes</text>
+<polyline points="140,372 185,372 185,390 140,390" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="195" y="368" font-size="12" fill="#241d16">releases — token snaps to square</text>
+<line x1="140" y1="422" x2="620" y2="422" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="380" y="412" font-size="12" text-anchor="middle" fill="#241d16">POST map.json (rev + 1)</text>
+<line x1="620" y1="467" x2="820" y2="467" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="720" y="457" font-size="12" text-anchor="middle" fill="#241d16">B's 4s poll picks up the final position</text>
+<rect x="380" y="494" width="380" height="40" rx="6" fill="#fff8e1" stroke="#b09a7a" stroke-dasharray="5 4"/>
+<text x="570" y="519" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#241d16">Transport reconnects</text>
+<line x1="820" y1="566" x2="620" y2="566" stroke="#2e5d33" stroke-width="1.5" marker-end="url(#arr3)"/>
+<text x="720" y="556" font-size="12" text-anchor="middle" fill="#241d16">B re-syncs from map.json (the truth)</text>
+</svg>
+<figcaption><strong>Diagram 3 — Realtime drag sequence.</strong> Top to bottom: Player A drags, live events make the token glide on Player B's screen, the transport drops mid-drag (A keeps dragging locally, nothing freezes), A releases and the snapped position is saved to <code>map.json</code>, B picks it up on the next poll, and when the transport reconnects B re-syncs from <code>map.json</code> — the truth. (Same diagram as Mermaid source in <code>MAPS_DESIGN.md</code>.)</figcaption>
+</figure>
+
+<h2 id="ownership">4 · Per-player token ownership (no logins)</h2>
+<p>The sheet has no accounts and no logins, and this design does not invent any. Ownership is decided from two things the browser already has, plus one choice the player makes.</p>
+<h3>4.1 Identity</h3>
+<ol>
+<li><strong>Anonymous visitor id</strong> — every browser already has one: a random id generated once and kept in localStorage (<code>dnd-visitor-id-v1</code>, created for the visitor counter on 28 Nov 2026). It is random, not derived from anything personal, and it is the same id the visits feature uses. No name, no IP, no account.</li>
+<li><strong>Chosen character</strong> — the first time a browser opens the Maps view, it is asked: <strong>"Which character are you?"</strong> with the six party characters listed. The choice is stored locally (<code>dnd-map-identity-v1</code>: <code>{ charId, name, chosenAt }</code>). It can be changed from the Maps view ("Play a different character").</li>
+</ol>
+<h3>4.2 Claiming</h3>
+<ul>
+<li>When a browser picks "I am Mwg Drwg", it writes <code>ownerVisitorId = &lt;its visitor id&gt;</code> onto Mwg's token in <code>map.json</code> (a normal map mutation: <code>rev</code> + 1, synced like any other). <strong>First claim wins.</strong></li>
+<li>If Mwg's token is already claimed by a different visitor id, the picker shows "Mwg Drwg is played on another browser" and offers <strong>"Take over"</strong> — a deliberate tap with a confirm ("The other browser may just have cleared its storage. Take over Mwg Drwg?"). Taking over rewrites <code>ownerVisitorId</code> to the new browser's id.</li>
+<li>A token with <code>ownerVisitorId: null</code> is unclaimed: any browser can claim it by picking that character.</li>
+<li>The <strong>DM</strong> (a local "I am the DM" toggle in the Maps view, stored only in that browser) can move <strong>any</strong> token, and can release a claim (set <code>ownerVisitorId</code> to <code>null</code>) or assign one, from a small claims panel. The DM toggle is a local choice, not a server role — see §4.3.</li>
+</ul>
+<h3>4.3 Enforcement — and its honest limit</h3>
+<ul>
+<li><strong>In the UI:</strong> a token is draggable in a browser only if (a) the browser's visitor id matches the token's <code>ownerVisitorId</code>, or (b) the browser has the DM toggle on. Every other token is shown with a small lock note ("Mwg's token — played on another browser") and cannot be dragged. The ruler and map viewing work for everyone regardless.</li>
+<li><strong>On the server:</strong> <code>api/map.js</code> sanitises shape (valid fields, coordinates inside the map, max 50 tokens) and records <code>movedBy</code> on token moves, but it <strong>cannot verify identity</strong> — a request asserts its own visitor id, and a determined person could assert someone else's. So the server check is a tripwire for accidents and malformed data, not security.</li>
+<li><strong>Stated plainly:</strong> ownership is a social contract enforced in the interface, not access control. Anyone who opens the page can open their browser's developer tools and move any token. For a group of six friends around a table, that is the right trade-off — real logins would be a bigger burden than the problem they solve. This limit must be stated in the sheet's own UI ("Token ownership is enforced in this browser only — there are no accounts") so nobody mistakes it for security.</li>
+</ul>
+<h3>4.4 Edge cases</h3>
+<table>
+<tr><th>Case</th><th>Behaviour</th></tr>
+<tr><td>Reload</td><td>Identity and visitor id persist in localStorage; the claim persists in <code>map.json</code>. Reloading keeps ownership.</td></tr>
+<tr><td>localStorage cleared</td><td>The browser gets a new visitor id and looks like a new person. Its old claim still points at the old id, so it re-claims with "Take over" (or the DM releases it). Nothing is lost — the token and its position are untouched.</td></tr>
+<tr><td>Two browsers claim the same character</td><td>First claim wins in <code>map.json</code> (rev-ordered; a simultaneous claim resolves by last write, and both browsers converge on it at the next poll). The loser is told the character is already played elsewhere and can take over deliberately.</td></tr>
+<tr><td>Two browsers, same character, both open</td><td>Both can view the map. Only the claim holder can drag that token.</td></tr>
+<tr><td>DM moves any token</td><td>Allowed by the DM toggle. The move is recorded with <code>movedBy</code> (the DM's visitor id) so it is visible in the map's change note.</td></tr>
+<tr><td>Browser with no identity chosen</td><td>Can view the map and use the ruler, but cannot drag any token (unless it turns the DM toggle on). The picker is offered, not forced.</td></tr>
+<tr><td>Character deleted from the party</td><td>Its token stays on the map marked "unlinked" (the <code>charId</code> no longer matches a character). Only the DM can drag or delete it.</td></tr>
+<tr><td>Token dragged off the map</td><td>Coordinates are clamped to the map bounds (0–200 squares) on drop, server-side as well as in the UI.</td></tr>
+<tr><td>Owner and DM drag the same token at once</td><td>Both drags are local until release; the first release writes <code>map.json</code>, the second release overwrites it — last release wins, and both browsers converge on it. Live events carry the <code>dragId</code>, so a stale glide from the superseded drag is ignored. No crash, no lost token.</td></tr>
+</table>
+
+<h2 id="images">5 · Map images</h2>
+<h3>5.1 Upload path (production)</h3>
+<ol>
+<li>The DM taps <strong>"Upload map image"</strong> in the Maps view (DM toggle on) and picks a file.</li>
+<li>The browser checks type and size <strong>before</strong> uploading (JPG, PNG or WebP; max 8 MB; max 4096 px on the long edge) and offers to shrink an oversized image in the browser first (canvas downscale, keeping the aspect ratio) — so a 12 MB phone photo becomes a 3 MB map instead of an error.</li>
+<li>The file is POSTed to <code>api/map-image.js</code> (multipart form data). The server re-validates type, size and dimensions from the file headers, generates a random unguessable key (<code>maps/&lt;random-id&gt;.&lt;ext&gt;</code>), and stores it in the Blob store with <strong>public</strong> access.</li>
+<li>The server returns the public URL and blob key. The client writes them into <code>map.json</code> (a normal map mutation, synced like any other) and the map image loads for every browser.</li>
+<li><strong>Replacing</strong> a map deletes the old image blob first (the server deletes <code>blobKey</code> from the old <code>map.image</code> when a new one is stored). <strong>Deleting</strong> a map removes both the <code>map.json</code> image reference and the blob. Old images never accumulate silently.</li>
+</ol>
+<h3>5.2 Where images live, and what the quota means</h3>
+<ul>
+<li><strong>Production:</strong> the same Blob store as the party — <code>dnd-party</code> (<code>store_dc9nYODTR1NVnoKV</code>), which is already connected to the production project. Map images are public blobs; <code>map.json</code> stays private.</li>
+<li><strong>Hobby quota (Vercel Blob, verified 28 Nov 2026):</strong> 1 GB storage (monthly average), 10 GB data transfer a month, 10,000 simple operations and 2,000 advanced operations a month. Over the limit, Hobby does not bill — Blob access is blocked until 30 days have passed.</li>
+<li><strong>What that means in practice:</strong>
+<ul>
+<li>A typical battlemap JPG is <strong>1–5 MB</strong> (a 2000×1500 photo-quality map is about 2–4 MB; a Foundry scene export is similar). 1 GB holds roughly <strong>200–500 maps</strong>. The group will use a handful per campaign. Storage is not a constraint.</li>
+<li>Transfer: each browser loads the image once per map open, then the CDN caches it. 10 GB a month is about <strong>2,500 loads of a 4 MB map</strong> — six players will not approach it.</li>
+<li>Operations: one advanced operation per upload; 2,000 a month is far beyond the group's uploads.</li>
+<li>Current store usage is a few kilobytes of JSON (<code>party.json</code>, <code>combat.json</code>, <code>visits.json</code>), so maps start from effectively empty.</li>
+<li>The real guard is the <strong>8 MB per-image limit</strong> (§5.3), which keeps any single upload small and keeps the store from filling with phone photos.</li>
+</ul></li>
+<li><strong>Public vs private:</strong> map images are public URLs, but unguessable (a random 16-character key in the path). Anyone with the link can view the image; nobody can list the store's images. That matches how the map already works — anyone with the sheet link can see the party. If Paul would rather the images were private, the alternative is a proxy route (<code>api/map-image.js</code> streams the image after checking the request came from the sheet) — more code, same quota, and it would make every image load a function invocation. The design default is public-with-random-key; see open decisions (§10).</li>
+</ul>
+<h3>5.3 Limits</h3>
+<table>
+<tr><th>Limit</th><th>Value</th><th>Why</th></tr>
+<tr><td>Max file size</td><td>8 MB (server rejects larger)</td><td>Keeps the 1 GB store and the 10 GB transfer allowance comfortable; a battlemap never needs more.</td></tr>
+<tr><td>Formats</td><td>JPG, PNG, WebP only</td><td>Everything else is rejected server-side, not just in the file picker.</td></tr>
+<tr><td>Max dimensions</td><td>4096 px on the long edge</td><td>Beyond that, browsers and phones struggle to render it smoothly.</td></tr>
+<tr><td>Recommended</td><td>≤ 3000 px on the long edge, ≤ 5 MB</td><td>Loads fast on a phone over mobile data.</td></tr>
+<tr><td>Maps per party</td><td>1 active map</td><td>The group plays one encounter at a time. A map library (several saved maps) is a later feature, not this build — the <code>map.json</code> shape already has a <code>name</code> field, and a library would be a list of these shapes.</td></tr>
+</table>
+<h3>5.4 Staging (no Blob store — by design)</h3>
+<p>The staging project has <strong>no Blob store connected</strong>, so <code>api/map.js</code> and <code>api/map-image.js</code> return 503 <code>blob_not_configured</code> there, exactly as <code>api/party.js</code> does today. The design handles staging testing three ways:</p>
+<ol>
+<li><strong>Paste an image URL.</strong> The Maps view on staging offers "Use an image URL instead" — paste any direct image link (a Foundry scene image hosted elsewhere, an image from the web, a previous Blob URL). The map stores the URL, no upload needed. This is how Paul tries the map on staging first.</li>
+<li><strong>localStorage fallback for <code>map.json</code>.</strong> Tokens, grid, ruler and calibration save to <code>dnd-map-v1</code> in that browser, exactly as the party and combat fall back locally on staging. Grid, snap, ownership and ruler can all be proven end to end in one browser.</li>
+<li><strong>Fake cloud in the test harness.</strong> The independent suite's two-browser tests run against an in-memory fake cloud (the same technique <code>tests/shared-combat-test.js</code> uses), so cross-browser sync is proven in the suite even though staging itself has no store.</li>
+</ol>
+<div class="callout blue"><strong>Honest limit:</strong> true cross-browser sync (two real browsers sharing one map) cannot be proven on staging until either (a) a Blob store is connected to the staging project, or (b) the feature is promoted to production. Option (a) is a real possibility — a second store, <code>dnd-party-staging</code>, connected to the staging project only, costs nothing on Hobby and keeps staging data out of the live party. See open decisions (§10). Until then, staging proves everything except the live cross-browser hop, and the suite's fake-cloud tests cover that hop.</div>
+
+<h2 id="grid">6 · Grid calibration and ruler</h2>
+<h3>6.1 Grid calibration</h3>
+<p>The grid is defined by three numbers in <code>map.json</code> (<code>map.grid</code>): <code>sizePx</code> (pixels per square at zoom 1), <code>offsetX</code> / <code>offsetY</code> (pixels from the image's top-left corner to the first grid intersection), plus <code>feetPerSquare</code> (5 by default).</p>
+<p><strong>How the DM sets them (Maps view, DM toggle on):</strong></p>
+<ul>
+<li><strong>Drag to calibrate (primary):</strong> the DM drags across a known run of squares on the image — e.g. drag from one grid intersection across 10 squares — and the sheet computes <code>sizePx = distance ÷ 10</code> and snaps the offset to the drag start. This is the fastest way to line a grid up on a map that already has one printed on it.</li>
+<li><strong>Nudge controls:</strong> size in pixels (number field + slider), offset nudged with arrow buttons (1 px per tap, 10 px with Shift held). The grid overlay redraws live as you adjust, so you can see it line up.</li>
+<li><strong>Feet per square:</strong> a small field, default 5. Only affects the ruler's feet readout, never positions.</li>
+</ul>
+<p><strong>Why positions survive calibration:</strong> tokens store their position in <strong>grid squares</strong>, not pixels. Changing <code>sizePx</code> or the offset moves the grid lines under the tokens; the tokens stay on the same squares. If a re-calibration leaves a token looking off-grid, it snaps to the nearest square centre the next time it is dragged. Changing <code>feetPerSquare</code> changes only the ruler readout.</p>
+<h3>6.2 Ruler</h3>
+<ul>
+<li><strong>Use:</strong> with the ruler tool on, tap/click two points on the map. A line is drawn between them and a label shows the distance in feet.</li>
+<li><strong>Maths:</strong> distance in squares = straight-line pixel distance ÷ <code>sizePx</code>; feet = squares × <code>feetPerSquare</code>, rounded to the nearest 5 ft. Example: grid 40 px, two points 200 px apart = 5 squares = 25 ft. A 3–4–5 triangle (3 squares right, 4 up) reads 5 squares = 25 ft.</li>
+<li><strong>5e diagonals:</strong> the ruler reports straight-line distance, which in 5e means each square costs 5 ft including diagonals (the default rule). The Dungeon Master's Guide optional rule (every other diagonal costs 10 ft) is not implemented — the ruler shows raw feet and the DM adjudicates. This is stated in the ruler's own hint text so nobody mistakes it for the variant rule.</li>
+<li><strong>Zoom/pan invariance:</strong> the ruler converts screen points to image points first (subtract pan, divide by zoom), then to squares, then to feet. Zooming or panning never changes a measurement.</li>
+<li><strong>Sharing:</strong> the live preview while dragging the ruler is local only. Releasing publishes the finished measurement into <code>map.json</code> (<code>ruler: { from, to, by, at }</code>) so every browser sees the same measurement. Closing the ruler tool clears it (<code>ruler: null</code>).</li>
+<li><strong>Calibration changes:</strong> if the DM recalibrates the grid while a measurement is published, the measurement is re-derived from its stored square coordinates — it still reads correctly, because the endpoints are stored in squares, not pixels.</li>
+</ul>
+
+<h2 id="future">7 · Future-proofing — what makes each deferred feature addable</h2>
+<p>Paul will want all of these eventually. For each one: what this design already provides, and what will still be hard.</p>
+<h3>Combat integration (foes as tokens, turn highlighting, HP bars)</h3>
+<ul>
+<li><strong>Ready:</strong> tokens already link to characters by <code>charId</code> and carry a reserved <code>foeId</code>; the <code>combat</code> slot exists in <code>map.json</code> (<code>linked</code>, <code>encounterId</code>, <code>turnTokenId</code>, <code>showHpBars</code>); token <code>hp</code>/<code>ac</code> copies already exist so HP bars are a rendering change, not a data change; the realtime channel already carries typed events, so <code>turn-advanced</code> can travel on it; the DM/player render split already exists.</li>
+<li><strong>Still hard:</strong> two sources of turn truth. <code>combat.json</code> owns the turn order today, and the map must mirror it, not duplicate it — the integration must decide a single-writer rule (<code>combat.json</code> is the authority; the map only renders <code>turnTokenId</code> from it) or the two will drift. Foe tokens are derived from <code>combat.json</code> foe entries, not stored in <code>map.json</code>, so a foe added mid-fight appears on the map without a map save. That derivation is the fiddliest part of the integration.</li>
+</ul>
+<h3>Fog of war (DM reveals areas; players see only revealed parts)</h3>
+<ul>
+<li><strong>Ready:</strong> the <code>fog</code> slot exists (<code>enabled</code>, <code>revealed</code> areas in square coordinates); the render split (DM path / player path) exists from day one; the realtime channel has a reserved <code>fog-reveal</code> event; tokens already carry a reserved <code>visible</code> flag.</li>
+<li><strong>Still hard — the honest part:</strong> real fog enforcement cannot be done by covering the image in the browser, because the player's browser has already downloaded the whole map image — a curious player could just look at the image URL. True enforcement needs the <strong>server</strong> to serve a masked version of the image (pixels outside revealed areas blacked out or cropped) so hidden parts never reach the player's browser. That means image processing in <code>api/map-image.js</code> (or pre-rendered masked variants per reveal), which is genuinely the biggest chunk of work after tokens. Client-side-only fog is cosmetic and must be labelled as such if it is ever shipped that way. The enforcement point is reserved in <code>api/map.js</code> (Diagram 4) — but building it is a separate, sizeable job.</li>
+</ul>
+<h3>AoE templates (circles, cones, lines)</h3>
+<ul>
+<li><strong>Ready:</strong> the <code>templates</code> array exists with its shape defined; rendering is an overlay layer exactly like the ruler; the realtime channel has a reserved <code>template-added</code> event; grid-aware geometry (square coordinates) is already the map's native unit.</li>
+<li><strong>Still hard:</strong> very little. This is the easiest future feature. The remaining work is geometry details (cone orientation and width, line thickness in squares) and a delete affordance. No state restructuring, no new transport, no enforcement problem.</li>
+</ul>
+<h3>Pings ("look over here" markers)</h3>
+<ul>
+<li><strong>Ready:</strong> the <code>pings</code> array exists with its shape defined (including <code>expiresAt</code>); the realtime channel has a reserved <code>ping</code> event; rendering is a transient marker overlay.</li>
+<li><strong>Still hard:</strong> very little. The remaining work is expiry (the server prunes pings older than ~10 seconds on read, or clients ignore expired ones) and spam control (one ping per browser per 2 seconds, enforced in the UI and capped by the server's sanitise rules). No state restructuring.</li>
+</ul>
+
+<figure>
+<svg viewBox="0 0 920 620" role="img" aria-label="DM versus player rendering split: one map, two views, showing where the future fog-of-war enforcement point will sit">
+<defs><marker id="arr4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a2f2f"/></marker></defs>
+<rect x="210" y="24" width="500" height="56" rx="6" fill="#fffdf6" stroke="#8a2f2f"/>
+<text x="460" y="48" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">map.json — one shared state</text>
+<text x="460" y="66" font-size="12" text-anchor="middle" fill="#6b5f52">map, grid, tokens, ruler + reserved fog / combat / templates / pings</text>
+<rect x="210" y="110" width="500" height="64" rx="6" fill="#eef2f7" stroke="#33526b"/>
+<text x="460" y="134" font-size="13.5" font-weight="bold" text-anchor="middle" fill="#241d16">api/map.js — the enforcement point (reserved for fog of war)</text>
+<text x="460" y="152" font-size="12" text-anchor="middle" fill="#241d16">Today it only sanitises shape. When fog ships, it also strips</text>
+<text x="460" y="167" font-size="12" text-anchor="middle" fill="#241d16">unrevealed data before sending to players.</text>
+<line x1="460" y1="80" x2="460" y2="110" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr4)"/>
+<polyline points="360,174 360,200 240,200 240,220" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr4)"/>
+<polyline points="560,174 560,200 680,200 680,220" fill="none" stroke="#8a2f2f" stroke-width="1.5" marker-end="url(#arr4)"/>
+<rect x="40" y="220" width="400" height="220" rx="8" fill="#f7f1e3" stroke="#8a2f2f"/>
+<text x="240" y="248" font-size="14" font-weight="bold" text-anchor="middle" fill="#8a2f2f">DM VIEW</text>
+<text x="60" y="278" font-size="13" fill="#241d16">• Full map, every token</text>
+<text x="60" y="302" font-size="13" fill="#241d16">• Grid calibration + image upload</text>
+<text x="60" y="326" font-size="13" fill="#241d16">• Claims panel — release / assign tokens</text>
+<text x="60" y="350" font-size="13" fill="#241d16">• Fog controls (reserved — greyed out for now)</text>
+<text x="60" y="374" font-size="13" fill="#241d16">• Can drag any token</text>
+<text x="60" y="412" font-size="12" fill="#6b5f52">Banner on screen: "DM view"</text>
+<rect x="480" y="220" width="400" height="220" rx="8" fill="#eef2f7" stroke="#33526b"/>
+<text x="680" y="248" font-size="14" font-weight="bold" text-anchor="middle" fill="#33526b">PLAYER VIEW</text>
+<text x="500" y="278" font-size="13" fill="#241d16">• Full map today — fog is OFF</text>
+<text x="500" y="302" font-size="13" fill="#241d16">• Own token draggable, others locked</text>
+<text x="500" y="326" font-size="13" fill="#241d16">• Ruler — measure anything</text>
+<text x="500" y="350" font-size="13" fill="#241d16">• "Which character are you?" picker</text>
+<text x="500" y="374" font-size="13" fill="#241d16">• When fog ships: unrevealed areas hidden here</text>
+<text x="500" y="412" font-size="12" fill="#6b5f52">Banner on screen: "Player view"</text>
+<rect x="40" y="470" width="840" height="110" rx="6" fill="#fffdf6" stroke="#b09a7a" stroke-dasharray="5 4"/>
+<text x="460" y="496" font-size="13" font-weight="bold" text-anchor="middle" fill="#241d16">Today fog is OFF, so both views show the same full map.</text>
+<text x="460" y="518" font-size="12.5" text-anchor="middle" fill="#241d16">The split exists now so fog of war is a change inside the player path — not a new renderer.</text>
+<text x="460" y="540" font-size="12.5" text-anchor="middle" fill="#241d16">True fog enforcement will happen on the server (masked image), because a browser</text>
+<text x="460" y="558" font-size="12.5" text-anchor="middle" fill="#241d16">that already downloaded the whole map cannot be trusted to hide part of it.</text>
+</svg>
+<figcaption><strong>Diagram 4 — DM vs player rendering split.</strong> One shared <code>map.json</code> feeds two render paths. The server function is the future fog-of-war enforcement point: today it only sanitises shape, but when fog ships it will strip unrevealed data before sending the map to players. (Same diagram as Mermaid source in <code>MAPS_DESIGN.md</code>.)</figcaption>
+</figure>
+
+<h2 id="testing">8 · Testing plan</h2>
+<h3>8.1 New independent-suite map cases</h3>
+<p>Extend <code>tests/independent/</code> (same rules as the existing 195 cases: no importing sheet code into test logic, UI-driven, seeded dice, assertions on rendered state). New cases:</p>
+<table>
+<tr><th>Case</th><th>What it proves</th></tr>
+<tr><td><code>map-grid-feet</code></td><td>Grid 40 px, 10 squares = 400 px = 50 ft (feet per square 5).</td></tr>
+<tr><td><code>map-calibration-keeps-tokens</code></td><td>Change <code>sizePx</code> 40 → 50; tokens stay on the same squares.</td></tr>
+<tr><td><code>map-token-snap</code></td><td>Drag a token to a fractional square; on release it lands on the nearest whole square.</td></tr>
+<tr><td><code>map-token-snap-large</code></td><td>A size-2 token snaps to whole squares and occupies 2×2.</td></tr>
+<tr><td><code>map-ruler-distance</code></td><td>3 squares right + 4 up reads 25 ft (3–4–5 triangle).</td></tr>
+<tr><td><code>map-ruler-zoom-invariant</code></td><td>Same two points read the same feet at zoom 1 and zoom 2.</td></tr>
+<tr><td><code>map-ownership-own</code></td><td>Browser A (owner) can drag its token.</td></tr>
+<tr><td><code>map-ownership-other</code></td><td>Browser B (different visitor id, not DM) cannot drag A's token — the drag is refused and the token does not move.</td></tr>
+<tr><td><code>map-ownership-dm</code></td><td>A browser with the DM toggle on can drag any token.</td></tr>
+<tr><td><code>map-ownership-takeover</code></td><td>B takes over an unclaimed token by choosing that character; A then cannot drag it.</td></tr>
+<tr><td><code>map-roundtrip</code></td><td>Map state (grid, tokens, ruler) round-trips through the fake cloud with <code>rev</code> incrementing.</td></tr>
+<tr><td><code>map-stale-no-overwrite</code></td><td>A browser with a stale high-<code>rev</code> local map loads and does <strong>not</strong> overwrite the live shared map (the dirty-flag rule, same class as the 27 Nov combat bug).</td></tr>
+<tr><td><code>map-two-browser</code></td><td>A moves a token; B sees the new position after a poll.</td></tr>
+<tr><td><code>map-image-too-big</code></td><td>A 20 MB upload is rejected (client pre-check and server rule).</td></tr>
+<tr><td><code>map-image-bad-type</code></td><td>A <code>.exe</code> / <code>.svg</code> upload is rejected.</td></tr>
+<tr><td><code>map-token-unlinked</code></td><td>A token whose character was deleted from the party shows "unlinked" and is draggable only by the DM.</td></tr>
+<tr><td><code>map-live-event-is-hint</code></td><td>A <code>token-move</code> event moves the rendered token but does not change <code>map.json</code> or <code>rev</code>.</td></tr>
+</table>
+<h3>8.2 Multi-browser scenarios (harness + manual)</h3>
+<ul>
+<li><strong>Two-browser harness (fake cloud, fake Ably transport):</strong> A drags, B sees the token glide live; B tries to drag A's token and is refused; DM moves any token; stale browser with high <code>rev</code> loads and does not overwrite; network kill mid-drag (transport dropped, drag continues locally, release converges via poll); concurrent drags of the same token by owner and DM (last release wins, no crash); a browser that loads while offline, then comes online, does not resurrect a stale map.</li>
+<li><strong>Manual on staging (Paul):</strong> open the staging link on laptop + phone; paste an image URL; calibrate the grid by dragging across 10 squares; claim a character on each browser; drag tokens; use the ruler; check the map on a phone-width screen (390 px — still unverified anywhere in the sheet, and the map is the most layout-sensitive view yet).</li>
+</ul>
+<h3>8.3 How the breaker agent's attacks map to design decisions</h3>
+<p>The breaker subagent will attack the staging build. Each attack class is answered by a design decision, not by hope:</p>
+<table>
+<tr><th>Breaker attack</th><th>Design answer</th></tr>
+<tr><td>Multiple simultaneous browsers</td><td><code>rev</code> + <code>updatedAt</code> ordering; last write wins; all browsers converge on the next poll.</td></tr>
+<tr><td>Permission bypass attempts</td><td>Ownership is UI-enforced only — stated openly (§4.3). Server sanitises shape and bounds and records <code>movedBy</code>, but cannot verify identity. A bypass that moves a token in the attacker's own browser is expected; a bypass that corrupts shared state must fail at sanitisation.</td></tr>
+<tr><td>Concurrent drags of the same token</td><td><code>dragId</code> per drag; stale live events ignored; last release wins; live events are hints, <code>map.json</code> is truth.</td></tr>
+<tr><td>Stale-browser overwrites</td><td>Dirty flag: a browser pushes only state it mutated in this session (§3.4). Same fix as the 27 Nov combat bug.</td></tr>
+<tr><td>Network kill mid-drag</td><td>Local drag continues; release saves via poll path; other browsers converge within ~4 s (§3.3).</td></tr>
+<tr><td>Extreme images</td><td>8 MB / 4096 px server-side limits, client pre-check, downscale offer (§5.3). A 20 MB or 100-megapixel upload must be rejected, not stored.</td></tr>
+<tr><td>Huge token counts / giant payloads</td><td>Max 50 tokens, 256 KB body cap in <code>api/map.js</code> (§2).</td></tr>
+<tr><td>Rapid drag spam</td><td>Live events throttled to ~15/second per browser; map saves debounced 800 ms (§3.2, §3.4).</td></tr>
+<tr><td>Reload / localStorage cleared mid-session</td><td>Identity re-claimable via "Take over"; token positions live in <code>map.json</code>, not in the browser (§4.4).</td></tr>
+<tr><td>Corrupt / hand-crafted <code>map.json</code> POSTs</td><td>Server sanitise-to-known-fields, coordinate bounds, <code>size</code> 1–4, image URL must be a Blob URL or null (§2). A bad POST is a 400.</td></tr>
+</table>
+
+<h2 id="rollout">9 · Rollout</h2>
+<h3>9.1 Staging-first sequence</h3>
+<ol>
+<li><strong>Build on staging only.</strong> New modules + <code>api/map.js</code> + <code>api/map-image.js</code> + <code>api/realtime-token.js</code>, wired into the sheet. No production deploy, no writes to the production Blob store.</li>
+<li><strong>Suite green locally, then on staging.</strong> Existing 195 cases must still pass, plus the new map cases (§8.1). <code>diff-foundry.js</code> must still give 0 diffs.</li>
+<li><strong>Two-browser proof on staging.</strong> Harness proof (fake cloud + fake Ably transport) plus a manual check: Paul opens the staging link on two devices, pastes a map image URL, claims a character on each, drags tokens, uses the ruler.</li>
+<li><strong>Breaker agent attacks staging.</strong> Fixes land on staging; suite re-run after each fix.</li>
+<li><strong>Paul tries it on staging and approves.</strong> Nothing is promoted on a green suite alone — Paul's say-so is the gate.</li>
+<li><strong>Promote the exact tested build to production</strong> (byte-identical, same as every promotion so far). Verify production returns 200, all split files 200, suite passes against production.</li>
+<li><strong>Switch on live dragging</strong> (if the Ably key is ready — see §9.3). Until then production runs poll sync with the "Live dragging off" status line shown honestly.</li>
+<li><strong>Verify on production with the six real characters.</strong> Load the map, confirm the six tokens appear, confirm the live party and the live combat encounter are untouched.</li>
+<li><strong>Update <code>STATUS.md</code></strong> with the deployment id, suite result, and what was verified.</li>
+</ol>
+<h3>9.2 What "done" looks like on staging</h3>
+<ul>
+<li>The Maps button opens a Maps view from the roster and from inside a sheet.</li>
+<li>A map image loads (URL paste on staging; upload path proven in the harness and, if a staging store is connected, for real).</li>
+<li>Grid calibration by drag-across works and the overlay lines up with the image.</li>
+<li>The six party characters appear as tokens; claiming works; the owner can drag their token with grid snap; another browser cannot drag it; the DM can drag any token.</li>
+<li>The ruler reads correctly, including when zoomed.</li>
+<li>Live dragging glides on the second browser when the transport is configured; when it is not, the status line says so and moves still sync within ~4 seconds.</li>
+<li>The full suite passes on staging (195 existing + new map cases), <code>diff-foundry.js</code> 0 diffs, and the breaker agent's findings are fixed or explicitly accepted.</li>
+<li>Staging is left clean: the deployed staging build is the tested one, and <code>STATUS.md</code> says so.</li>
+</ul>
+<h3>9.3 What is needed before production</h3>
+<ul>
+<li><strong>Paul approves this design</strong> (the gate for starting the build).</li>
+<li><strong>Paul tries staging and approves the build</strong> (the gate for promoting it).</li>
+<li><strong>Ably account + key</strong> — only if live dragging is wanted on day one of production. Without it, production ships with poll sync and the honest "Live dragging off" line, and live dragging is switched on later by setting the key (no code change). See open decisions (§10).</li>
+<li><strong>Staging Blob store decision</strong> (§10, decision 2) — only affects how thoroughly staging can be proven, not production.</li>
+<li><strong>Nothing else.</strong> No new Vercel plan, no payment, no change to the party, combat, or visitor features.</li>
+</ul>
+
+<h2 id="decisions">10 · Open decisions for Paul</h2>
+<ol>
+<li><strong>Ably account — now or later?</strong> Create a free Ably account (no card) and hand over the API key via secure entry so live dragging works from day one — or ship production with poll sync first ("moves sync within a few seconds") and add the key later? The key is the only thing standing between the build and true live dragging.</li>
+<li><strong>Staging Blob store?</strong> Create a second Blob store (<code>dnd-party-staging</code>) connected to the staging project only, so staging can prove real cross-browser map sync with real image uploads? Costs nothing on Hobby and keeps staging data out of the live party. Or keep staging store-less and test with pasted image URLs + the fake cloud in the suite?</li>
+<li><strong>Map images as public unlisted URLs — acceptable?</strong> Anyone with the link can view the image; nobody can list the store. The alternative (private images behind a proxy route) is more code and burns a function invocation per image load. The default is public-with-random-key.</li>
+<li><strong>DM as a local toggle — acceptable?</strong> "I am the DM" is a switch on your own browser, not a role the server enforces. There are no logins, so nothing stronger exists without accounts. Is that the right trade-off for the group?</li>
+<li><strong>Ruler: shared measurement or local only?</strong> The design publishes the finished measurement to <code>map.json</code> so everyone sees it. Would you rather the ruler was purely local (only you see your own measurement)?</li>
+</ol>
+
+<h2>Appendix — file inventory for the build</h2>
+<p><strong>New:</strong> <code>js/map.js</code>, <code>js/map-render.js</code>, <code>js/map-sync.js</code>, <code>js/realtime.js</code>, <code>api/map.js</code>, <code>api/map-image.js</code>, <code>api/realtime-token.js</code>, <code>tests/map-test.js</code> (harness-level map tests) plus new cases in <code>tests/independent/cases.js</code>.</p>
+<p><strong>Changed:</strong> <code>index.html</code> (Maps button, <code>viewMap</code>, script tags), <code>js/bindings.js</code> (button wiring), <code>js/storage.js</code> (3 new keys), <code>css/style.css</code> (map styles).</p>
+<p><strong>Untouched:</strong> <code>js/cloud.js</code> (party/combat sync), <code>js/combat.js</code>, <code>js/dice.js</code>, <code>js/characters.js</code>, <code>js/foundry.js</code>, <code>js/reference.js</code>, <code>api/party.js</code>, <code>api/combat.js</code>, <code>api/visits.js</code>, <code>data/srd.js</code>, <code>lib/blob-store.js</code> (reused, not changed).</p>
+<p><strong>Not built in this round</strong> (reserved in the design, see §7): combat integration, fog of war, AoE templates, pings, a map library (multiple saved maps).</p>
+
+<footer>
+<p><strong>Sources.</strong> Ably free tier (6M messages/month, 200 concurrent connections, 500 MAU, no card) and Pusher Sandbox (200k messages/day, 100 connections) — vendor pricing pages, checked 28 Nov 2026. Vercel Blob Hobby (1 GB storage, 10 GB transfer/month, 10,000 simple / 2,000 advanced operations a month; over-limit blocks access for 30 days, never bills) — Vercel Blob pricing docs, checked 28 Nov 2026. PartyKit hosted shutdown October 2026. Codebase facts (module layout, sync patterns, dirty-flag fix, visitor id, staging having no Blob store) from <code>~/workspace/dnd-vercel/</code> and <code>STATUS.md</code> as of 28 Nov 2026.</p>
+<p>Plain-text source of truth with the same content and the diagrams as Mermaid source: <code>MAPS_DESIGN.md</code> in the same folder. This page is not deployed anywhere.</p>
+</footer>
+</div>
+</body>
+</html>

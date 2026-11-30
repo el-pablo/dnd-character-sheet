@@ -1,0 +1,2861 @@
+// run.js — independent test runner for the D&D character sheet.
+//
+// Usage: node run.js [--target production|staging]
+//   --target staging (default): fetch the live staging sheet.
+//   --target production: fetch the live production sheet instead.
+//   SHEET_URL env var: fetch from a custom URL instead of a named target
+//   (e.g. a preview deployment). The URL must end with a slash.
+//
+// For every case in cases.js the runner:
+//   1. Creates a FRESH sandboxed copy of the live sheet (fresh VM, fresh
+//      localStorage) — cases cannot leak state into each other.
+//   2. Builds the case fixture through the sheet's own character factory.
+//   3. Performs the case action through the sheet's own UI (clicking the
+//      same buttons a player clicks, setting the same inputs).
+//   4. Reads the result from the sheet's own output: the dice log, the
+//      toast, the character state, and the rendered sheet text.
+//   5. Compares it with the hand-written expected values in cases.js.
+//   6. Cross-checks the hand-written expected total against rules.js
+//      (the independent engine). If engine and case disagree, the case
+//      is a SUITE-ERROR — a bug in the test suite, never silently fixed
+//      by changing the expected value to match the sheet.
+//
+// A case PASSES only if the UI shows the expected roll and result.
+// Gaps (gap: true) are things the sheet does not support at all: they
+// are recorded as GAP, not as failures. Sheet bugs are recorded as FAIL
+// with expected vs actual, and are never hidden.
+//
+// Exit code: 0 if every non-gap case passes (and the suite is
+// self-consistent), 1 otherwise. Writes REPORT.md and results.json.
+
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const rules = require('./rules.js');
+const { CASES } = require('./cases.js');
+const harness = require('./harness.js');
+
+const OUT_DIR = __dirname;
+const args = process.argv.slice(2);
+let target = 'staging';
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--target' && args[i + 1]) target = args[i + 1];
+  if (args[i].startsWith('--target=')) target = args[i].slice('--target='.length);
+}
+if (process.env.SHEET_URL) target = 'custom';
+
+function getPath(obj, p) {
+  var cur = obj;
+  var parts = p.split('.');
+  for (var i = 0; i < parts.length; i++) {
+    if (cur === null || cur === undefined) return undefined;
+    cur = cur[parts[i]];
+  }
+  return cur;
+}
+
+function fmt(v) {
+  if (v === undefined) return 'undefined';
+  return JSON.stringify(v);
+}
+
+// ---- Independent-engine cross-checks --------------------------------------
+// Returns a string describing a mismatch between the case's hand-written
+// expected values and what rules.js predicts, or null if they agree.
+function engineCheck(c) {
+  var e = c.expected || {};
+  var a = c.action;
+  var faces = (c.dice || []).map(function (d) { return d.face; });
+  if (a.type === 'roll-ability' || a.type === 'roll-save' || a.type === 'roll-skill' || a.type === 'roll-initiative' || a.type === 'roll-initiative-btn' || a.type === 'attack') {
+    if (c.bonus === undefined || e.total === undefined || typeof e.total !== 'number') return null;
+    var mode = a.mode || 'normal';
+    var pred = rules.d20Roll(faces, c.bonus, mode);
+    if (pred.total !== e.total) return 'rules.js predicts total ' + pred.total + ' but the case expects ' + e.total;
+    if ((e.kind || '') !== (pred.isCrit ? 'crit' : pred.isFumble ? 'fumble' : '')) {
+      return 'rules.js predicts kind ' + (pred.isCrit ? 'crit' : pred.isFumble ? 'fumble' : '(none)') + ' but the case expects ' + (e.kind || '(none)');
+    }
+    return null;
+  }
+  if (a.type === 'damage') {
+    if (!c.expr || e.total === undefined) return null;
+    var crit = !!a.crit;
+    var p = rules.parseDice(c.expr);
+    if (!p) return 'rules.js cannot parse damage expression ' + c.expr;
+    if (faces.length !== (crit ? p.count * 2 : p.count)) {
+      return 'case supplies ' + faces.length + ' damage dice but ' + c.expr + (crit ? ' crit' : '') + ' needs ' + (crit ? p.count * 2 : p.count);
+    }
+    var predD = rules.damageRoll(c.expr, faces, crit);
+    if (predD.total !== e.total) return 'rules.js predicts damage ' + predD.total + ' but the case expects ' + e.total;
+    return null;
+  }
+  if (a.type === 'hp-damage' || a.type === 'hp-heal') {
+    var before = c.fixture.hp || { current: 0, max: 0, temp: 0 };
+    var after = a.type === 'hp-damage' ? rules.applyDamage(before, a.amount) : rules.applyHeal(before, a.amount);
+    if (e.state) {
+      if (e.state['hp.current'] !== undefined && e.state['hp.current'] !== after.current) {
+        return 'rules.js predicts hp.current ' + after.current + ' but the case expects ' + e.state['hp.current'];
+      }
+      if (e.state['hp.temp'] !== undefined && e.state['hp.temp'] !== after.temp) {
+        return 'rules.js predicts hp.temp ' + after.temp + ' but the case expects ' + e.state['hp.temp'];
+      }
+    }
+    return null;
+  }
+  if (a.type === 'death-save') {
+    var ds = rules.deathSave(faces[0], c.fixture.deathSaves || { succ: 0, fail: 0 });
+    if (e.state) {
+      if (e.state['deathSaves.succ'] !== undefined && e.state['deathSaves.succ'] !== ds.succ) {
+        return 'rules.js predicts deathSaves.succ ' + ds.succ + ' but the case expects ' + e.state['deathSaves.succ'];
+      }
+      if (e.state['deathSaves.fail'] !== undefined && e.state['deathSaves.fail'] !== ds.fail) {
+        return 'rules.js predicts deathSaves.fail ' + ds.fail + ' but the case expects ' + e.state['deathSaves.fail'];
+      }
+      if (e.state['hp.current'] !== undefined && ds.hp !== null && e.state['hp.current'] !== ds.hp) {
+        return 'rules.js predicts hp.current ' + ds.hp + ' but the case expects ' + e.state['hp.current'];
+      }
+    }
+    return null;
+  }
+  if (a.type === 'short-rest') {
+    if (!faces.length) return null;
+    var hp0 = c.fixture.hp || { current: 0, max: 0 };
+    var heal = rules.shortRestHeal(faces[0], (c.fixture.abilities || {}).con || 10, hp0.current, hp0.max);
+    if (e.total !== undefined && typeof e.total === 'number' && e.total !== heal.healed) {
+      return 'rules.js predicts short-rest heal ' + heal.healed + ' but the case expects ' + e.total;
+    }
+    return null;
+  }
+  if (a.type === 'long-rest') {
+    var lr = rules.longRest({
+      hp: c.fixture.hp || { current: 0, max: 0 },
+      hitDice: c.fixture.hitDice || { total: 1, used: 0 },
+    });
+    if (e.state) {
+      if (e.state['hitDice.used'] !== undefined && e.state['hitDice.used'] !== lr.hitDiceUsed) {
+        return 'rules.js predicts hitDice.used ' + lr.hitDiceUsed + ' but the case expects ' + e.state['hitDice.used'];
+      }
+      if (e.state['hp.current'] !== undefined && e.state['hp.current'] !== lr.hp.current) {
+        return 'rules.js predicts hp.current ' + lr.hp.current + ' but the case expects ' + e.state['hp.current'];
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+// Set a <select>'s value by marking the matching <option> selected
+// (the minimal DOM's select value getter reads the selected option).
+function setSelectValue(s, id, value) {
+  var sel = s.doc.getElementById(id);
+  if (!sel) throw new Error('select not found: #' + id);
+  var done = false;
+  sel.children.forEach(function (opt) {
+    if (opt.tag !== 'option') return;
+    var v = opt.attrs.value !== undefined ? opt.attrs.value : opt.textContent.trim();
+    opt._selected = (v === String(value));
+    if (opt._selected) done = true;
+  });
+  if (!done) throw new Error('no option "' + value + '" in #' + id);
+}
+
+// Fill and submit the homebrew form (the Reference "+ Add homebrew item"
+// flow). `item` carries the form fields; only name + type are required.
+function doHomebrewCreate(s, item) {
+  s.R.open('equipment');
+  s.clickById('refAddHomebrew');
+  s.setInputValue('hbName', item.name);
+  setSelectValue(s, 'hbType', item.type);
+  if (item.damage !== undefined) s.setInputValue('hbDamage', item.damage);
+  if (item.damageType !== undefined) s.setInputValue('hbDamageType', item.damageType);
+  if (item.kind !== undefined) s.setInputValue('hbKind', item.kind);
+  if (item.props !== undefined) s.setInputValue('hbProps', item.props);
+  if (item.ac !== undefined) s.setInputValue('hbAc', item.ac);
+  if (item.armourKind !== undefined) s.setInputValue('hbArmourKind', item.armourKind);
+  if (item.weight !== undefined) s.setInputValue('hbWeight', item.weight);
+  if (item.cost !== undefined) s.setInputValue('hbCost', item.cost);
+  if (item.level !== undefined) s.setInputValue('hbLevel', item.level);
+  if (item.school !== undefined) s.setInputValue('hbSchool', item.school);
+  if (item.description !== undefined) s.setInputValue('hbDesc', item.description);
+  s.clickById('hbSave');
+}
+
+// Run the same import path the file picker takes: foundryParse, offer
+// Add/Replace, add to the party, then open the card.
+function importActor(s, actor) {
+  s.runInCtx('globalThis.__imported = foundryParse(' + JSON.stringify(actor) + ')');
+  s.runInCtx('importCharacters([globalThis.__imported], "Foundry export")');
+  var im = s.doc.getElementById('modalBox');
+  var ibtns = im ? im.querySelectorAll('[data-mbtn]') : [];
+  var addBtn = ibtns.find(function (b) { return b.getAttribute('data-mbtn') === '2'; });
+  if (!addBtn) throw new Error('import confirm modal has no "Add to party" button');
+  addBtn.click();
+  var importedId = s.T.state.characters[s.T.state.characters.length - 1].id;
+  s.clickData('data-open', importedId);
+}
+
+// ---- DM combat view helpers ------------------------------------------------
+// The DM view is reached from the Party Roster, never from inside a
+// character sheet. Fixtures load straight onto a sheet, so go back to
+// the roster first (renderRoster re-renders it), then tap DM Combat.
+function openDMView(s) {
+  s.runInCtx('state.activeId=null; renderRoster();');
+  s.clickById('btnDmCombat');
+}
+function foeEntryId(s, name) {
+  var entries = s.runInCtx('combat.entries');
+  var found = null;
+  entries.forEach(function (e) { if (e.name === name && e.manual) found = e; });
+  if (!found) throw new Error('foe entry not found: ' + name);
+  return found.id;
+}
+function partyCharId(s, name) {
+  var found = null;
+  s.T.state.characters.forEach(function (ch) { if (ch.name === name) found = ch; });
+  if (!found) throw new Error('party character not found: ' + name);
+  return found.id;
+}
+
+// Start combat, then every party character rolls their own initiative
+// in roster order, through the sheet's own prompt button — exactly as
+// players would at the table. Dice are seeded once before Start (the
+// caller does seed()), so the rolls consume the seeded dice in roster
+// order, the same order the old party-wide roll used. Leaves the
+// harness where it started: back on the DM view if it started there,
+// else on the last character's sheet.
+function rollPartyInitiative(s) {
+  var wasDM = s.runInCtx('dmView');
+  s.T.state.characters.forEach(function (ch) {
+    var rolled = s.runInCtx('combat.entries').some(function (e) { return e.charId === ch.id; });
+    if (rolled) return;
+    // Open the character's sheet: from the DM view or a sheet, the
+    // Party HP strip / panel switches to that character's Combat tab;
+    // from the roster, the character card does.
+    if (s.runInCtx('dmView') || s.runInCtx('typeof activeChar === "function" && !!activeChar()')) s.clickData('data-partyhp', ch.id);
+    else s.clickData('data-open', ch.id);
+    s.clickById('initRollNow');
+  });
+  if (wasDM) openDMView(s);
+}
+
+// ---- Map helpers -----------------------------------------------------------
+// The Maps view is driven through its own UI, exactly as a player
+// would: open it from the roster, turn the DM toggle on, paste an
+// image URL, claim a character, drag tokens with pointer events,
+// measure with the ruler. Pointer events are the only drag path —
+// there is no mouse-only handler — so a touch drag (pointerType
+// 'touch') exercises the same code a tablet uses.
+function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+
+async function waitFor(fn, timeoutMs, label) {
+  var start = Date.now();
+  for (;;) {
+    var v = null;
+    try { v = fn(); } catch (e) { v = null; }
+    if (v) return v;
+    if (Date.now() - start > (timeoutMs || 5000)) throw new Error('timed out waiting for: ' + (label || 'condition'));
+    await sleep(50);
+  }
+}
+
+// mapInit runs at sheet load and fetches /api/map; with the fake cloud
+// it resolves on a microtask, with the stub fetch it resolves to
+// blob_not_configured. Either way, wait until it has finished before
+// a case acts, or the init reconciliation could race the action.
+async function waitMapInit(s) {
+  await waitFor(function () { return s.runInCtx('mapInitDone') === true; }, 5000, 'mapInitDone');
+}
+
+function dispatchPointer(el, type, x, y, pointerType) {
+  el.dispatch(type, {
+    type: type, target: el, clientX: x, clientY: y,
+    pointerId: 1, pointerType: pointerType || 'mouse',
+    preventDefault: function () {}, stopPropagation: function () {},
+  });
+}
+
+// The minimal DOM has no layout, so the canvas has no real rect: stub
+// it to a 1200x900 map at the origin, the way the smoke test does.
+function stubCanvasRect(s) {
+  // Null-safe: with no map image there is no canvas element at all
+  // (the "No map yet" empty state), so there is nothing to stub.
+  s.runInCtx('var _c = document.getElementById("mapCanvas"); if (_c) _c.getBoundingClientRect = function(){ return {left:0, top:0, width:1200, height:900}; };');
+}
+
+// Token elements: the harness's querySelectorAll also returns
+// descendants of a matching node, so filter to the elements that
+// actually carry the attribute (same quirk as the party-HP check).
+function mapTokenEls(s) {
+  return s.doc.querySelectorAll('[data-maptoken]').filter(function (n) { return n.getAttribute('data-maptoken') !== null; });
+}
+
+function mapText(s) {
+  var el = s.doc.getElementById('viewMap');
+  return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+// Stash case-computed values where the expected checker can read them:
+// globalThis.__mapCase, merged with the live `map` object (the case
+// values win when a path exists in both).
+function setMapCase(s, obj) {
+  s.runInCtx('globalThis.__mapCase = ' + JSON.stringify(obj || {}));
+}
+
+// Open the Maps view from the roster. opts: {dm, imageUrl, claimIndex,
+// viewport, noWait}. claimIndex picks the party character at that
+// roster index in the "Which character are you?" picker.
+// The sheet gates token creation on map init completing (the F5 fix):
+// opening the map before the first server read would create tokens
+// from a stale local copy, resurrecting deleted tokens and duplicating
+// the server's. Wait for init first — every caller runs inside an
+// async doAction, so awaiting is free. The R4 init-race case passes
+// noWait to open deliberately early.
+async function openMapFor(s, opts) {
+  opts = opts || {};
+  if (!opts.noWait) await waitMapInit(s);
+  if (opts.viewport) s.runInCtx('window.innerWidth = ' + (+opts.viewport) + ';');
+  s.runInCtx('state.activeId=null; renderRoster();');
+  s.clickById('btnMaps');
+  if (opts.dm) s.clickById('mapDmToggle');
+  if (opts.imageUrl) {
+    s.setInputValue('mapImageUrlInput', opts.imageUrl);
+    s.clickById('mapImageUrlBtn');
+  }
+  stubCanvasRect(s);
+  if (opts.claimIndex !== undefined) {
+    var ch = s.T.state.characters[opts.claimIndex];
+    if (!ch) throw new Error('no party character at index ' + opts.claimIndex);
+    setSelectValue(s, 'mapIdentityPick', ch.id);
+    s.clickById('mapClaimBtn');
+  }
+}
+
+function mapDragToken(s, index, fromX, fromY, toX, toY, pointerType) {
+  var tok = mapTokenEls(s)[index];
+  if (!tok) throw new Error('no map token at index ' + index);
+  dispatchPointer(tok, 'pointerdown', fromX, fromY, pointerType);
+  dispatchPointer(tok, 'pointermove', toX, toY, pointerType);
+  dispatchPointer(tok, 'pointerup', toX, toY, pointerType);
+}
+
+// A ruler tap on the canvas (the ruler measures between two taps).
+function mapTap(s, x, y, pointerType) {
+  var canvas = s.doc.getElementById('mapCanvas');
+  if (!canvas) throw new Error('no map canvas (is an image set?)');
+  dispatchPointer(canvas, 'pointerdown', x, y, pointerType);
+}
+
+function mapRulerFeet(s) {
+  var svg = s.doc.getElementById('mapRulerSvg');
+  var txt = svg ? svg.textContent.replace(/\s+/g, ' ').trim() : '';
+  var m = txt.match(/(\d+)\s*ft/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+// Stop the map poller/sync timers a fake-cloud case started, so the
+// VM's rescheduling timeouts do not keep the runner's process alive
+// after the case finishes.
+function stopMapTimers(s) {
+  try {
+    s.runInCtx('try { stopMapPoller(); } catch (e) {} try { if (typeof mapSyncTimer !== "undefined" && mapSyncTimer) clearTimeout(mapSyncTimer); } catch (e) {} try { if (typeof mapPollTimer !== "undefined" && mapPollTimer) clearTimeout(mapPollTimer); } catch (e) {}');
+  } catch (e) { /* the sheet is gone; nothing to stop */ }
+}
+
+// ---- UI actions ------------------------------------------------------------
+// Performs c.action through the sheet's own UI. Returns nothing; the
+// caller reads the sheet's output afterwards.
+async function doAction(s, c, ctx) {
+  var a = c.action;
+  var mode = a.mode || 'normal';
+  function seed() { s.seedDice(c.dice || []); }
+  switch (a.type) {
+    case 'roll-ability':
+      // Handled in runCase via doRollAbility (it must click the button
+      // for the right ability, not just the first one on the page).
+      throw new Error('roll-ability must go through doRollAbility');
+    case 'roll-save':
+      if (mode !== 'normal') s.setRollMode(mode);
+      seed();
+      s.clickData('data-roll-save', a.key);
+      break;
+    case 'roll-skill':
+      if (mode !== 'normal') s.setRollMode(mode);
+      seed();
+      s.clickData('data-roll-skill', a.key);
+      break;
+    case 'roll-initiative':
+      if (mode !== 'normal') s.setRollMode(mode);
+      seed();
+      s.clickFirst('data-roll-init');
+      break;
+    case 'roll-initiative-btn':
+      // The summary-bar "Roll initiative" button (same roll, and it
+      // records the result in the combat tracker).
+      if (mode !== 'normal') s.setRollMode(mode);
+      seed();
+      s.clickById('shInit');
+      break;
+    case 'fight-toggle': {
+      var ft = a.times || 1;
+      for (var fti = 0; fti < ft; fti++) s.clickById('shFight');
+      break;
+    }
+    case 'combat-start':
+      s.switchTab('combat');
+      seed();
+      s.clickById('combatStart');
+      rollPartyInitiative(s);
+      break;
+    case 'combat-start-wait':
+      // Start combat and stop: nobody has rolled yet. The tracker is
+      // in the waiting state — no turn order, prompt on every sheet.
+      s.switchTab('combat');
+      s.clickById('combatStart');
+      break;
+    case 'combat-roll-own': {
+      // Start combat, then roll initiative for the active character
+      // only, through the prompt button. The rest of the party is
+      // still waiting.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+      }
+      s.clickById('initRollNow');
+      break;
+    }
+    case 'combat-add-character': {
+      // Start combat (seeded party rolls, order forms), then add a
+      // brand-new character to the party mid-combat through the
+      // roster's + New character button: they have no initiative yet,
+      // so they get the prompt and join the waiting list while the
+      // fight carries on around them.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      s.runInCtx('state.activeId=null; renderRoster();');
+      s.clickById('btnAddTop');
+      break;
+    }
+    case 'combat-end':
+      s.clickById('combatEnd');
+      break;
+    case 'combat-roll-all':
+      seed();
+      s.clickById('combatRollAll');
+      break;
+    case 'combat-next': {
+      // Advance the turn. The player sheet only offers "End my turn"
+      // when it is the active character's turn; otherwise the advance
+      // happens in the DM view (Next turn). Same advance either way.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      var actId = s.T.state.activeId;
+      var nt = a.times || 1;
+      for (var nti = 0; nti < nt; nti++) {
+        if (s.runInCtx('dmView')) s.clickById('dmNext');
+        else {
+          var endBtn = s.doc.getElementById('combatEndTurn');
+          if (endBtn) endBtn.click();
+          else { openDMView(s); s.clickById('dmNext'); }
+        }
+      }
+      // Back to the active character's sheet so display checks read it.
+      if (s.runInCtx('dmView')) s.clickData('data-partyhp', actId);
+      break;
+    }
+    case 'end-my-turn': {
+      // Start combat first if it is not running (seeded party rolls),
+      // then tap "End my turn" on the active character's own sheet.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      // Rolling the party leaves the harness on the last character's
+      // sheet; End my turn belongs to whoever's turn it is.
+      s.clickData('data-partyhp', s.runInCtx('combat.entries[combat.current].charId'));
+      s.clickById('combatEndTurn');
+      break;
+    }
+    case 'not-my-turn': {
+      // Start combat (seeded party rolls), then switch to another
+      // character via the party HP strip: it is not their turn, so
+      // their sheet must show no End turn control.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      s.clickData('data-partyhp', partyCharId(s, a.name));
+      break;
+    }
+    case 'down-end-turn': {
+      // Start combat (seeded party rolls), drop the active character
+      // to 0 HP, then end their turn: ending a turn while Down must
+      // still work.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      // Rolling the party leaves the harness on the last character's
+      // sheet; the damage and the End my turn belong to whoever's
+      // turn it is.
+      s.clickData('data-partyhp', s.runInCtx('combat.entries[combat.current].charId'));
+      s.switchTab('combat');
+      s.setInputValue('hpAmtC', 44);
+      s.clickById('hpDamageC');
+      s.clickById('combatEndTurn');
+      break;
+    }
+    case 'foe-turn-no-end': {
+      // Start combat (seeded party rolls), add a foe in the DM view,
+      // advance once so it is the foe's turn, then open the Fighter's
+      // sheet: no End turn control for a foe's turn.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      var fid = partyCharId(s, a.character || 'Test Fighter');
+      openDMView(s);
+      s.setInputValue('dmFoeName', a.foe.name);
+      s.setInputValue('dmFoeInit', a.foe.initiative);
+      if (a.foe.hpMax !== undefined) s.setInputValue('dmFoeHp', a.foe.hpMax);
+      s.clickById('dmFoeAdd');
+      s.clickById('dmNext');
+      s.clickData('data-partyhp', fid);
+      break;
+    }
+    case 'dm-jump-turn': {
+      // Open the DM view, start combat first if it is not running
+      // (seeded party rolls), then jump straight to a combatant.
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+        rollPartyInitiative(s);
+      }
+      var entries = s.runInCtx('combat.entries');
+      var target = null;
+      entries.forEach(function (e) { if (e.name === a.name) target = e; });
+      if (!target) throw new Error('combat entry not found: ' + a.name);
+      s.clickData('data-dmset-turn', target.id);
+      break;
+    }
+    case 'combat-reroll': {
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      var entries = s.runInCtx('combat.entries');
+      var target = null;
+      entries.forEach(function (e) { if (e.name === a.name) target = e; });
+      if (!target) throw new Error('combat entry not found: ' + a.name);
+      s.clickData('data-combat-reroll', target.id);
+      break;
+    }
+    case 'combat-add-manual': {
+      // Foes are added only in the DM Combat view now (the player
+      // sheet has no foe form any more). Same dice contract as before:
+      // the seeded dice are the party's initiative rolls, in roster
+      // order, consumed by Start combat.
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+        rollPartyInitiative(s);
+      }
+      s.setInputValue('dmFoeName', a.name);
+      s.setInputValue('dmFoeInit', a.initiative);
+      if (a.hpMax !== undefined) s.setInputValue('dmFoeHp', a.hpMax);
+      if (a.ac !== undefined) s.setInputValue('dmFoeAc', a.ac);
+      s.clickById('dmFoeAdd');
+      break;
+    }
+    case 'dm-open': {
+      openDMView(s);
+      break;
+    }
+    case 'dm-add-foe': {
+      // Open the DM view, start combat first if it is not running
+      // (seeded dice are the party's initiative rolls), then add the
+      // foe through the DM form. A blank initiative rolls a d20 for
+      // the foe, consuming the next seeded die.
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+        rollPartyInitiative(s);
+      }
+      s.setInputValue('dmFoeName', a.name);
+      s.setInputValue('dmFoeInit', a.initiative === undefined || a.initiative === null ? '' : a.initiative);
+      if (a.hpMax !== undefined) s.setInputValue('dmFoeHp', a.hpMax);
+      if (a.ac !== undefined) s.setInputValue('dmFoeAc', a.ac);
+      s.clickById('dmFoeAdd');
+      break;
+    }
+    case 'dm-roll-for-waiting': {
+      // The DM starts combat, then rolls initiative for one waiting
+      // character from the DM view (the override for a player who is
+      // away or not rolling). The roll consumes the next seeded die.
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+      }
+      s.clickData('data-dm-roll-init', partyCharId(s, a.name));
+      break;
+    }
+    case 'dm-foe-damage':
+    case 'dm-foe-heal': {
+      // Start combat (seeded party rolls), add the foe, then damage
+      // or heal it in the DM view.
+      openDMView(s);
+      seed();
+      if (!s.runInCtx('combat.active')) { s.clickById('dmStart'); rollPartyInitiative(s); }
+      s.setInputValue('dmFoeName', a.name);
+      s.setInputValue('dmFoeInit', a.initiative);
+      if (a.hpMax !== undefined) s.setInputValue('dmFoeHp', a.hpMax);
+      s.clickById('dmFoeAdd');
+      var foeId = foeEntryId(s, a.name);
+      s.setInputValue('dmFoeAmt-' + foeId, a.amount);
+      s.clickData(a.type === 'dm-foe-damage' ? 'data-dmfoe-dmg' : 'data-dmfoe-heal', foeId);
+      break;
+    }
+    case 'dm-party-damage': {
+      // Start combat (seeded party rolls), then damage a party member
+      // from the DM view's Party HP panel. End on that character's
+      // sheet, so state checks read the damaged character.
+      openDMView(s);
+      seed();
+      if (!s.runInCtx('combat.active')) { s.clickById('dmStart'); rollPartyInitiative(s); }
+      var chId = partyCharId(s, a.name);
+      s.setInputValue('dmPartyAmt-' + chId, a.amount);
+      s.clickData('data-dmparty-dmg', chId);
+      s.clickData('data-partyhp', chId);
+      break;
+    }
+    case 'dm-next': {
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+        rollPartyInitiative(s);
+      }
+      var nt = a.times || 1;
+      for (var nti = 0; nti < nt; nti++) s.clickById('dmNext');
+      break;
+    }
+    case 'dm-reroll-all': {
+      // Seed once: the first dice are the party's Start-combat rolls,
+      // the rest are the Re-roll-all rolls (party in roster order,
+      // then one plain d20 per foe).
+      openDMView(s);
+      seed();
+      if (!s.runInCtx('combat.active')) { s.clickById('dmStart'); rollPartyInitiative(s); }
+      if (a.foe) {
+        s.setInputValue('dmFoeName', a.foe.name);
+        s.setInputValue('dmFoeInit', a.foe.initiative);
+        if (a.foe.hpMax !== undefined) s.setInputValue('dmFoeHp', a.foe.hpMax);
+        s.clickById('dmFoeAdd');
+      }
+      s.clickById('dmRollAll');
+      break;
+    }
+    case 'dm-end': {
+      openDMView(s);
+      seed();
+      if (!s.runInCtx('combat.active')) { s.clickById('dmStart'); rollPartyInitiative(s); }
+      if (a.foe) {
+        s.setInputValue('dmFoeName', a.foe.name);
+        s.setInputValue('dmFoeInit', a.foe.initiative);
+        if (a.foe.hpMax !== undefined) s.setInputValue('dmFoeHp', a.foe.hpMax);
+        s.clickById('dmFoeAdd');
+      }
+      s.clickById('dmEnd');
+      break;
+    }
+    case 'dm-back': {
+      openDMView(s);
+      if (a.foe) {
+        if (!s.runInCtx('combat.active')) {
+          seed();
+          s.clickById('dmStart');
+          rollPartyInitiative(s);
+        }
+        s.setInputValue('dmFoeName', a.foe.name);
+        s.setInputValue('dmFoeInit', a.foe.initiative);
+        if (a.foe.hpMax !== undefined) s.setInputValue('dmFoeHp', a.foe.hpMax);
+        s.clickById('dmFoeAdd');
+      }
+      s.clickById('dmBack');
+      break;
+    }
+    case 'dm-open-sheet': {
+      // In the DM view, tap a party member's name: their sheet opens.
+      openDMView(s);
+      var openId = partyCharId(s, a.name);
+      s.clickData('data-partyhp', openId);
+      break;
+    }
+    case 'dm-player-readonly': {
+      // Add a foe in the DM view, then open a player's sheet: the
+      // player-side tracker must show the foe with no Re-roll button.
+      openDMView(s);
+      if (!s.runInCtx('combat.active')) {
+        seed();
+        s.clickById('dmStart');
+        rollPartyInitiative(s);
+      }
+      s.setInputValue('dmFoeName', a.name);
+      s.setInputValue('dmFoeInit', a.initiative);
+      if (a.hpMax !== undefined) s.setInputValue('dmFoeHp', a.hpMax);
+      s.clickById('dmFoeAdd');
+      s.clickData('data-partyhp', partyCharId(s, a.character || 'Test Fighter'));
+      break;
+    }
+    case 'party-hp-damage': {
+      // Enter fight mode, then Take damage on the Combat tab: the
+      // party HP strip must update live, without a reload or tab switch.
+      s.clickById('shFight');
+      s.switchTab('combat');
+      s.setInputValue('hpAmtC', a.amount);
+      s.clickById('hpDamageC');
+      break;
+    }
+    case 'party-hp-edit': {
+      // Enter fight mode, then type a number straight into the Current
+      // HP field in the summary header and commit it (change event):
+      // the strip must update live.
+      s.clickById('shFight');
+      var hpInputs = s.doc.querySelectorAll("[data-f='hp.current']");
+      if (!hpInputs.length) throw new Error('HP current input not found');
+      hpInputs[0].value = String(a.value);
+      hpInputs[0].dispatch('change');
+      break;
+    }
+    case 'party-hp-switch': {
+      // Enter fight mode, then tap one character's line in the party
+      // HP strip: it must switch to that character (Combat tab).
+      s.clickById('shFight');
+      var target = null;
+      s.T.state.characters.forEach(function (ch) { if (ch.name === a.name) target = ch; });
+      if (!target) throw new Error('party character not found: ' + a.name);
+      s.clickData('data-partyhp', target.id);
+      break;
+    }
+    case 'fight-long-rest':
+      // Enter fight mode, then take a long rest: rests must still work
+      // in fight mode, and fight mode must survive the rest.
+      s.clickById('shFight');
+      s.clickById('shLong');
+      break;
+    case 'fight-zero-hp':
+      // Enter fight mode, then take lethal damage: the death-save box
+      // must move to the top of the Combat tab.
+      s.clickById('shFight');
+      s.switchTab('combat');
+      s.setInputValue('hpAmtC', 44);
+      s.clickById('hpDamageC');
+      break;
+    case 'fight-attack': {
+      // Start combat (seeded party initiative rolls), then roll the
+      // active character's attack: attacks must still work in fight mode.
+      if (!s.runInCtx('combat.active')) {
+        s.switchTab('combat');
+        seed();
+        s.clickById('combatStart');
+        rollPartyInitiative(s);
+      }
+      // Rolling the party leaves the harness on the last character's
+      // sheet; the attack belongs to the fixture (first) character.
+      s.clickData('data-partyhp', s.T.state.characters[0].id);
+      s.switchTab('combat');
+      if (mode !== 'normal') s.setRollMode(mode);
+      s.clickData('data-atk', String(a.index || 0));
+      break;
+    }
+    case 'attack':
+      s.switchTab('combat');
+      if (mode !== 'normal') s.setRollMode(mode);
+      seed();
+      s.clickData('data-atk', String(a.index));
+      break;
+    case 'damage':
+      s.switchTab('combat');
+      seed();
+      s.clickData(a.crit ? 'data-critdmg' : 'data-dmg', String(a.index));
+      break;
+    case 'cast':
+      s.switchTab('spells');
+      s.clickData('data-cast', String(a.index));
+      break;
+    case 'slot-toggle':
+      // Handled in runCase: slot pips share data-slot per level, so the
+      // pip must be picked by data-slot AND data-sloti.
+      throw new Error('slot-toggle must go through the runCase handler');
+    case 'hp-damage':
+    case 'hp-heal': {
+      s.switchTab('combat');
+      var btnId = a.type === 'hp-damage' ? 'hpDamageC' : 'hpHealC';
+      s.setInputValue('hpAmtC', a.amount);
+      s.clickById(btnId);
+      break;
+    }
+    case 'death-save':
+      s.switchTab('combat');
+      seed();
+      s.clickById('rollDeath');
+      break;
+    case 'short-rest':
+      s.clickById('shShort');
+      // If a confirm modal opened, seed the hit die and confirm it.
+      var modal = s.doc.getElementById('modalBox');
+      var confirmBtns = modal ? modal.querySelectorAll('[data-mbtn]') : [];
+      if (confirmBtns.length) {
+        seed();
+        var btn = confirmBtns.find(function (b) { return b.getAttribute('data-mbtn') === '1'; });
+        if (btn) btn.click();
+      }
+      break;
+    case 'long-rest':
+      s.clickById('shLong');
+      break;
+    case 'display':
+      if (a.tab) s.switchTab(a.tab);
+      break;
+    case 'skill-prof-cycle': {
+      // Skills are locked by default once set; tap Edit first, as a
+      // player would, then cycle the proficiency dot.
+      var lockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var skillsLock = lockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'skills'; });
+      if (skillsLock) skillsLock.click();
+      for (var i = 0; i < a.times; i++) s.clickData('data-skillprof', a.key);
+      break;
+    }
+    case 'reference-add-weapon':
+      s.R.open('equipment');
+      s.clickData('data-addweapon', a.name);
+      break;
+    case 'reference-add-armour':
+      s.R.open('equipment');
+      s.clickData('data-addarmour', a.name);
+      break;
+    case 'reference-add-armour-twice':
+      s.R.open('equipment');
+      s.clickData('data-addarmour', a.first);
+      s.R.open('equipment');
+      s.clickData('data-addarmour', a.second);
+      break;
+    case 'manual-ac-dex': {
+      // Leather sets AC 13 (auto-tracked); the player then hand-edits
+      // AC to 99; raising Dex 14 -> 18 must NOT recompute it back.
+      // Unlock each section first, as a player would (Edit button).
+      s.R.open('equipment');
+      s.clickData('data-addarmour', 'Leather');
+      s.switchTab('combat');
+      var lockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var combatLock = lockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'combat'; });
+      if (combatLock) combatLock.click();
+      var acInput = s.doc.querySelectorAll("[data-f='ac']")[0];
+      if (!acInput) throw new Error('AC input not found');
+      acInput.value = '99';
+      acInput.dispatch('change');
+      s.switchTab('stats');
+      var abLock = s.doc.querySelectorAll('[data-locktoggle]').find(function (b) { return b.getAttribute('data-locktoggle') === 'abilities'; });
+      if (abLock) abLock.click();
+      var dexInput = s.doc.querySelectorAll("[data-f='abilities.dex']")[0];
+      if (!dexInput) throw new Error('Dex input not found');
+      dexInput.value = '18';
+      dexInput.dispatch('change');
+      break;
+    }
+    case 'reference-set-class':
+      s.R.open('classes');
+      s.clickData('data-setclass', a.name);
+      break;
+    case 'reference-set-class-twice':
+      s.R.open('classes');
+      s.clickData('data-setclass', a.first);
+      s.R.open('classes');
+      s.clickData('data-setclass', a.second);
+      break;
+    case 'reference-set-race':
+      s.R.open('races');
+      s.clickData('data-setrace', a.name);
+      break;
+    case 'foundry-import':
+      importActor(s, a.actor);
+      break;
+    case 'foundry-file': {
+      // A real Foundry export on disk (tests/independent/fixtures/),
+      // imported through the same path as the file picker.
+      var actor = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', a.file), 'utf8'));
+      importActor(s, actor);
+      break;
+    }
+    case 'feature-use':
+      s.switchTab('features');
+      s.clickData('data-featureuse', String(a.index));
+      break;
+    case 'feature-restore':
+      s.switchTab('features');
+      s.clickData('data-featurerestore', String(a.index));
+      break;
+    case 'feature-add-preset':
+      s.switchTab('features');
+      setSelectValue(s, 'featurePreset', a.preset);
+      s.clickById('featurePresetAdd');
+      break;
+    case 'feature-add-manual':
+      s.switchTab('features');
+      s.setInputValue('featureManualName', a.name);
+      s.setInputValue('featureManualMax', a.max);
+      setSelectValue(s, 'featureManualRecharge', a.recharge);
+      s.clickById('featureManualAdd');
+      break;
+    case 'story-edit': {
+      // Type into the Character (story) textareas on the Features tab,
+      // the way a player would; the change handler saves each field.
+      s.switchTab('features');
+      Object.keys(a.fields).forEach(function (key) {
+        var ta = s.doc.querySelector("[data-f='story." + key + "']");
+        if (!ta) throw new Error('story textarea not found: story.' + key);
+        ta.value = a.fields[key];
+        ta.dispatch('change');
+      });
+      break;
+    }
+    case 'longtext-toggle': {
+      // Tap a collapsed field's Show more / Show less toggle (the
+      // preview div and the button both carry the attribute; the first
+      // match is the preview).
+      s.switchTab('features');
+      var times = a.times || 1;
+      for (var ti = 0; ti < times; ti++) s.clickData('data-longtext-toggle', a.field);
+      break;
+    }
+    case 'longtext-edit': {
+      // Edit one long-text field the way a player would: unlock its
+      // section if locked, type the value, then tap Done to lock it
+      // again — the collapsed preview must then show the new text.
+      s.switchTab('features');
+      var section = a.field.indexOf('story.') === 0 ? 'story' : a.field;
+      var lockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var lb = lockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === section; });
+      if (!lb) throw new Error('lock button not found: ' + section);
+      if (lb.textContent.indexOf('Edit') >= 0) lb.click();
+      var ta = s.doc.querySelectorAll("[data-f='" + a.field + "']")[0];
+      if (!ta) throw new Error('long text textarea not found: ' + a.field);
+      ta.value = a.value;
+      ta.dispatch('input');
+      ta.dispatch('change');
+      lb.click();
+      break;
+    }
+    case 'longtext-autogrow': {
+      // Type into an unlocked long-text textarea and measure it: the
+      // auto-grow must have stretched it well past the 90px minimum.
+      s.switchTab('features');
+      var section2 = a.field.indexOf('story.') === 0 ? 'story' : a.field;
+      var lockBtns2 = s.doc.querySelectorAll('[data-locktoggle]');
+      var lb2 = lockBtns2.find(function (b) { return b.getAttribute('data-locktoggle') === section2; });
+      if (!lb2) throw new Error('lock button not found: ' + section2);
+      if (lb2.textContent.indexOf('Edit') >= 0) lb2.click();
+      var ta2 = s.doc.querySelectorAll("[data-f='" + a.field + "']")[0];
+      if (!ta2) throw new Error('long text textarea not found: ' + a.field);
+      ta2.value = a.value;
+      ta2.dispatch('input');
+      break;
+    }
+    case 'homebrew-create':
+      doHomebrewCreate(s, a.item);
+      break;
+    case 'homebrew-weapon-flow':
+      doHomebrewCreate(s, a.item);
+      s.R.open('equipment');
+      s.clickData('data-addweapon', a.item.name);
+      break;
+    case 'homebrew-gear-flow':
+      doHomebrewCreate(s, a.item);
+      s.R.open('equipment');
+      s.clickData('data-addgear', a.item.name);
+      break;
+    case 'homebrew-spell-flow': {
+      doHomebrewCreate(s, a.item);
+      s.R.open('spells');
+      var spellBtns = s.doc.querySelectorAll('[data-addspell]');
+      var spellBtn = spellBtns.find(function (b) { return b.getAttribute('data-spellname') === a.item.name; });
+      if (!spellBtn) throw new Error('homebrew spell not in Reference: ' + a.item.name);
+      spellBtn.click();
+      var spells = s.getChar().spells;
+      var idx = -1;
+      spells.forEach(function (sp, i) { if (sp.name === a.item.name) idx = i; });
+      if (idx < 0) throw new Error('homebrew spell not on the character: ' + a.item.name);
+      // Back to the sheet: setSheetTab only unhides panels, it does not
+      // re-render, so the Spells panel is stale until renderSheet runs
+      // (the "Back to party" step in the real UI).
+      s.T.renderSheet();
+      s.switchTab('spells');
+      s.clickData('data-cast', String(idx));
+      break;
+    }
+    case 'tab-switch': {
+      // Count any window.scrollTo calls while switching tabs: a tab
+      // switch must swap panels in place and never scroll the page.
+      s.runInCtx('globalThis.__scrolled = 0; window.scrollTo = function () { globalThis.__scrolled++; };');
+      (a.tabs || []).forEach(function (t) { s.switchTab(t); });
+      break;
+    }
+    case 'picker-add': {
+      s.switchTab('inventory');
+      s.clickById('addItem');
+      var search = s.doc.getElementById('itemPickerSearch');
+      if (!search) throw new Error('picker search input not found');
+      search.value = a.search;
+      search.dispatch('input');
+      var pickBtns = s.doc.querySelectorAll('[data-pick]');
+      var found = null;
+      pickBtns.forEach(function (b) {
+        var row = b.parent;
+        if (row && row.textContent.indexOf(a.name) >= 0 && !found) found = b;
+      });
+      if (!found) throw new Error('picker item not found: ' + a.name);
+      found.click();
+      break;
+    }
+    case 'map-ruler': {
+      // DM + image, ruler on, tap two points. The ruler label is in
+      // the SVG text inside the map view.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', viewport: a.viewport });
+      s.clickById('mapRulerToggle');
+      mapTap(s, a.from[0], a.from[1], a.pointerType);
+      mapTap(s, a.to[0], a.to[1], a.pointerType);
+      setMapCase(s, { rulerFeet: mapRulerFeet(s) });
+      break;
+    }
+    case 'map-ruler-zoom': {
+      // Same two squares at zoom 1 and zoom 2 must read the same feet:
+      // the ruler measures in squares, not screen pixels.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      s.clickById('mapRulerToggle');
+      mapTap(s, 10, 10);
+      mapTap(s, 130, 170);
+      var feet1 = mapRulerFeet(s);
+      s.runInCtx('mapSetZoom(2)');
+      s.clickById('mapRulerToggle');
+      s.clickById('mapRulerToggle');
+      mapTap(s, 10, 10);
+      mapTap(s, 250, 330);
+      var feet2 = mapRulerFeet(s);
+      setMapCase(s, { feetZoom1: feet1, feetZoom2: feet2 });
+      break;
+    }
+    case 'map-drag-token': {
+      // Claim the token's character (unless the case says otherwise),
+      // then drag the token with pointer events. a.from/a.to are
+      // client coordinates on the stubbed 1200x900 canvas.
+      await openMapFor(s, { dm: a.dm !== false, imageUrl: 'https://example.com/maps/tavern.jpg', viewport: a.viewport, claimIndex: a.claim === false ? undefined : (a.index || 0) });
+      mapDragToken(s, a.index || 0, a.from[0], a.from[1], a.to[0], a.to[1], a.pointerType);
+      break;
+    }
+    case 'map-drag-token-large': {
+      // A size-2 token: set the size (there is no size control in the
+      // UI in this build — size comes from the creature), re-render,
+      // then drag it. It must snap to whole squares and render 2x2
+      // (80px at the 40px grid).
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      s.runInCtx('map.tokens[0].size = 2; renderMap();');
+      stubCanvasRect(s);
+      mapDragToken(s, 0, 20, 20, 110, 25);
+      var tokEl = mapTokenEls(s)[0];
+      // The harness exposes the raw style attribute, not a parsed
+      // style object: read the rendered width/height from it.
+      var tokStyle = tokEl ? (tokEl.getAttribute('style') || '') : '';
+      setMapCase(s, { tokenIs80: /width:80px/.test(tokStyle) && /height:80px/.test(tokStyle) });
+      break;
+    }
+    case 'map-calibrate': {
+      // Claim and drag a token, then calibrate by dragging across the
+      // map: 200px for 10 squares -> 20px/square. The token must stay
+      // on its square — the grid moves under the tokens.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      mapDragToken(s, 0, 20, 20, 100, 20);
+      s.clickById('mapCalibrate');
+      var canvas = s.doc.getElementById('mapCanvas');
+      dispatchPointer(canvas, 'pointerdown', a.drag[0], a.drag[1]);
+      dispatchPointer(canvas, 'pointermove', a.drag[2], a.drag[3]);
+      dispatchPointer(canvas, 'pointerup', a.drag[2], a.drag[3]);
+      s.setInputValue('mapCalSquares', a.squares);
+      s.clickById('mapCalApply');
+      break;
+    }
+    case 'map-ownership-other': {
+      // A claims the token; a different browser (different visitor
+      // id, DM off) tries to drag it and must be refused.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      s.clickById('mapDmToggle');
+      s.runInCtx('localStorage.setItem("dnd-visitor-id-v1", "v-other-browser-12345678");');
+      mapDragToken(s, 0, 20, 20, 300, 20);
+      break;
+    }
+    case 'map-ownership-dm': {
+      // The DM (toggle on, no claim) drags an unclaimed token.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      mapDragToken(s, 1, 100, 20, 180, 100);
+      break;
+    }
+    case 'map-takeover': {
+      // A claims the Fighter; B (another visitor id) chooses the
+      // Fighter and takes over through the confirm modal; A then
+      // cannot drag it any more.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var visitorA = s.runInCtx('mapVisitorId()');
+      s.runInCtx('localStorage.setItem("dnd-visitor-id-v1", "v-browser-b-00000002");');
+      var fighterId = s.T.state.characters[0].id;
+      setSelectValue(s, 'mapIdentityPick', fighterId);
+      s.clickById('mapClaimBtn');
+      // The claim is held by A, so a "Take over?" modal opens; the
+      // Take over button is data-mbtn 1 (Cancel is 0).
+      s.clickData('data-mbtn', '1');
+      var ownerAfter = s.runInCtx('map.tokens[0].ownerVisitorId');
+      s.runInCtx('localStorage.setItem("dnd-visitor-id-v1", "' + visitorA + '");');
+      s.clickById('mapDmToggle'); // DM off, so only ownership applies
+      mapDragToken(s, 0, 20, 20, 300, 20);
+      setMapCase(s, { ownerAfterTakeover: ownerAfter, visitorA: visitorA });
+      break;
+    }
+    case 'map-roundtrip': {
+      // One browser, fake cloud: drag a token, wait out the 800ms
+      // debounced save, and read back what the "server" holds. The
+      // cloud must have the new position with rev incremented; a poll
+      // afterwards must leave the sheet agreeing with the cloud.
+      // openMapFor waits for map init (the F5 gate) before opening.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      mapDragToken(s, 0, 20, 20, 100, 20);
+      await waitFor(function () {
+        var m = ctx.fakeCloud.store.map;
+        return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 ? true : null;
+      }, 5000, 'fake cloud to hold the dragged token');
+      await s.runInCtx('mapPollNow()');
+      var cloud = ctx.fakeCloud.store.map;
+      var sheet = s.runInCtx('map');
+      setMapCase(s, {
+        cloudRev: cloud.rev, cloudX: cloud.tokens[0].x, cloudY: cloud.tokens[0].y,
+        sheetX: sheet.tokens[0].x, sheetY: sheet.tokens[0].y,
+      });
+      break;
+    }
+    case 'map-stale-check': {
+      // The fake cloud already holds the live map (seeded by the case)
+      // and this browser's localStorage holds a stale higher-rev map
+      // (seeded by the case). On load the browser must adopt the live
+      // map, not push its stale copy over it.
+      await waitMapInit(s);
+      var live = ctx.fakeCloud.store.map;
+      var sheetMap = s.runInCtx('map');
+      setMapCase(s, {
+        sheetX: sheetMap.tokens[0].x, sheetY: sheetMap.tokens[0].y, sheetRev: sheetMap.rev,
+        cloudRev: live.rev, cloudX: live.tokens[0].x, cloudY: live.tokens[0].y,
+        mapDirty: s.runInCtx('mapDirty'),
+      });
+      break;
+    }
+    case 'map-image-check': {
+      // The client pre-check in handleMapImageFile: a bad file is
+      // refused with a toast before anything is uploaded.
+      s.runInCtx('handleMapImageFile(' + JSON.stringify(a.file) + ')');
+      break;
+    }
+    case 'map-unlinked': {
+      // Remove the Warlock from the party after their token exists:
+      // the token stays, marked unlinked, draggable only by the DM.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      s.runInCtx('state.characters = state.characters.filter(function(c){ return c.name !== "Test Warlock"; }); save(); renderMap();');
+      stubCanvasRect(s);
+      s.clickById('mapDmToggle'); // DM off
+      mapDragToken(s, 1, 100, 20, 180, 100);
+      break;
+    }
+    case 'map-live-hint': {
+      // The transport in this build is poll-only: no live channel
+      // exists, so no live event can arrive. Recorded as a GAP.
+      setMapCase(s, {
+        transportKind: s.runInCtx('createRealtime().kind'),
+        live: s.runInCtx('createRealtime().status().live'),
+      });
+      break;
+    }
+    case 'map-tablet-layout': {
+      // Tablet viewport (820px): the map view renders whole — canvas,
+      // both tokens, toolbar — and the ruler works there.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', viewport: 820 });
+      var toks = mapTokenEls(s).length;
+      s.clickById('mapRulerToggle');
+      mapTap(s, 10, 10, 'touch');
+      mapTap(s, 130, 170, 'touch');
+      setMapCase(s, { tokenCount: toks, rulerFeet: mapRulerFeet(s) });
+      break;
+    }
+    case 'map-offset-render': {
+      // Grid offset (40,40): a token on (2,1) must render at left
+      // 120px / top 80px — the offset bug rendered it at 80px / 40px,
+      // a full square off its square.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      mapDragToken(s, 0, 20, 20, 100, 60);
+      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; renderMap();');
+      stubCanvasRect(s);
+      var tokEl = mapTokenEls(s)[0];
+      var tokStyle = tokEl ? (tokEl.getAttribute('style') || '') : '';
+      setMapCase(s, { tokenAt120x80: /left:120px/.test(tokStyle) && /top:80px/.test(tokStyle) });
+      break;
+    }
+    case 'map-offset-drop': {
+      // Grid offset (40,40): dragging the token from its rendered
+      // centre (60,60) to the centre of (5,5) must store (5,5) — the
+      // offset bug stored (6,6).
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; renderMap();');
+      stubCanvasRect(s);
+      mapDragToken(s, 0, 60, 60, 260, 260);
+      break;
+    }
+    case 'map-drag-rerender': {
+      // A re-render mid-drag (what a poll does when shared state
+      // changes) must not kill the drag: pointerdown, rebuild the
+      // map DOM, then move and release on the new element — the token
+      // still lands on (2,0).
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var tok = mapTokenEls(s)[0];
+      dispatchPointer(tok, 'pointerdown', 20, 20);
+      s.runInCtx('renderMap();');
+      stubCanvasRect(s);
+      var tok2 = mapTokenEls(s)[0];
+      dispatchPointer(tok2, 'pointermove', 100, 20);
+      dispatchPointer(tok2, 'pointerup', 100, 20);
+      break;
+    }
+    case 'map-claim-second': {
+      // Claiming a second character releases the first: one character
+      // per browser. (DM off, so the DM exception does not apply. No
+      // image is pasted — the claim panel renders without one, and
+      // openMapFor only stubs the canvas when an image is set.)
+      await openMapFor(s, { dm: false, claimIndex: 0 });
+      var warlockId = s.T.state.characters[1].id;
+      setSelectValue(s, 'mapIdentityPick', warlockId);
+      s.clickById('mapClaimBtn');
+      break;
+    }
+    case 'map-claim-unclaim': {
+      // "Play a different character" releases the old claim.
+      await openMapFor(s, { dm: false, claimIndex: 0 });
+      s.clickById('mapUnclaimBtn');
+      break;
+    }
+    case 'map-claim-dm-two': {
+      // The DM exception: with the DM toggle on, claiming a second
+      // character keeps both claims.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var warlockId2 = s.T.state.characters[1].id;
+      setSelectValue(s, 'mapIdentityPick', warlockId2);
+      s.clickById('mapClaimBtn');
+      break;
+    }
+    case 'map-token-delete': {
+      // Per-token delete: the DM deletes the Warlock's token; it stays
+      // deleted across a map reopen, and "Refresh tokens from party"
+      // brings it back.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var tokId = s.runInCtx('map.tokens[1].id');
+      s.clickData('data-map-del-token', tokId);
+      s.clickData('data-mbtn', '1'); // Delete token in the confirm modal
+      var afterDelete = s.runInCtx('map.tokens.length');
+      s.runInCtx('exitMap(); openMap();');
+      stubCanvasRect(s);
+      var afterReopen = s.runInCtx('map.tokens.length');
+      s.clickById('mapRefreshTokens');
+      var afterRefresh = s.runInCtx('map.tokens.length');
+      setMapCase(s, { afterDelete: afterDelete, afterReopen: afterReopen, afterRefresh: afterRefresh });
+      break;
+    }
+    case 'map-edge-clamp': {
+      // A size-4 token dragged to the far edge must be clamped onto
+      // the map (1200x900 at 40px = 30x22 squares, so max (26,18)),
+      // not vanish beyond it.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      s.runInCtx('map.tokens[0].size = 4; renderMap();');
+      stubCanvasRect(s);
+      mapDragToken(s, 0, 80, 80, 1150, 850);
+      break;
+    }
+    case 'map-pan-clamp': {
+      // Pan is clamped: at zoom 2 on a 1200x900 canvas the pan may
+      // range to (-1200,-900), never to -5000.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      s.runInCtx('mapSetZoom(2); mapSaveViewState({zoom: 2, panX: -5000, panY: -5000});');
+      var v = s.runInCtx('mapViewState()');
+      setMapCase(s, { panX: v.panX, panY: v.panY });
+      break;
+    }
+    case 'map-image-url': {
+      // Pasting a link that plainly is not an image (.html) is
+      // rejected with a clear error and the existing map image is
+      // left untouched — the bad link never overwrites it.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      s.setInputValue('mapImageUrlInput', 'https://example.com/page.html');
+      s.clickById('mapImageUrlBtn');
+      break;
+    }
+    case 'map-claim-taken-over': {
+      // Footer claim vs map claim (29 Nov live proof): the identity
+      // panel and Re-claim banner are derived from the LIVE server
+      // token owner on every render, not the picker choice. A claims
+      // the Fighter; B force-takes the token over on the server; A's
+      // next poll must show the taken-over panel, never "You are
+      // playing X". Re-claim from the banner hands it back to A; a
+      // second takeover shows the banner again; a release puts the
+      // panel back to "You are playing X" with no banner.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var fcT = ctx.fakeCloud;
+      await waitFor(function () {
+        var m = fcT.store.map;
+        return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+      }, 8000, 'fake cloud to hold A\'s claim');
+      var tokIdT = fcT.store.map.tokens[0].id;
+      async function takeoverByB() {
+        await fcT.fetch('/api/map', { method: 'POST', body: JSON.stringify({ baseRev: fcT.store.map.serverRev, ops: [{ op: 'claimToken', tokenId: tokIdT, ownerVisitorId: 'v-browser-b-00000002', force: true }] }) });
+        await s.runInCtx('mapPollNow()');
+        await waitFor(function () {
+          var t = (s.runInCtx('map').tokens || [])[0] || {};
+          return t.ownerVisitorId === 'v-browser-b-00000002' ? true : null;
+        }, 5000, 'sheet to adopt B as the token owner');
+      }
+      await takeoverByB();
+      var phaseA = mapText(s);
+      // Re-claim from the banner: ownership returns to A.
+      s.clickById('mapReclaimBtn');
+      await waitFor(function () {
+        var m = fcT.store.map;
+        return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+      }, 8000, 'fake cloud to hold A\'s re-claim');
+      var phaseB = mapText(s);
+      // B takes over again, then releases: the panel must follow the
+      // live owner both times.
+      await takeoverByB();
+      var phaseC = mapText(s);
+      await fcT.fetch('/api/map', { method: 'POST', body: JSON.stringify({ baseRev: fcT.store.map.serverRev, ops: [{ op: 'releaseClaim', tokenId: tokIdT, ownerVisitorId: 'v-browser-b-00000002' }] }) });
+      await s.runInCtx('mapPollNow()');
+      await waitFor(function () {
+        var t = (s.runInCtx('map').tokens || [])[0] || {};
+        return !t.ownerVisitorId ? true : null;
+      }, 5000, 'sheet to adopt the release');
+      var phaseD = mapText(s);
+      setMapCase(s, {
+        phaseA_banner: phaseA.indexOf('now played on another browser') !== -1,
+        phaseA_playing: phaseA.indexOf('You are playing Test Fighter') !== -1,
+        phaseB_banner: phaseB.indexOf('now played on another browser') !== -1,
+        phaseB_playing: phaseB.indexOf('You are playing Test Fighter') !== -1,
+        phaseC_banner: phaseC.indexOf('now played on another browser') !== -1,
+        phaseC_playing: phaseC.indexOf('You are playing Test Fighter') !== -1,
+        phaseD_banner: phaseD.indexOf('now played on another browser') !== -1,
+        phaseD_playing: phaseD.indexOf('You are playing Test Fighter') !== -1,
+      });
+      break;
+    }
+    case 'rolls-bad-date': {
+      // "Invalid Date" in the shared dice log: the fake cloud holds
+      // entries whose `at` is a numeric string and an unparseable
+      // string (stored verbatim — the fake cloud does no coercion).
+      // The roster's shared log must still render both rolls and
+      // never show "Invalid Date". The server-side coercion is
+      // verified separately, by curl against live staging.
+      await waitFor(function () { return s.runInCtx('rollsInitDone') === true; }, 5000, 'rollsInitDone');
+      await sleep(100);
+      s.runInCtx('state.activeId=null; renderRoster();');
+      break;
+    }
+    case 'load-example': {
+      // Load the example character (Corvum, Tiefling Warlock 5) from
+      // the roster's button, the way a player does. His sheet opens
+      // with his pre-seeded personal dice log.
+      s.runInCtx('loadExampleCharacter();');
+      break;
+    }
+    default:
+      throw new Error('unknown action type: ' + a.type);
+  }
+}
+
+// roll-ability needs the button for the right ability: the header strip
+// and the Stats tab both render one per ability, so clickData-style
+// selection by attribute value is needed. Handle it here instead of
+// clickFirst: re-implemented in runCase via a wrapper.
+function doRollAbility(s, c) {
+  var a = c.action;
+  if ((a.mode || 'normal') !== 'normal') s.setRollMode(a.mode);
+  s.seedDice(c.dice || []);
+  s.clickData('data-roll-ability', a.key);
+}
+
+// ---- Two-browser map case ------------------------------------------------
+// A and B are two separate sheet instances sharing one fake cloud (the
+// "server"). A moves a token; B must see it after a poll; B must not
+// be able to drag A's token. The sheet's own visitor ids are seeded
+// distinct per browser, the way two real browsers would have them.
+async function runTwoBrowserCase(code, c) {
+  var result = { id: c.id, group: c.group, name: c.name, status: 'PASS', failures: [], actual: {} };
+  function fail(msg) { result.failures.push(msg); }
+  var fc = harness.createFakeCloud();
+  var sheetA, sheetB;
+  try {
+    sheetA = harness.createSheet(code, { fakeCloud: fc, seed: { 'dnd-visitor-id-v1': 'v-browser-a-00000001' } });
+    var aFighter = sheetA.loadFixture(c.fixture);
+    if (c.party) c.party.forEach(function (p) { sheetA.loadFixture(p); });
+    sheetA.T.state.activeId = aFighter.id;
+    sheetA.T.renderSheet();
+
+    // A: open the map, claim the Fighter, drag the token to (2,0).
+    await waitMapInit(sheetA);
+    await openMapFor(sheetA, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+    mapDragToken(sheetA, 0, 20, 20, 100, 20);
+    await waitFor(function () {
+      var m = fc.store.map;
+      return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 ? true : null;
+    }, 5000, 'fake cloud to hold A\'s dragged token');
+
+    // B loads AFTER A's save is on the server, so B's init adopts it.
+    sheetB = harness.createSheet(code, { fakeCloud: fc, seed: { 'dnd-visitor-id-v1': 'v-browser-b-00000002' } });
+    var bFighter = sheetB.loadFixture(c.fixture);
+    if (c.party) c.party.forEach(function (p) { sheetB.loadFixture(p); });
+    sheetB.T.state.activeId = bFighter.id;
+    sheetB.T.renderSheet();
+    await waitMapInit(sheetB);
+    await openMapFor(sheetB, { imageUrl: undefined });
+    // B's map already has A's tokens (adopted at init); opening the
+    // map creates none, so B pushes nothing.
+    var bTok0 = sheetB.runInCtx('map').tokens[0] || {};
+    if (bTok0.x !== 2 || bTok0.y !== 0) fail('B did not see A\'s move on load: B has token at ' + bTok0.x + ',' + bTok0.y + ', expected 2,0');
+
+    // A drags the same token again, to (4,2); B must see it after a poll.
+    mapDragToken(sheetA, 0, 100, 20, 180, 100);
+    await waitFor(function () {
+      var m = fc.store.map;
+      return m && m.tokens && m.tokens[0] && m.tokens[0].x === 4 && m.tokens[0].y === 2 ? true : null;
+    }, 5000, 'fake cloud to hold A\'s second drag');
+    await sheetB.runInCtx('mapPollNow()');
+    var bTok0b = sheetB.runInCtx('map').tokens[0] || {};
+    if (bTok0b.x !== 4 || bTok0b.y !== 2) fail('B did not see A\'s second move after a poll: B has token at ' + bTok0b.x + ',' + bTok0b.y + ', expected 4,2');
+
+    // B tries to drag A's token and must be refused.
+    stubCanvasRect(sheetB);
+    mapDragToken(sheetB, 0, 180, 100, 300, 100);
+    var bTok0c = sheetB.runInCtx('map').tokens[0] || {};
+    if (bTok0c.x !== 4 || bTok0c.y !== 2) fail('B moved A\'s token: token now at ' + bTok0c.x + ',' + bTok0c.y + ', expected 4,2');
+    var bToast = sheetB.getToast();
+    if (bToast.indexOf("Can't move that token") === -1) fail('B refusal toast: expected "Can\'t move that token", toast showed ' + JSON.stringify(bToast));
+
+    var cloud = fc.store.map;
+    result.actual = {
+      bTokenAfterPoll: [bTok0b.x, bTok0b.y],
+      cloudToken: cloud && cloud.tokens && cloud.tokens[0] ? [cloud.tokens[0].x, cloud.tokens[0].y] : null,
+      cloudRev: cloud ? cloud.rev : null,
+      bToast: bToast,
+    };
+    var e = c.expected || {};
+    if (e.mapState) {
+      setMapCase(sheetB, {
+        cloudX: cloud.tokens[0].x, cloudY: cloud.tokens[0].y, cloudRev: cloud.rev,
+      });
+      checkMapState(sheetB, e.mapState, result, fail);
+    }
+  } catch (err) {
+    result.status = 'ERROR';
+    result.failures.push('ERROR performing action: ' + err.message);
+    return result;
+  } finally {
+    if (sheetA) stopMapTimers(sheetA);
+    if (sheetB) stopMapTimers(sheetB);
+  }
+  if (result.failures.length) result.status = 'FAIL';
+  return result;
+}
+
+// ---- Sync-protocol cases -------------------------------------------------
+// Two-browser scenarios against the harness fake cloud (ops protocol:
+// serverRev/writeId, 409 + rebase, tombstones, first-claim-wins, uid
+// dedupe). Each scenario gets its own fresh fake cloud and fresh sheet
+// instances; assertions read the server store (fc.store) and each
+// browser's adopted state independently, never one browser's word for
+// the other's. Expected values live in cases.js as expected.syncState
+// and are checked against ctx.actual with getPath, like the map
+// cases. Scenarios drive the sheet through its own UI (buttons,
+// drags, rolls) wherever a UI path exists; the direct fc.fetch calls
+// in the rejection cases are the server contract itself (a claim
+// refused without force, a tombstoned re-upsert, a duplicate roll
+// uid) — no UI path sends those ops, by design.
+
+function syncSheet(ctx, key, visitorId) {
+  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc, seed: visitorId ? { 'dnd-visitor-id-v1': visitorId } : undefined });
+  ctx.sheets[key] = s;
+  return s;
+}
+
+function stopAllSyncTimers(ctx) {
+  Object.keys(ctx.sheets).forEach(function (k) { stopMapTimers(ctx.sheets[k]); });
+}
+
+function syncStatus(s) {
+  var el = s.doc.getElementById('syncStatus');
+  return el ? el.textContent : '';
+}
+
+// First browser: load the case fixtures, wait for the party to land
+// on the server. A joining browser then adopts the same characters
+// (same ids) from the server — the way a second real browser joins.
+async function syncFirstBrowser(ctx, key, visitorId) {
+  var s = syncSheet(ctx, key, visitorId);
+  var c = ctx.c;
+  var first = s.loadFixture(c.fixture);
+  if (c.party) c.party.forEach(function (p) { s.loadFixture(p); });
+  s.T.state.activeId = first.id;
+  s.T.renderSheet();
+  var want = 1 + (c.party ? c.party.length : 0);
+  await waitFor(function () {
+    var p = ctx.fc.store.party;
+    return p && p.characters.length === want ? true : null;
+  }, 8000, 'server party to hold ' + want + ' characters');
+  return s;
+}
+
+async function syncJoinBrowser(ctx, key, visitorId) {
+  var s = syncSheet(ctx, key, visitorId);
+  var want = 1 + (ctx.c.party ? ctx.c.party.length : 0);
+  await waitFor(function () {
+    return s.T.state.characters.length === want ? true : null;
+  }, 8000, 'joining browser to adopt ' + want + ' characters');
+  return s;
+}
+
+// Open a character's sheet from the roster, the way a player does.
+// This matters: bindSheet closes over the character object rendered
+// at open time. The merge preserves object identity for unchanged
+// characters and re-renders the sheet when the open character is
+// genuinely replaced (see adoptPartyDoc), so a sheet opened before an
+// adoption stays bound — but opening fresh is still the honest way to
+// simulate a player opening the character.
+function syncOpenSheet(s, name) {
+  var id = syncCharByName(s, name).id;
+  s.runInCtx('state.activeId=null; renderRoster();');
+  s.clickData('data-open', id);
+}
+
+// Roll an ability check on the sheet's active character (seeded die).
+// Fighter str 16 (+3): face 14 totals 17; dex 14 (+2): face 12 totals 14.
+function syncRollAbility(s, key, face) {
+  s.seedDice([{ sides: 20, face: face }]);
+  s.clickData('data-roll-ability', key);
+}
+
+function syncCharByName(s, name) {
+  var found = null;
+  s.T.state.characters.forEach(function (ch) { if (ch.name === name) found = ch; });
+  if (!found) throw new Error('party character not found: ' + name);
+  return found;
+}
+
+function syncServerChars(ctx, name) {
+  var p = ctx.fc.store.party;
+  if (!p) return null;
+  var found = null;
+  p.characters.forEach(function (ch) { if (ch.name === name) found = ch; });
+  return found;
+}
+
+// R1 — party wipe (SYNC_DESIGN F1): B loads the party (2 chars), A
+// joins and adds a third, B edits without polling since. B's flush
+// must 409, rebase onto A's character, and retry — not wipe it.
+async function syncR1(ctx) {
+  var fc = ctx.fc;
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  var a = await syncJoinBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // A adds a third character through the roster's + New button.
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop');
+  await waitFor(function () {
+    var p = fc.store.party;
+    return p && p.characters.length === 3 ? true : null;
+  }, 8000, 'server party to hold A\'s new character');
+  // B rolls on the Fighter it already had (no poll since A's add).
+  // Open the sheet fresh first, so the roll lands on the current
+  // character object (see syncOpenSheet).
+  syncOpenSheet(b, 'Test Fighter');
+  syncRollAbility(b, 'str', 15);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length >= 1 && fc.store.party.characters.length === 3 ? true : null;
+  }, 8000, 'server party to hold 3 characters with B\'s roll');
+  var server = fc.store.party;
+  ctx.actual = {
+    serverCharCount: server.characters.length,
+    serverRev: server.serverRev,
+    serverNames: server.characters.map(function (ch) { return ch.name; }).sort().join(','),
+    fighterRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    bCharCount: b.T.state.characters.length,
+  };
+}
+
+// R2 — mover clobbers claim (SYNC_DESIGN F2): A claims the Fighter,
+// B joins after the claim landed and moves the Warlock as DM. B's
+// flush must not drop A's claim.
+async function syncR2(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  var b = syncSheet(ctx, 'B', 'v-browser-b-00000002');
+  await waitFor(function () {
+    var m = b.runInCtx('map');
+    return m && m.tokens && m.tokens.length === 2 ? true : null;
+  }, 8000, 'B to adopt A\'s tokens');
+  // B has no party of its own, so it adopts A's map and drags the
+  // Warlock as DM. (The image URL is already the adopted one, so
+  // setting it again is a no-op diff — tokens only render with an
+  // image set.)
+  await openMapFor(b, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+  mapDragToken(b, 1, 100, 20, 180, 100);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[1] && m.tokens[1].x === 4 && m.tokens[1].y === 2 ? true : null;
+  }, 8000, 'server map to hold B\'s move');
+  var server = fc.store.map;
+  ctx.actual = {
+    serverRev: server.serverRev,
+    fighterOwner: server.tokens[0].ownerVisitorId,
+    warlockX: server.tokens[1].x, warlockY: server.tokens[1].y,
+    bFighterOwner: (b.runInCtx('map').tokens[0] || {}).ownerVisitorId,
+  };
+}
+
+// R2b — in-flight POST overtaken (SYNC_DESIGN F3): A's move POST is
+// held in flight; B's move lands first. A's POST must 409 on landing
+// and rebase — the newer write survives and A's move still lands.
+async function syncR2b(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  var b = syncSheet(ctx, 'B', 'v-browser-b-00000002');
+  await waitFor(function () {
+    var m = b.runInCtx('map');
+    return m && m.tokens && m.tokens.length === 2 ? true : null;
+  }, 8000, 'B to adopt A\'s tokens');
+  var postsBefore = fc.posts.map;
+  fc.delayNextPost('map', 1500);
+  mapDragToken(a, 0, 20, 20, 100, 20); // A moves the Fighter to (2,0)
+  await waitFor(function () { return fc.posts.map > postsBefore ? true : null; }, 5000, 'A\'s POST to start');
+  // B moves the Warlock while A's POST is still in flight.
+  await openMapFor(b, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+  mapDragToken(b, 1, 100, 20, 180, 100);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 && m.tokens[1].x === 4 && m.tokens[1].y === 2 ? true : null;
+  }, 10000, 'server map to hold both moves');
+  var server = fc.store.map;
+  ctx.actual = {
+    serverRev: server.serverRev,
+    fighterX: server.tokens[0].x, fighterY: server.tokens[0].y,
+    warlockX: server.tokens[1].x, warlockY: server.tokens[1].y,
+    fighterOwner: server.tokens[0].ownerVisitorId,
+  };
+}
+
+// R3 — debounce-window loss (SYNC_DESIGN F4): two moves inside one
+// 800ms debounce, then a remote write lands and A polls it in before
+// its own flush. The second move must survive, and so must the
+// remote move.
+async function syncR3(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  mapDragToken(a, 0, 20, 20, 100, 20);  // (2,0)
+  mapDragToken(a, 0, 100, 20, 140, 20); // (3,0) — same debounce window
+  // A remote write lands on the server (another browser moved the
+  // Warlock to (5,5)); A polls it in before its own flush fires.
+  var m0 = fc.store.map;
+  var remote = JSON.parse(JSON.stringify(m0));
+  remote.tokens[1].x = 5; remote.tokens[1].y = 5;
+  remote.serverRev = m0.serverRev + 1; remote.rev = remote.serverRev;
+  remote.writeId = 'w-remote-r3';
+  remote.updatedAt = new Date().toISOString();
+  fc.store.map = remote;
+  await a.runInCtx('mapPollNow()');
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 3 && m.tokens[1].x === 5 && m.tokens[1].y === 5 ? true : null;
+  }, 8000, 'server map to hold A\'s second move and the remote move');
+  var server = fc.store.map;
+  ctx.actual = {
+    serverRev: server.serverRev,
+    fighterX: server.tokens[0].x, fighterY: server.tokens[0].y,
+    warlockX: server.tokens[1].x, warlockY: server.tokens[1].y,
+  };
+}
+
+// R4 — map init-race (SYNC_DESIGN F5): the map is opened before the
+// init GET finishes, against a server that has a deleted (tombstoned)
+// Warlock token and a Fighter token owned by someone else. No
+// resurrection, no duplicate Fighter token, no write at all.
+async function syncR4(ctx) {
+  var fc = ctx.fc;
+  fc.delayNextGet('map', 800);
+  var a = syncSheet(ctx, 'A', 'v-browser-a-00000001');
+  var fighter = a.loadFixture(ctx.c.fixture);
+  if (ctx.c.party) ctx.c.party.forEach(function (p) { a.loadFixture(p); });
+  a.T.state.activeId = fighter.id;
+  a.T.renderSheet();
+  var warlock = syncCharByName(a, 'Test Warlock');
+  // Seed the server while the GET is in flight: the delayed GET reads
+  // the store at resolve time, so this doc is what init adopts.
+  fc.store.map = {
+    version: 1, rev: 1, serverRev: 1, writeId: 'w-seed-r4', updatedAt: new Date().toISOString(), name: 'Live Map',
+    map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
+    tokens: [{ id: 'tok-live-fighter', kind: 'character', charId: fighter.id, foeId: null, name: 'Test Fighter', x: 2, y: 2, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: 'v-browser-other-00000009', movedBy: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }],
+    deletedTokens: [warlock.id], ruler: null,
+    dm: { visitorId: null, claimedAt: null },
+    fog: { enabled: false, revealed: [] },
+    combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false },
+    templates: [], pings: [], blobConfigured: true,
+  };
+  // Open the map BEFORE init completes: the F5 gate must create no
+  // tokens from the stale local copy. (No image: assertions read the
+  // map data, not the canvas. No DM toggle either: mapSetDm mutates
+  // the shared map, and this case asserts no write happened at all.)
+  await openMapFor(a, { noWait: true });
+  await waitFor(function () { return a.runInCtx('mapInitDone') === true; }, 5000, 'map init to complete');
+  await sleep(1500); // let any post-init flush settle
+  var sheetMap = a.runInCtx('map');
+  var server = fc.store.map;
+  ctx.actual = {
+    sheetTokenCount: sheetMap.tokens.length,
+    sheetTokenIsFighter: sheetMap.tokens.length === 1 && sheetMap.tokens[0].charId === fighter.id,
+    sheetFighterX: (sheetMap.tokens[0] || {}).x, sheetFighterY: (sheetMap.tokens[0] || {}).y,
+    sheetFighterOwner: (sheetMap.tokens[0] || {}).ownerVisitorId,
+    sheetHasWarlock: sheetMap.tokens.some(function (t) { return t.charId === warlock.id; }),
+    serverTokenCount: server.tokens.length,
+    serverDeletedHasWarlock: (server.deletedTokens || []).indexOf(warlock.id) !== -1,
+    mapPosts: fc.posts.map,
+  };
+}
+
+// R5 — two legitimate combat writers (SYNC_DESIGN F6): A starts
+// combat and adds a foe; B polls, then rolls initiative for the
+// Fighter. Both entries survive in the server combat doc.
+async function syncR5(ctx) {
+  var fc = ctx.fc;
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  var a = await syncJoinBrowser(ctx, 'A', 'v-browser-a-00000001');
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  a.setInputValue('dmFoeName', 'Goblin');
+  a.setInputValue('dmFoeInit', '12');
+  a.setInputValue('dmFoeHp', '30');
+  a.clickById('dmFoeAdd');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.entries && cb.entries.some(function (e) { return e.name === 'Goblin'; }) ? true : null;
+  }, 8000, 'server combat to hold the Goblin');
+  // B polls the live combat, then rolls initiative for the Fighter.
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return b.runInCtx('combat.active') === true &&
+      b.runInCtx('combat.entries').some(function (e) { return e.name === 'Goblin'; }) ? true : null;
+  }, 8000, 'B to adopt the live combat');
+  var fighterId = syncCharByName(b, 'Test Fighter').id;
+  b.runInCtx('state.activeId = "' + fighterId + '"; renderSheet();');
+  b.switchTab('combat');
+  b.seedDice([{ sides: 20, face: 14 }]);
+  b.clickById('initRollNow');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.entries && cb.entries.some(function (e) { return e.charId === fighterId; }) ? true : null;
+  }, 8000, 'server combat to hold the Fighter\'s initiative');
+  // A polls and converges too.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return a.runInCtx('combat.entries').some(function (e) { return e.charId === fighterId; }) ? true : null;
+  }, 8000, 'A to see the Fighter\'s initiative');
+  var server = fc.store.combat;
+  ctx.actual = {
+    serverRev: server.serverRev,
+    serverEntries: server.entries.map(function (e) { return e.name; }).sort().join(','),
+    aEntries: a.runInCtx('combat.entries').map(function (e) { return e.name; }).sort().join(','),
+    bEntries: b.runInCtx('combat.entries').map(function (e) { return e.name; }).sort().join(','),
+  };
+}
+
+// R6 — offline-then-online (SYNC_DESIGN F8/I6): mutations made while
+// the party store 500s must queue, show "Not saved to cloud —
+// retrying", and land once the store is back.
+async function syncR6(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var postsBefore = fc.posts.party;
+  fc.setFailPost('party', true);
+  // Open the sheet fresh first, so the rolls land on the current
+  // character object (see syncOpenSheet).
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 15);
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Not saved to cloud') !== -1 ? true : null;
+  }, 8000, 'sheet to show the retrying state');
+  // A second mutation while still offline: it must queue too.
+  syncRollAbility(a, 'dex', 12);
+  await waitFor(function () {
+    return fc.posts.party >= postsBefore + 2 ? true : null;
+  }, 8000, 'both failed flushes to be attempted');
+  await sleep(300);
+  var rollsBefore = (syncServerChars(ctx, 'Test Fighter').diceLog || []).length;
+  // The store recovers: the retry loop must land both mutations.
+  fc.setFailPost('party', false);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+  }, 10000, 'server party to hold both queued rolls');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved');
+  ctx.actual = {
+    rollsBeforeRecovery: rollsBefore,
+    serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    statusSaved: syncStatus(a).indexOf('Saved to cloud') !== -1,
+  };
+}
+
+// R7 — tab closed mid-write (SYNC_DESIGN F9): a mutation made inside
+// the 800ms debounce, flushed at once via window.DND_SYNC
+// .flushBeacon() (the beforeunload path), must reach the server.
+async function syncR7(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var postsBefore = fc.posts.party;
+  // Open the sheet fresh first, so the roll lands on the current
+  // character object (see syncOpenSheet).
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 15);
+  // "Close the tab" now, well before the debounce fires.
+  a.runInCtx('window.DND_SYNC.flushBeacon()');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 5000, 'server party to hold the beaconed roll');
+  ctx.actual = {
+    beaconPosts: fc.posts.party - postsBefore,
+    serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    serverRev: fc.store.party.serverRev,
+  };
+}
+
+// Version-check polling (SYNC_PROTOCOL §4): with revs unchanged, a
+// tick reads /api/versions and fetches NO document; when one doc's
+// rev moves, ONLY that doc is fetched.
+async function syncVersionPoll(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // Drive ticks by hand: stop the poller so no background tick moves
+  // the counts under the assertions.
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var base = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return fc.calls.versions > base.versions ? true : null; }, 5000, 'versions to be read');
+  await sleep(100);
+  var afterTick1 = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  // Only the map moves on the server now (a Fighter token appears).
+  var fighter = syncCharByName(a, 'Test Fighter');
+  fc.store.map = {
+    version: 1, rev: 1, serverRev: 1, writeId: 'w-ver-1', updatedAt: new Date().toISOString(), name: '',
+    map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
+    tokens: [{ id: 'tok-ver-fighter', kind: 'character', charId: fighter.id, foeId: null, name: 'Test Fighter', x: 2, y: 2, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: null, movedBy: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }],
+    deletedTokens: [], ruler: null,
+    dm: { visitorId: null, claimedAt: null },
+    fog: { enabled: false, revealed: [] },
+    combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false },
+    templates: [], pings: [], blobConfigured: true,
+  };
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return fc.calls.map > afterTick1.map ? true : null; }, 5000, 'map to be fetched');
+  await sleep(100);
+  var afterTick2 = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  ctx.actual = {
+    tick1Versions: afterTick1.versions - base.versions,
+    tick1Party: afterTick1.party - base.party,
+    tick1Combat: afterTick1.combat - base.combat,
+    tick1Map: afterTick1.map - base.map,
+    tick1Rolls: afterTick1.rolls - base.rolls,
+    tick2Versions: afterTick2.versions - afterTick1.versions,
+    tick2Party: afterTick2.party - afterTick1.party,
+    tick2Combat: afterTick2.combat - afterTick1.combat,
+    tick2Map: afterTick2.map - afterTick1.map,
+    tick2Rolls: afterTick2.rolls - afterTick1.rolls,
+    adoptedTokens: (a.runInCtx('map').tokens || []).length,
+  };
+}
+
+// Diff round-trips: a map write and a roll append are adopted exactly
+// as the server returns them (serverRev + writeId match).
+async function syncDiffRoundtrip(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  mapDragToken(a, 0, 20, 20, 100, 20);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 ? true : null;
+  }, 8000, 'server map to hold the drag');
+  var serverMap = fc.store.map;
+  // Open the sheet fresh first, so the roll lands on the current
+  // character object (see syncOpenSheet).
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 14);
+  await waitFor(function () {
+    var r = fc.store.rolls;
+    return r && r.entries && r.entries.length === 1 ? true : null;
+  }, 8000, 'server rolls to hold the roll');
+  // The server applied the append synchronously; the client's adopt
+  // runs on the response microtasks, so wait for the client to hold
+  // the same rev + writeId before reading them.
+  await waitFor(function () {
+    var r = fc.store.rolls;
+    return r && a.runInCtx('rollsServerRev') === r.serverRev && a.runInCtx('rollsWriteId') === r.writeId ? true : null;
+  }, 5000, 'client to adopt the roll');
+  var serverRolls = fc.store.rolls;
+  ctx.actual = {
+    serverMapRev: serverMap.serverRev,
+    mapRevMatch: a.runInCtx('mapServerRev') === serverMap.serverRev,
+    mapWriteIdMatch: a.runInCtx('mapWriteId') === serverMap.writeId,
+    serverRollsRev: serverRolls.serverRev,
+    rollsRevMatch: a.runInCtx('rollsServerRev') === serverRolls.serverRev,
+    rollsWriteIdMatch: a.runInCtx('rollsWriteId') === serverRolls.writeId,
+    rollsEntries: serverRolls.entries.length,
+    rollsChar: (serverRolls.entries[0] || {}).charName,
+    rollsTotal: (serverRolls.entries[0] || {}).total,
+  };
+}
+
+// Delete vs. edit (SYNC_DESIGN §10.11): B deletes the Warlock while
+// A still holds it; A's edit of the deleted character must 409,
+// adopt the tombstone, and drop the Warlock — never re-upsert it. A
+// direct re-upsert of the tombstoned id is then rejected.
+async function syncDeleteTombstone(ctx) {
+  var fc = ctx.fc;
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  var a = await syncJoinBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var warlockId = syncCharByName(b, 'Test Warlock').id;
+  var warlockObj = JSON.parse(JSON.stringify(syncCharByName(b, 'Test Warlock')));
+  b.runInCtx('state.activeId=null; renderRoster();');
+  b.clickData('data-del', warlockId);
+  b.clickData('data-mbtn', '1'); // "Delete character" in the confirm modal
+  await waitFor(function () {
+    var p = fc.store.party;
+    return p && p.characters.length === 1 && (p.deletedCharacters || []).indexOf(warlockId) !== -1 ? true : null;
+  }, 8000, 'server party to tombstone the Warlock');
+  // A still holds the Warlock locally and rolls on it.
+  a.runInCtx('state.activeId = "' + warlockId + '"; renderSheet();');
+  syncRollAbility(a, 'str', 15);
+  await waitFor(function () {
+    return a.T.state.characters.length === 1 ? true : null;
+  }, 8000, 'A to drop the deleted Warlock');
+  await sleep(300);
+  var baseRev = fc.store.party.serverRev;
+  var res = await fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, ops: [{ op: 'upsertCharacter', character: warlockObj }] }) });
+  var j = await res.json();
+  ctx.actual = {
+    serverCharCount: fc.store.party.characters.length,
+    serverHasWarlock: fc.store.party.characters.some(function (ch) { return ch.id === warlockId; }),
+    aCharCount: a.T.state.characters.length,
+    reupsertOk: j.ok === true,
+    reupsertRejected: (j.rejected || []).some(function (r) { return r.reason === 'tombstoned'; }),
+    reupsertServerRev: fc.store.party.serverRev,
+  };
+}
+
+// Map claim, first-claim-wins (SYNC_PROTOCOL §2): a claim by B on a
+// token A holds is rejected ("claimed") unless force is set — the
+// Take-over path.
+async function syncClaimRejected(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  var tokenId = fc.store.map.tokens[0].id;
+  var res1 = await fc.fetch('/api/map', { method: 'POST', body: JSON.stringify({ baseRev: fc.store.map.serverRev, ops: [{ op: 'claimToken', tokenId: tokenId, ownerVisitorId: 'v-browser-b-00000002' }] }) });
+  var j1 = await res1.json();
+  var plainOwner = fc.store.map.tokens[0].ownerVisitorId;
+  var plainRev = fc.store.map.serverRev;
+  var res2 = await fc.fetch('/api/map', { method: 'POST', body: JSON.stringify({ baseRev: fc.store.map.serverRev, ops: [{ op: 'claimToken', tokenId: tokenId, ownerVisitorId: 'v-browser-b-00000002', force: true }] }) });
+  var j2 = await res2.json();
+  ctx.actual = {
+    plainRejected: (j1.rejected || []).some(function (r) { return r.reason === 'claimed'; }),
+    plainOwner: plainOwner,
+    plainRev: plainRev,
+    forceApplied: (j2.applied || []).indexOf('claimToken') !== -1,
+    forceOwner: fc.store.map.tokens[0].ownerVisitorId,
+    forceRev: fc.store.map.serverRev,
+  };
+}
+
+// Rolls — shared dice log (SYNC_PROTOCOL §6): A rolls, the roll lands
+// in the server log and in B's roster panel after a poll; the DM
+// hides the log and B's roster hides it while the DM view still
+// shows it.
+async function syncRollsShared(ctx) {
+  var fc = ctx.fc;
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  var a = await syncJoinBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var fighterId = syncCharByName(a, 'Test Fighter').id;
+  a.runInCtx('state.activeId = "' + fighterId + '"; renderSheet();');
+  a.seedDice([{ sides: 20, face: 14 }]);
+  a.clickData('data-roll-ability', 'str'); // "Strength check", 14 + 3 = 17
+  await waitFor(function () {
+    var r = fc.store.rolls;
+    return r && r.entries && r.entries.length === 1 ? true : null;
+  }, 8000, 'server rolls to hold A\'s roll');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return b.runInCtx('window.DND_ROLLS.entries().length') === 1 ? true : null;
+  }, 8000, 'B to adopt the shared roll');
+  b.runInCtx('state.activeId=null; renderRoster();');
+  var bRoster = b.rosterText();
+  // The DM hides the log from the DM view.
+  openDMView(a);
+  a.clickById('dmRollsHideBtn');
+  await waitFor(function () {
+    return fc.store.rolls && fc.store.rolls.hidden === true ? true : null;
+  }, 8000, 'server rolls to be hidden');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return b.runInCtx('window.DND_ROLLS.isHidden()') === true ? true : null;
+  }, 8000, 'B to adopt the hidden flag');
+  b.runInCtx('state.activeId=null; renderRoster();');
+  var bRosterHidden = b.rosterText();
+  var aDm = a.dmText();
+  ctx.actual = {
+    serverRolls: fc.store.rolls.entries.length,
+    serverRollChar: (fc.store.rolls.entries[0] || {}).charName,
+    serverRollTotal: (fc.store.rolls.entries[0] || {}).total,
+    bSawRoll: bRoster.indexOf('Strength check') !== -1,
+    bHiddenNote: bRosterHidden.indexOf('Hidden by the DM') !== -1,
+    bHiddenHidesRoll: bRosterHidden.indexOf('Strength check') === -1,
+    dmStillSeesRoll: aDm.indexOf('Strength check') !== -1,
+    dmToggleShows: aDm.indexOf('Show party dice log') !== -1,
+  };
+}
+
+// Rolls — uid dedupe (SYNC_PROTOCOL §2): the same roll uid appended
+// twice lands once.
+async function syncRollsDedupe(ctx) {
+  var fc = ctx.fc;
+  await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var entry = { uid: 'u-dedupe-1', visitorId: 'v-browser-a-00000001', charName: 'Test Fighter', label: 'Strength check', total: 17, detail: 'd20 14 + 3', kind: '', at: new Date().toISOString() };
+  var baseRev0 = fc.store.rolls ? fc.store.rolls.serverRev : 0;
+  var res1 = await fc.fetch('/api/rolls', { method: 'POST', body: JSON.stringify({ baseRev: baseRev0, ops: [{ op: 'append', entry: entry }] }) });
+  var j1 = await res1.json();
+  var rev1 = fc.store.rolls.serverRev;
+  var res2 = await fc.fetch('/api/rolls', { method: 'POST', body: JSON.stringify({ baseRev: rev1, ops: [{ op: 'append', entry: entry }] }) });
+  var j2 = await res2.json();
+  ctx.actual = {
+    firstApplied: (j1.applied || []).indexOf('append') !== -1,
+    firstRev: rev1,
+    entriesAfterFirst: fc.store.rolls.entries.length,
+    secondRejected: (j2.rejected || []).some(function (r) { return r.reason === 'duplicate'; }),
+    entriesAfterSecond: fc.store.rolls.entries.length,
+    secondRev: fc.store.rolls.serverRev,
+  };
+}
+
+// Orphaned bindings after adoption (regression for the 29 Nov orphan
+// bug): a roll, its flush, and the flush's own adopt used to replace
+// state.characters with clones, orphaning the open sheet — the next
+// roll mutated the detached object, the flush diffed the new clones,
+// found nothing, and the roll was silently lost (toast shown, log
+// unchanged). The merge now preserves object identity for unchanged
+// characters, so the second roll must land with no re-open in between.
+async function syncOrphanAfterAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 15);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold roll 1');
+  await sleep(300); // let the flush's adopt settle
+  // Roll 2, no re-render and no re-open in between.
+  syncRollAbility(a, 'dex', 12);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+  }, 8000, 'server party to hold roll 2');
+  ctx.actual = {
+    serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    localRolls: (syncCharByName(a, 'Test Fighter').diceLog || []).length,
+    serverRev: fc.store.party.serverRev,
+  };
+}
+
+// Re-bind on a genuine remote edit: B rolls on the Fighter A is
+// viewing. A's next poll adopts the changed character, which replaces
+// the open sheet's object — adoptPartyDoc must re-render (re-bind) and
+// say so, and A's next roll must land on the fresh bindings. (The
+// fight starts first, so the party poll is live; A opens the sheet
+// while the fight runs, the way a player would.)
+async function syncRebindRemoteEdit(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  // A fight makes the party poll live, so A's tick fetches B's edit.
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  // A opens the Fighter's sheet while the fight runs.
+  syncOpenSheet(a, 'Test Fighter');
+  // B edits the Fighter A is viewing.
+  syncOpenSheet(b, 'Test Fighter');
+  syncRollAbility(b, 'str', 15);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold B\'s roll');
+  // A polls, adopts the changed Fighter, and must re-bind its sheet.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    var f = syncCharByName(a, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'A to adopt B\'s roll');
+  var refreshedToast = (a.getToast() || '').indexOf('updated on another browser') !== -1;
+  // A's next roll, no re-open in between: it must land.
+  syncRollAbility(a, 'dex', 12);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+  }, 8000, 'server party to hold A\'s roll after the re-bind');
+  ctx.actual = {
+    serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    aLocalRolls: (syncCharByName(a, 'Test Fighter').diceLog || []).length,
+    serverRev: fc.store.party.serverRev,
+    refreshedToast: refreshedToast,
+  };
+}
+
+// Sync-status readout (More menu, 30 Nov 2026): window.DND_SYNC.stats()
+// must agree with the fake cloud's own counters across a tick that
+// reads versions only and a tick that fetches one changed document,
+// and the More-menu panel must render those same numbers.
+async function syncStatusReadout(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // Drive ticks by hand: stop the poller so no background tick moves
+  // the counts under the assertions.
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var baseStats = a.runInCtx('window.DND_SYNC.stats()');
+  var base = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return fc.calls.versions > base.versions ? true : null; }, 5000, 'versions to be read');
+  await sleep(100);
+  var afterTick1Stats = a.runInCtx('window.DND_SYNC.stats()');
+  var afterTick1 = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  // Only the map moves on the server now (a Fighter token appears).
+  var fighter = syncCharByName(a, 'Test Fighter');
+  fc.store.map = {
+    version: 1, rev: 1, serverRev: 1, writeId: 'w-stat-1', updatedAt: new Date().toISOString(), name: '',
+    map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
+    tokens: [{ id: 'tok-stat-fighter', kind: 'character', charId: fighter.id, foeId: null, name: 'Test Fighter', x: 2, y: 2, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: null, movedBy: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }],
+    deletedTokens: [], ruler: null,
+    dm: { visitorId: null, claimedAt: null },
+    fog: { enabled: false, revealed: [] },
+    combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false },
+    templates: [], pings: [], blobConfigured: true,
+  };
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return fc.calls.map > afterTick1.map ? true : null; }, 5000, 'map to be fetched');
+  await sleep(100);
+  var afterTick2Stats = a.runInCtx('window.DND_SYNC.stats()');
+  var afterTick2 = { versions: fc.calls.versions, party: fc.calls.party, combat: fc.calls.combat, map: fc.calls.map, rolls: fc.calls.rolls };
+  // The More menu renders the readout from the same counters.
+  a.clickById('btnMore');
+  var panelEl = a.doc.getElementById('syncStatusPanel');
+  var panel = panelEl ? panelEl.textContent.replace(/\s+/g, ' ').trim() : '';
+  ctx.actual = {
+    tick1VersionsStats: afterTick1Stats.versionsPolls - baseStats.versionsPolls,
+    tick1VersionsCalls: afterTick1.versions - base.versions,
+    tick1PartyStats: afterTick1Stats.fetches.party - baseStats.fetches.party,
+    tick1PartyCalls: afterTick1.party - base.party,
+    tick1CombatStats: afterTick1Stats.fetches.combat - baseStats.fetches.combat,
+    tick1CombatCalls: afterTick1.combat - base.combat,
+    tick1MapStats: afterTick1Stats.fetches.map - baseStats.fetches.map,
+    tick1MapCalls: afterTick1.map - base.map,
+    tick1RollsStats: afterTick1Stats.fetches.rolls - baseStats.fetches.rolls,
+    tick1RollsCalls: afterTick1.rolls - base.rolls,
+    tick2VersionsStats: afterTick2Stats.versionsPolls - afterTick1Stats.versionsPolls,
+    tick2VersionsCalls: afterTick2.versions - afterTick1.versions,
+    tick2MapStats: afterTick2Stats.fetches.map - afterTick1Stats.fetches.map,
+    tick2MapCalls: afterTick2.map - afterTick1.map,
+    tick2PartyStats: afterTick2Stats.fetches.party - afterTick1Stats.fetches.party,
+    tick2PartyCalls: afterTick2.party - afterTick1.party,
+    lastSavedAtSet: typeof afterTick2Stats.lastSavedAt === 'number' && afterTick2Stats.lastSavedAt > 0,
+    panelShowsVersions: panel.indexOf('Versions checks: ' + afterTick2Stats.versionsPolls) !== -1,
+    panelShowsParty: panel.indexOf('party ' + afterTick2Stats.fetches.party) !== -1,
+    panelShowsMap: panel.indexOf('map ' + afterTick2Stats.fetches.map) !== -1,
+    panelShowsSaveState: panel.indexOf('Save state:') !== -1,
+    panelShowsSessionOnly: panel.indexOf('this browser session only') !== -1,
+    adoptedTokens: (a.runInCtx('map').tokens || []).length,
+  };
+}
+
+// First-load empty roster (30 Nov 2026): the scripts eval synchronously,
+// so the first paint happens before any fetch resolves. While the first
+// party read is pending the roster must say "Loading your party…",
+// never "No heroes yet" for a party that exists on the server. These
+// two scenarios create the sheet with NO fixture, so the roster really
+// is empty, and read it synchronously first (before any microtask runs
+// the fetch callbacks), then again once the load settles.
+async function syncRosterLoadingLocal(ctx) {
+  // No store at all (the stub fetch answers blob_not_configured): the
+  // loading state must clear to the real empty roster.
+  var s = harness.createSheet(ctx.code, {});
+  ctx.sheets.local = s;
+  var immediate = s.rosterText();
+  var stateNow = s.runInCtx('window.__partyLoadState');
+  await waitFor(function () { return s.runInCtx('window.__partyLoadState') === 'ready' ? true : null; }, 5000, 'party load state to settle');
+  await sleep(100);
+  var after = s.rosterText();
+  s.runInCtx('window.DND_SYNC.stopPoller()');
+  ctx.actual = {
+    immediateLoading: immediate.indexOf('Loading your party') !== -1,
+    immediateNoHeroes: immediate.indexOf('No heroes yet') === -1,
+    immediatePending: stateNow === 'pending',
+    afterNoHeroes: after.indexOf('No heroes yet') !== -1,
+    afterLoading: after.indexOf('Loading your party') === -1,
+    afterReady: s.runInCtx('window.__partyLoadState') === 'ready',
+  };
+}
+
+async function syncRosterLoadingEmptyCloud(ctx) {
+  // A reachable store holding an empty party: the loading state must
+  // still clear to "No heroes yet" once the read settles.
+  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc });
+  ctx.sheets.cloud = s;
+  var immediate = s.rosterText();
+  var stateNow = s.runInCtx('window.__partyLoadState');
+  await waitFor(function () { return s.runInCtx('window.__partyLoadState') === 'ready' ? true : null; }, 5000, 'party load state to settle');
+  await sleep(300);
+  var after = s.rosterText();
+  s.runInCtx('window.DND_SYNC.stopPoller()');
+  ctx.actual = {
+    immediateLoading: immediate.indexOf('Loading your party') !== -1,
+    immediateNoHeroes: immediate.indexOf('No heroes yet') === -1,
+    immediatePending: stateNow === 'pending',
+    afterNoHeroes: after.indexOf('No heroes yet') !== -1,
+    afterLoading: after.indexOf('Loading your party') === -1,
+    afterReady: s.runInCtx('window.__partyLoadState') === 'ready',
+  };
+}
+
+// "Last roll" is this-session only (30 Nov 2026): B joins AFTER A
+// rolled, so B's first adopt is the baseline and marks nothing — B's
+// sheet must say "No rolls yet". Then A rolls again while a fight is
+// running (so the party poll is live), B polls, and the adopt after
+// the first marks the new entry — B's sheet must now show it.
+async function syncLastRollAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 15); // 15 + 3 = 18
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold A\'s first roll');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  syncOpenSheet(b, 'Test Fighter');
+  var bJoinSheet = b.sheetText();
+  var bJoinNoRolls = bJoinSheet.indexOf('No rolls yet') !== -1;
+  var bJoinShowsLast = bJoinSheet.indexOf('Last roll:') !== -1;
+  // A fight makes the party poll live, so B's tick fetches A's edit.
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'dex', 12); // 12 + 2 = 14
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+  }, 8000, 'server party to hold A\'s second roll');
+  // B's tick fetches combat first (rev moved), then the party on the
+  // next tick — tick twice so the party fetch is not skipped.
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(200);
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    var f = syncCharByName(b, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+  }, 8000, 'B to adopt A\'s second roll');
+  await sleep(100);
+  var bAfterSheet = b.sheetText();
+  ctx.actual = {
+    bJoinNoRolls: bJoinNoRolls,
+    bJoinShowsLast: bJoinShowsLast,
+    bAfterShowsLast: bAfterSheet.indexOf('Last roll: 14') !== -1,
+    bAfterShowsDex: bAfterSheet.indexOf('Dexterity check') !== -1,
+    bLocalRolls: (syncCharByName(b, 'Test Fighter').diceLog || []).length,
+    serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+  };
+}
+
+var SYNC_SCENARIOS = {
+  'sync-r1': syncR1,
+  'sync-r2': syncR2,
+  'sync-r2b': syncR2b,
+  'sync-r3': syncR3,
+  'sync-r4': syncR4,
+  'sync-r5': syncR5,
+  'sync-r6': syncR6,
+  'sync-r7': syncR7,
+  'sync-version-poll': syncVersionPoll,
+  'sync-diff-roundtrip': syncDiffRoundtrip,
+  'sync-delete-tombstone': syncDeleteTombstone,
+  'sync-claim-rejected': syncClaimRejected,
+  'sync-rolls-shared': syncRollsShared,
+  'sync-rolls-dedupe': syncRollsDedupe,
+  'sync-orphan-after-adopt': syncOrphanAfterAdopt,
+  'sync-rebind-remote-edit': syncRebindRemoteEdit,
+  'sync-status-readout': syncStatusReadout,
+  'sync-roster-loading-local': syncRosterLoadingLocal,
+  'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
+  'sync-last-roll-adopt': syncLastRollAdopt,
+};
+
+async function runSyncCase(code, c) {
+  var result = { id: c.id, group: c.group, name: c.name, status: 'PASS', failures: [], actual: {} };
+  function fail(msg) { result.failures.push(msg); }
+  var fc = harness.createFakeCloud();
+  var ctx = { code: code, fc: fc, sheets: {}, actual: {}, fail: fail, c: c };
+  try {
+    var scenario = SYNC_SCENARIOS[c.action.type];
+    if (!scenario) throw new Error('unknown sync scenario: ' + c.action.type);
+    await scenario(ctx);
+    if (c.expected && c.expected.syncState) {
+      result.actual.syncState = {};
+      Object.keys(c.expected.syncState).forEach(function (p) {
+        var actual = getPath(ctx.actual, p);
+        result.actual.syncState[p] = actual;
+        if (actual !== c.expected.syncState[p]) fail('sync state ' + p + ': expected ' + fmt(c.expected.syncState[p]) + ', got ' + fmt(actual));
+      });
+    }
+  } catch (err) {
+    result.status = 'ERROR';
+    result.failures.push('ERROR performing action: ' + err.message);
+  } finally {
+    stopAllSyncTimers(ctx);
+  }
+  if (result.failures.length && result.status === 'PASS') result.status = 'FAIL';
+  return result;
+}
+
+// Map expectations: e.mapState paths read from globalThis.__mapCase
+// (values the action stashed) falling back to the live `map` object;
+// e.mapDisplay / e.mapDisplayAbsent read the Maps view text.
+function checkMapState(s, wanted, result, fail) {
+  var mc = {};
+  try { mc = s.runInCtx('globalThis.__mapCase || {}') || {}; } catch (e) { mc = {}; }
+  var mm = {};
+  try { mm = s.runInCtx('map') || {}; } catch (e) { mm = {}; }
+  result.actual.mapState = result.actual.mapState || {};
+  Object.keys(wanted).forEach(function (p) {
+    var actual = getPath(mc, p);
+    if (actual === undefined) actual = getPath(mm, p);
+    result.actual.mapState[p] = actual;
+    if (actual !== wanted[p]) fail('map state ' + p + ': expected ' + fmt(wanted[p]) + ', map has ' + fmt(actual));
+  });
+}
+
+function checkMapExpectations(s, e, result, fail) {
+  if (e.mapState) checkMapState(s, e.mapState, result, fail);
+  if (e.mapDisplay || e.mapDisplayAbsent) {
+    var text = mapText(s);
+    (e.mapDisplay || []).forEach(function (sub) {
+      if (text.indexOf(sub) === -1) fail('map display: expected the Maps view to show ' + fmt(sub) + ' (view text: ' + fmt(text.slice(0, 400)) + '…)');
+    });
+    (e.mapDisplayAbsent || []).forEach(function (sub) {
+      if (text.indexOf(sub) !== -1) fail('map display: expected the Maps view NOT to show ' + fmt(sub));
+    });
+  }
+}
+
+// ---- One case --------------------------------------------------------------
+async function runCase(code, c) {
+  var result = { id: c.id, group: c.group, name: c.name, status: 'PASS', failures: [], actual: {} };
+  // 0. Suite self-consistency: does rules.js agree with the case?
+  var suiteErr = engineCheck(c);
+  if (suiteErr) {
+    result.status = 'SUITE-ERROR';
+    result.failures.push('SUITE-ERROR: ' + suiteErr);
+    return result;
+  }
+  // Two-browser map cases run their own flow (two sheets, one cloud).
+  if (c.twoBrowser) return runTwoBrowserCase(code, c);
+  // Sync-protocol cases run their own multi-browser flow (runSyncCase).
+  if (c.sync) return runSyncCase(code, c);
+  var fc = null;
+  if (c.fakeCloud || c.cloudSeed || c.cloudSeedRolls) {
+    fc = harness.createFakeCloud();
+    if (c.cloudSeed) fc.store.map = JSON.parse(JSON.stringify(c.cloudSeed));
+    // A rolls document the fake cloud already holds (seeded before the
+    // sheet loads, so the rolls init adopts it): the fake cloud stores
+    // entries verbatim — it does NOT coerce `at` or implement
+    // removeEntry (that is the live server's job, verified by curl
+    // against staging) — so a seeded numeric-string `at` exercises the
+    // client's defensive rendering, not the server.
+    if (c.cloudSeedRolls) fc.store.rolls = JSON.parse(JSON.stringify(c.cloudSeedRolls));
+  }
+  var s;
+  try {
+    s = harness.createSheet(code, fc ? { fakeCloud: fc, seed: c.seed } : (c.seed ? { seed: c.seed } : undefined));
+  } catch (e) {
+    result.status = 'ERROR';
+    result.failures.push('ERROR loading sheet: ' + e.message);
+    return result;
+  }
+  var beforeLogLen = 0;
+  try {
+    var char = s.loadFixture(c.fixture);
+    // Multi-character cases (the turn tracker): load the rest of the
+    // party, then put the active character back on the first one.
+    if (c.party) {
+      c.party.forEach(function (p) { s.loadFixture(p); });
+      s.T.state.activeId = char.id;
+      s.T.renderSheet();
+    }
+    beforeLogLen = (char.diceLog || []).length;
+    // Reference actions re-render the sheet for display checks.
+    if (c.action.type === 'roll-ability') doRollAbility(s, c);
+    else if (c.action.type === 'slot-toggle') {
+      // Slot pips share data-slot per level; pick by data-sloti.
+      s.switchTab('spells');
+      var pips = s.doc.querySelectorAll('[data-slot]');
+      var pip = pips.find(function (p) {
+        return p.getAttribute('data-slot') === String(c.action.level) &&
+          p.getAttribute('data-sloti') === String(c.action.index);
+      });
+      if (!pip) throw new Error('slot pip not found: level ' + c.action.level + ' index ' + c.action.index);
+      pip.click();
+    } else await doAction(s, c, { fakeCloud: fc });
+    if (c.action.type && c.action.type.indexOf('reference-') === 0) s.T.renderSheet();
+  } catch (e) {
+    if (fc) stopMapTimers(s);
+    result.status = 'ERROR';
+    result.failures.push('ERROR performing action: ' + e.message);
+    return result;
+  }
+
+  if (c.gap) {
+    // The sheet does not support this; record what it actually does and
+    // mark GAP, never a failure.
+    var gc = s.getChar();
+    result.status = 'GAP';
+    result.actual = { note: 'sheet does not support this calculation', state: {} };
+    if (c.expected && c.expected.state) {
+      Object.keys(c.expected.state).forEach(function (p) {
+        result.actual.state[p] = getPath(gc, p);
+      });
+    }
+    try { result.actual.map = s.runInCtx('globalThis.__mapCase || {}'); } catch (e) { /* no map state */ }
+    result.failures.push('GAP: ' + (c.gapNote || 'sheet does not compute this (recorded, not a failure)'));
+    if (fc) stopMapTimers(s);
+    return result;
+  }
+
+  var e = c.expected || {};
+  var ch = s.getChar();
+  var log = s.getLastLog();
+  var toast = s.getToast();
+  var text = s.sheetText();
+  var dmText = s.dmText ? s.dmText() : '';
+  var rosterText = s.rosterText ? s.rosterText() : '';
+
+  function fail(msg) { result.failures.push(msg); }
+
+  if (e.total !== undefined) {
+    var actualTotal = log ? log.total : undefined;
+    result.actual.total = actualTotal;
+    if (actualTotal !== e.total) fail('roll total: expected ' + fmt(e.total) + ', sheet showed ' + fmt(actualTotal));
+  }
+  if (e.label !== undefined) {
+    var actualLabel = log ? log.label : undefined;
+    result.actual.label = actualLabel;
+    if (!actualLabel || actualLabel.indexOf(e.label) === -1) fail('roll label: expected to contain ' + fmt(e.label) + ', sheet showed ' + fmt(actualLabel));
+  }
+  if (e.detail) {
+    var actualDetail = log ? log.detail : undefined;
+    result.actual.detail = actualDetail;
+    e.detail.forEach(function (sub) {
+      if (!actualDetail || actualDetail.indexOf(sub) === -1) fail('roll detail: expected to contain ' + fmt(sub) + ', sheet showed ' + fmt(actualDetail));
+    });
+  }
+  if (e.kind !== undefined) {
+    var actualKind = log ? log.kind : undefined;
+    result.actual.kind = actualKind;
+    if (actualKind !== e.kind) fail('roll kind: expected ' + fmt(e.kind) + ', sheet showed ' + fmt(actualKind));
+  }
+  if (e.toast) {
+    result.actual.toast = toast;
+    e.toast.forEach(function (sub) {
+      if (toast.indexOf(sub) === -1) fail('toast: expected to contain ' + fmt(sub) + ', toast showed ' + fmt(toast));
+    });
+  }
+  if (e.state) {
+    result.actual.state = {};
+    Object.keys(e.state).forEach(function (p) {
+      var actual = getPath(ch, p);
+      result.actual.state[p] = actual;
+      if (actual !== e.state[p]) fail('state ' + p + ': expected ' + fmt(e.state[p]) + ', sheet has ' + fmt(actual));
+    });
+  }
+  if (e.display) {
+    e.display.forEach(function (sub) {
+      if (text.indexOf(sub) === -1) fail('display: expected sheet to show ' + fmt(sub) + ' (sheet text: ' + fmt(text.slice(0, 400)) + '…)');
+    });
+  }
+  if (e.displayAbsent) {
+    e.displayAbsent.forEach(function (sub) {
+      if (text.indexOf(sub) !== -1) fail('display: expected sheet NOT to show ' + fmt(sub));
+    });
+  }
+  if (e.dmDisplay) {
+    e.dmDisplay.forEach(function (sub) {
+      if (dmText.indexOf(sub) === -1) fail('DM view: expected to show ' + fmt(sub) + ' (DM text: ' + fmt(dmText.slice(0, 400)) + '…)');
+    });
+  }
+  if (e.dmDisplayAbsent) {
+    e.dmDisplayAbsent.forEach(function (sub) {
+      if (dmText.indexOf(sub) !== -1) fail('DM view: expected NOT to show ' + fmt(sub));
+    });
+  }
+  if (e.rosterDisplay) {
+    e.rosterDisplay.forEach(function (sub) {
+      if (rosterText.indexOf(sub) === -1) fail('roster: expected to show ' + fmt(sub));
+    });
+  }
+  if (e.rosterDisplayAbsent) {
+    e.rosterDisplayAbsent.forEach(function (sub) {
+      if (rosterText.indexOf(sub) !== -1) fail('roster: expected NOT to show ' + fmt(sub));
+    });
+  }
+  if (e.rosterCount !== undefined) {
+    var rc = s.T.state.characters.length;
+    result.actual.rosterCount = rc;
+    if (rc !== e.rosterCount) fail('roster: expected ' + e.rosterCount + ' characters, roster has ' + rc);
+  }
+  if (e.storedAbsent) {
+    var storedParty = s.runInCtx('localStorage.getItem("dnd-standalone-party-v1")') || '';
+    e.storedAbsent.forEach(function (sub) {
+      if (storedParty.indexOf(sub) !== -1) fail('stored party: expected localStorage NOT to contain ' + fmt(sub) + ' — a foe leaked into the party file');
+    });
+  }
+  if (e.foeRerollAbsent) {
+    // A foe's entry in the player-side tracker must have no Re-roll
+    // button: players can see foes, not re-roll them. Scope the
+    // check to the player sheet (viewSheet) — the DM view
+    // legitimately has a Re-roll button for every entry, foes included.
+    var cbEntries = s.runInCtx('combat.entries');
+    var manualIds = {};
+    cbEntries.forEach(function (en) { if (en.manual) manualIds[en.id] = true; });
+    var sheetEl = s.doc.getElementById('viewSheet');
+    var rerollBtns = sheetEl ? sheetEl.querySelectorAll('[data-combat-reroll]') : [];
+    rerollBtns.forEach(function (b) {
+      if (manualIds[b.getAttribute('data-combat-reroll')]) fail('player tracker: foe entry has a Re-roll button (data-combat-reroll=' + b.getAttribute('data-combat-reroll') + ')');
+    });
+  }
+  if (e.panelOrder) {
+    var panels = s.doc.querySelectorAll('[data-tabpanel="' + e.panelOrder.panel + '"]');
+    var panelText = panels.length ? panels[0].textContent.replace(/\s+/g, ' ') : '';
+    e.panelOrder.pairs.forEach(function (pair) {
+      var i1 = panelText.indexOf(pair[0]), i2 = panelText.indexOf(pair[1]);
+      if (i1 === -1) fail('panel order: ' + fmt(pair[0]) + ' not found in the ' + e.panelOrder.panel + ' panel');
+      else if (i2 === -1) fail('panel order: ' + fmt(pair[1]) + ' not found in the ' + e.panelOrder.panel + ' panel');
+      else if (i1 >= i2) fail('panel order: expected ' + fmt(pair[0]) + ' before ' + fmt(pair[1]) + ' in the ' + e.panelOrder.panel + ' panel');
+    });
+  }
+  if (e.spellGroups) {
+    // Spells grouped by level: the .spell-group-h headers, in order,
+    // must match exactly — including the unused-slot count in each
+    // header, and no slot line on Cantrips.
+    var headers = s.doc.querySelectorAll('.spell-group-h');
+    var actualGroups = headers.map(function (h) { return h.textContent.replace(/\s+/g, ' ').trim(); });
+    result.actual.spellGroups = actualGroups;
+    if (actualGroups.length !== e.spellGroups.length) {
+      fail('spell groups: expected ' + e.spellGroups.length + ' level sections (' + e.spellGroups.join(' | ') + '), found ' + actualGroups.length + ' (' + actualGroups.join(' | ') + ')');
+    } else {
+      e.spellGroups.forEach(function (g, i) {
+        if (actualGroups[i] !== g) fail('spell group ' + i + ': expected ' + fmt(g) + ', found ' + fmt(actualGroups[i]));
+      });
+    }
+  }
+  if (e.scrollCalls !== undefined) {
+    var calls = s.runInCtx('globalThis.__scrolled || 0');
+    result.actual.scrollCalls = calls;
+    if (calls !== e.scrollCalls) fail('scroll: expected ' + e.scrollCalls + ' window.scrollTo calls on tab switch, got ' + calls);
+  }
+  if (e.stored) {
+    var storedParty = s.runInCtx('localStorage.getItem("dnd-standalone-party-v1")') || '';
+    result.actual.storedParty = storedParty.slice(0, 200);
+    e.stored.forEach(function (sub) {
+      if (storedParty.indexOf(sub) === -1) fail('stored party: expected localStorage to contain ' + fmt(sub));
+    });
+  }
+  if (e.storedHomebrew) {
+    var storedHb = s.runInCtx('localStorage.getItem("dnd-homebrew-v1")') || '';
+    result.actual.storedHomebrew = storedHb.slice(0, 200);
+    e.storedHomebrew.forEach(function (sub) {
+      if (storedHb.indexOf(sub) === -1) fail('stored homebrew: expected localStorage to contain ' + fmt(sub));
+    });
+  }
+  if (e.textareaHeight) {
+    // Auto-grow: the editing textarea's inline height must have grown
+    // past the 90px minimum for long content.
+    var taH = s.doc.querySelectorAll("[data-f='" + e.textareaHeight.field + "']")[0];
+    if (!taH) fail('textareaHeight: textarea not found: ' + e.textareaHeight.field);
+    else {
+      var hPx = parseInt((taH.style && taH.style.height) || '0', 10) || 0;
+      result.actual.textareaHeight = hPx;
+      if (hPx < e.textareaHeight.minPx) fail('textareaHeight: expected ' + e.textareaHeight.field + ' at least ' + e.textareaHeight.minPx + 'px tall, got ' + hPx + 'px');
+    }
+  }
+  if (e.logLengthDelta !== undefined) {
+    var afterLen = (ch.diceLog || []).length;
+    var delta = afterLen - beforeLogLen;
+    result.actual.logLengthDelta = delta;
+    if (delta !== e.logLengthDelta) fail('dice log: expected ' + e.logLengthDelta + ' new entr' + (e.logLengthDelta === 1 ? 'y' : 'ies') + ', got ' + delta);
+  }
+  if (e.combat) {
+    // The turn tracker state (per-browser, localStorage-backed): active,
+    // round, current turn index, and the ordered entries.
+    var cb = s.runInCtx('combat');
+    result.actual.combat = JSON.parse(JSON.stringify(cb));
+    if (e.combat.active !== undefined && cb.active !== e.combat.active) fail('combat active: expected ' + fmt(e.combat.active) + ', tracker has ' + fmt(cb.active));
+    if (e.combat.started !== undefined && cb.started !== e.combat.started) fail('combat started: expected ' + fmt(e.combat.started) + ', tracker has ' + fmt(cb.started));
+    if (e.combat.waiting !== undefined) {
+      // Who still has to roll: party characters with no tracker entry.
+      var pendNames = s.T.state.characters.filter(function (ch) { return !cb.entries.some(function (en) { return en.charId === ch.id; }); }).map(function (ch) { return ch.name; });
+      result.actual.waiting = pendNames;
+      if (JSON.stringify(pendNames) !== JSON.stringify(e.combat.waiting)) fail('combat waiting: expected ' + fmt(e.combat.waiting) + ', tracker has ' + fmt(pendNames));
+    }
+    if (e.combat.round !== undefined && cb.round !== e.combat.round) fail('combat round: expected ' + fmt(e.combat.round) + ', tracker has ' + fmt(cb.round));
+    if (e.combat.current !== undefined && cb.current !== e.combat.current) fail('combat current turn: expected ' + fmt(e.combat.current) + ', tracker has ' + fmt(cb.current));
+    if (e.combat.entries) {
+      if (cb.entries.length !== e.combat.entries.length) fail('combat entries: expected ' + e.combat.entries.length + ' entries, tracker has ' + cb.entries.length);
+      else e.combat.entries.forEach(function (exp, i) {
+        var act = cb.entries[i];
+        if (exp.name !== undefined && act.name !== exp.name) fail('combat entry ' + i + ' name: expected ' + fmt(exp.name) + ', tracker has ' + fmt(act.name));
+        if (exp.initiative !== undefined && act.initiative !== exp.initiative) fail('combat entry ' + i + ' initiative: expected ' + fmt(exp.initiative) + ', tracker has ' + fmt(act.initiative));
+        if (exp.roll !== undefined && act.roll !== exp.roll) fail('combat entry ' + i + ' roll: expected ' + fmt(exp.roll) + ', tracker has ' + fmt(act.roll));
+        if (exp.manual !== undefined && !!act.manual !== !!exp.manual) fail('combat entry ' + i + ' manual: expected ' + fmt(exp.manual) + ', tracker has ' + fmt(act.manual));
+        if (exp.hp !== undefined) {
+          var ah = act.hp || {};
+          if (ah.current !== exp.hp.current || ah.max !== exp.hp.max) fail('combat entry ' + i + ' HP: expected ' + exp.hp.current + '/' + exp.hp.max + ', tracker has ' + ah.current + '/' + ah.max);
+        }
+        if (exp.ac !== undefined && act.ac !== exp.ac) fail('combat entry ' + i + ' AC: expected ' + fmt(exp.ac) + ', tracker has ' + fmt(act.ac));
+      });
+    }
+  }
+  if (e.rollMode !== undefined) {
+    // The roll-mode toggle in the toolbar: which button carries .on.
+    // A d20 roll consumes the mode and resets it to Normal (see
+    // rollD20 in the sheet); damage rolls must not touch it.
+    var onBtn = s.doc.querySelectorAll('.rollmode button').find(function (b) { return (b.className || '').split(/\s+/).indexOf('on') >= 0; });
+    var mode = onBtn ? onBtn.getAttribute('data-mode') : null;
+    result.actual.rollMode = mode;
+    if (mode !== e.rollMode) fail('roll mode: expected the toggle on ' + fmt(e.rollMode) + ', toggle shows ' + fmt(mode));
+  }
+  if (e.partyHp) {
+    // The party HP strip (fight mode only): one [data-partyhp] row per
+    // character in the party roster, in roster order. Each entry checks
+    // the row's text (name, "cur / max", temp) and its state classes.
+    // NOTE: the harness's selector matching also returns descendants
+    // of a matching node (an ancestor counts as a match), so filter to
+    // the buttons that actually carry the attribute.
+    var rows = s.doc.querySelectorAll('[data-partyhp]').filter(function (r) { return r.getAttribute('data-partyhp') !== null; });
+    result.actual.partyHp = rows.map(function (r) { return r.textContent.replace(/\s+/g, ' ').trim(); });
+    if (rows.length !== e.partyHp.length) {
+      fail('party HP strip: expected ' + e.partyHp.length + ' lines, strip has ' + rows.length);
+    } else e.partyHp.forEach(function (exp, i) {
+      var row = rows[i];
+      var txt = row.textContent.replace(/\s+/g, ' ').trim();
+      if (exp.name !== undefined && txt.indexOf(exp.name) === -1) fail('party HP line ' + i + ': expected name ' + fmt(exp.name) + ', line shows ' + fmt(txt));
+      if (exp.hp !== undefined && txt.indexOf(exp.hp) === -1) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected HP ' + fmt(exp.hp) + ', line shows ' + fmt(txt));
+      if (exp.temp !== undefined) {
+        if (exp.temp > 0 && txt.indexOf('(+' + exp.temp + ' temp)') === -1) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected temp ' + fmt(exp.temp) + ', line shows ' + fmt(txt));
+        if (exp.temp <= 0 && txt.indexOf('temp') !== -1) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected no temp HP, line shows ' + fmt(txt));
+      }
+      if (exp.bloodied !== undefined && row.classList.contains('party-hp-bloodied') !== !!exp.bloodied) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected bloodied ' + fmt(exp.bloodied) + ', line shows ' + fmt(txt));
+      if (exp.down !== undefined && row.classList.contains('party-hp-down') !== !!exp.down) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected down ' + fmt(exp.down) + ', line shows ' + fmt(txt));
+      if (exp.active !== undefined && row.classList.contains('party-hp-active') !== !!exp.active) fail('party HP line ' + i + ' (' + (exp.name || '?') + '): expected active ' + fmt(exp.active) + ', line shows ' + fmt(txt));
+    });
+  }
+  if (e.bodyClass) {
+    if (!s.doc.body.classList.contains(e.bodyClass)) fail('body class: expected <body> to have class ' + fmt(e.bodyClass));
+  }
+  if (e.bodyClassAbsent) {
+    if (s.doc.body.classList.contains(e.bodyClassAbsent)) fail('body class: expected <body> NOT to have class ' + fmt(e.bodyClassAbsent));
+  }
+  checkMapExpectations(s, e, result, fail);
+
+  if (fc) stopMapTimers(s);
+  if (result.failures.length) result.status = 'FAIL';
+  return result;
+}
+
+// ---- Main ------------------------------------------------------------------
+async function main() {
+  console.log('Independent D&D character sheet test suite');
+  console.log('Target: ' + target + ' (' + harness.TARGETS[target] + ')');
+  var code;
+  try {
+    code = await harness.loadSheetCode(target);
+  } catch (e) {
+    console.error('FATAL: could not load the sheet: ' + e.message);
+    process.exit(2);
+  }
+  console.log('Sheet source: ' + code.source);
+  console.log('Cases: ' + CASES.length + '\n');
+
+  var results = [];
+  for (var i = 0; i < CASES.length; i++) results.push(await runCase(code, CASES[i]));
+
+  var groups = {};
+  results.forEach(function (r) { (groups[r.group] = groups[r.group] || []).push(r); });
+
+  var pass = 0, fail = 0, gap = 0, err = 0, suiteErr = 0;
+  Object.keys(groups).forEach(function (g) {
+    console.log('## ' + g);
+    groups[g].forEach(function (r) {
+      var mark = { PASS: 'PASS', FAIL: 'FAIL', GAP: 'GAP ', ERROR: 'ERR ', 'SUITE-ERROR': 'SUITE-ERR' }[r.status];
+      console.log('  [' + mark + '] ' + r.id + ' — ' + r.name);
+      r.failures.forEach(function (f) { console.log('         ' + f); });
+      if (r.status === 'PASS') pass++;
+      else if (r.status === 'FAIL') fail++;
+      else if (r.status === 'GAP') gap++;
+      else if (r.status === 'SUITE-ERROR') suiteErr++;
+      else err++;
+    });
+  });
+
+  var total = results.length;
+  console.log('\nSummary: ' + pass + ' passed, ' + fail + ' failed, ' + gap + ' gaps, ' +
+    err + ' errors, ' + suiteErr + ' suite-errors, out of ' + total + ' cases.');
+
+  var fails = results.filter(function (r) { return r.status === 'FAIL' || r.status === 'ERROR' || r.status === 'SUITE-ERROR'; });
+  var gaps = results.filter(function (r) { return r.status === 'GAP'; });
+
+  var report = [];
+  report.push('# Independent test suite — report');
+  report.push('');
+  report.push('Target: ' + target + ' (' + harness.TARGETS[target] + ')');
+  report.push('Sheet source: ' + code.source);
+  report.push('Run at: ' + new Date().toISOString());
+  report.push('Cases: ' + total + ' — ' + pass + ' passed, ' + fail + ' failed, ' + gap + ' gaps, ' + err + ' errors, ' + suiteErr + ' suite-errors.');
+  report.push('');
+  report.push('How it works: each case builds a fixture through the sheet\'s own character factory, performs the action through the sheet\'s own UI buttons/inputs with seeded dice, and reads the result from the sheet\'s own dice log, toast, character state and rendered text. Expected values are hand-written in cases.js and cross-checked against rules.js, an independent re-implementation of the SRD 5.1 rules. A case passes only if the UI shows the expected roll and result.');
+  report.push('');
+  if (fails.length) {
+    report.push('## FAILURES (' + fails.length + ') — the sheet gets these wrong');
+    report.push('');
+    fails.forEach(function (r) {
+      report.push('### ' + r.id + ' — ' + r.name);
+      report.push('Status: ' + r.status);
+      r.failures.forEach(function (f) { report.push('- ' + f); });
+      report.push('Actual: ' + JSON.stringify(r.actual));
+      report.push('');
+    });
+  } else {
+    report.push('## Failures: none.');
+    report.push('');
+  }
+  if (gaps.length) {
+    report.push('## GAPS (' + gaps.length + ') — calculations the sheet does not support at all');
+    report.push('');
+    gaps.forEach(function (r) {
+      report.push('### ' + r.id + ' — ' + r.name);
+      r.failures.forEach(function (f) { report.push('- ' + f); });
+      report.push('Actual state: ' + JSON.stringify(r.actual.state || r.actual));
+      report.push('');
+    });
+  } else {
+    report.push('## Gaps: none recorded.');
+    report.push('');
+  }
+  report.push('## Per-case results');
+  report.push('');
+  report.push('| Case | Group | Status | Notes |');
+  report.push('|---|---|---|---|');
+  results.forEach(function (r) {
+    report.push('| ' + r.id + ' | ' + r.group + ' | ' + r.status + ' | ' + r.failures.join('; ').replace(/\|/g, '/') + ' |');
+  });
+  report.push('');
+  fs.writeFileSync(path.join(OUT_DIR, 'REPORT.md'), report.join('\n'));
+  fs.writeFileSync(path.join(OUT_DIR, 'results.json'), JSON.stringify({
+    target: target, source: code.source, runAt: new Date().toISOString(),
+    summary: { total: total, passed: pass, failed: fail, gaps: gap, errors: err, suiteErrors: suiteErr },
+    results: results,
+  }, null, 2));
+  console.log('\nReport written to tests/independent/REPORT.md and results.json');
+
+  if (fail || err || suiteErr) {
+    console.log('RESULT: FAILING — see failures above.');
+    process.exitCode = 1;
+  } else {
+    console.log('RESULT: ALL PASSING (' + gap + ' known gaps recorded).');
+  }
+}
+
+main().catch(function (e) {
+  console.error('FATAL: ' + (e && e.stack || e));
+  process.exit(2);
+});

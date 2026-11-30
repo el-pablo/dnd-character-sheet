@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>DnD Character Sheet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<datalist id="dlClass"></datalist>
+<datalist id="dlRace"></datalist>
+<div class="wrap">
+  <div class="toolbar">
+    <div class="toolbar-row">
+      <button id="btnRoster" class="primary"><span class="lbl-full">⚔ Party Roster</span><span class="lbl-short">⚔ Roster</span></button>
+      <button id="btnMaps"><span class="lbl-full">🗺 Maps</span><span class="lbl-short">🗺 Maps</span></button>
+      <button id="btnAddTop"><span class="lbl-full">+ New character</span><span class="lbl-short">+ New</span></button>
+      <span class="spacer"></span>
+      <div class="rollmode" role="group" aria-label="Roll mode">
+        <button data-mode="normal" class="on"><span class="lbl-full">Normal</span><span class="lbl-short">Norm</span></button>
+        <button data-mode="adv"><span class="lbl-full">Advantage</span><span class="lbl-short">Adv</span></button>
+        <button data-mode="dis"><span class="lbl-full">Disadvantage</span><span class="lbl-short">Dis</span></button>
+      </div>
+      <button id="btnMore" aria-expanded="false" aria-controls="moreMenu">More ▾</button>
+    </div>
+    <div class="more-menu" id="moreMenu" hidden>
+      <div class="more-title">Import &amp; Export</div>
+      <div class="more-row">
+        <button class="small" id="btnImportFoundryTop">⬆ Import Foundry character</button>
+        <button class="small" id="btnImportParty">⬆ Import party / character file</button>
+        <button class="small" id="btnExportParty">⬇ Export whole party (JSON)</button>
+        <button class="small" id="btnExample">✦ Load example character — Corvum</button>
+      </div>
+      <div class="more-row">
+        <label class="small-txt muted" for="rulesetPick" style="margin:0">Ruleset</label>
+        <select id="rulesetPick"><option value="5e2014">5e 2014 (SRD 5.1)</option><option value="5e2024">5e 2024 (SRD 5.2)</option><option value="essentials">Essentials Kit</option></select>
+        <button class="small" id="btnReference">📖 Reference</button>
+      </div>
+      <div class="small-txt muted"><span id="syncStatus">Loading party…</span><br><span id="cloudExplainer">Saved in this browser. Export JSON as a backup.</span> Foundry import works the same whatever ruleset is picked.<br><span id="visitorCount"></span></div>
+      <div class="small-txt muted" id="syncStatusPanel" style="margin-top:6px"></div>
+    </div>
+  </div>
+
+  <main id="viewRoster"></main>
+  <main id="viewSheet" style="display:none"></main>
+  <main id="viewDM" style="display:none"></main>
+  <main id="viewRef" style="display:none"></main>
+  <main id="viewMap" style="display:none"></main>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+
+<div class="modal-bg" id="modalBg"><div class="modal" id="modalBox"></div></div>
+
+<input type="file" id="fileMapImage" accept="image/jpeg,image/png,image/webp" style="display:none">
+<input type="file" id="fileParty" accept=".json,application/json" style="display:none">
+<input type="file" id="fileFoundry" accept=".json,application/json" style="display:none">
+<input type="file" id="fileFoundrySheet" accept=".json,application/json" style="display:none">
+
+<script>/* Party load gate: 'pending' until the first successful party read
+   (js/cloud.js flips it to 'ready'). The roster shows a loading state
+   while it is pending, never "No heroes yet" for a party that exists
+   on the server — the first paint happens before cloud.js loads, so
+   the flag has to live here, not in a module. */
+window.__partyLoadState = 'pending';</script>
+<script src="data/srd.js"></script>
+<script src="js/storage.js"></script>
+<script src="js/constants.js"></script>
+<script src="js/util.js"></script>
+<script src="js/characters.js"></script>
+<script src="js/dice.js"></script>
+<script src="js/foundry.js"></script>
+<script src="js/render.js"></script>
+<script src="js/combat.js"></script>
+<script src="js/bindings.js"></script>
+<script src="js/sync-diff.js"></script>
+<script src="js/cloud.js"></script>
+<script src="js/rolls.js"></script>
+<script src="js/map.js"></script>
+<script src="js/realtime.js"></script>
+<script src="js/map-sync.js"></script>
+<script src="js/map-render.js"></script>
+<script src="js/reference.js"></script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+/* Unit test for api/combat.js — the shared combat state endpoint.
+   Mocks @vercel/blob via require.cache so the real handler runs against
+   the exact @vercel/blob v2 return shape (get() returns a web
+   ReadableStream; see tests/blob-read-test.js). Covers: empty GET
+   defaults, POST then GET round-trip through the web-stream reader,
+   entry sanitising (foe HP kept, character HP dropped, unknown fields
+   dropped, entry cap), invalid POST rejection, and blobConfigured.
+   Run: node tests/combat-api-test.js
+   Exits non-zero on any failure. */
+'use strict';
+const assert = require('node:assert');
+const path = require('node:path');
+
+// In-memory fake Blob store, keyed by pathname.
+const store = new Map();
+
+function webStreamOf(text) {
+  // Response.body is a web ReadableStream — the same shape undici's fetch
+  // returns as the SDK's result.stream.
+  return new Response(text).body;
+}
+
+const blobPath = require.resolve('@vercel/blob');
+const fakeBlob = {
+  put: async (key, body) => {
+    store.set(key, typeof body === 'string' ? body : String(body));
+    return { url: 'https://example.blob/' + key, pathname: key };
+  },
+  get: async (key, options) => {
+    assert.strictEqual(options && options.access, 'private', 'get must use private access');
+    assert.strictEqual(options && options.useCache, false, 'get must bypass the cache');
+    if (!store.has(key)) return null; // SDK v2 returns null on 404
+    return {
+      statusCode: 200,
+      stream: webStreamOf(store.get(key)),
+      headers: new Headers({ 'content-type': 'application/json' }),
+      // Metadata only — no .text() method, exactly like the real SDK.
+      blob: { url: 'https://example.blob/' + key, pathname: key, size: store.get(key).length, contentType: 'application/json' }
+    };
+  }
+};
+require.cache[blobPath] = {
+  id: blobPath, filename: blobPath, loaded: true, exports: fakeBlob
+};
+
+const handler = require(path.join(__dirname, '..', 'api', 'combat.js'));
+
+function mockReq(method, body) {
+  const { Readable } = require('node:stream');
+  const req = new Readable({ read() {} });
+  req.method = method;
+  req.headers = {};
+  if (body !== undefined) {
+    req.push(body);
+    req.push(null);
+  }
+  return req;
+}
+function mockRes() {
+  const res = { statusCode: 0, headers: {}, body: '' };
+  res.setHeader = (k, v) => { res.headers[k] = v; };
+  res.status = (c) => { res.statusCode = c; return res; };
+  res.json = (o) => { res.body = JSON.stringify(o); res.ended = true; return res; };
+  res.end = () => { res.ended = true; return res; };
+  return res;
+}
+async function call(method, body) {
+  const req = mockReq(method, body);
+  const res = mockRes();
+  await handler(req, res);
+  return { status: res.statusCode, json: res.body ? JSON.parse(res.body) : null };
+}
+
+const COMBAT = {
+  active: true, round: 2, current: 1, fightMode: true, rev: 7,
+  entries: [
+    // Party member: HP must NOT be stored (it lives in the party).
+    { id: 'e-hero', charId: 'ch-1', name: 'Test Hero', initiative: 15, roll: 13, dexMod: 2, initBonus: 2, manual: false, hp: { current: 99, max: 99 }, ac: 16, smuggled: 'drop me' },
+    // Foe: HP lives here.
+    { id: 'e-goblin', charId: null, name: 'Goblin', initiative: 12, roll: 12, dexMod: 0, initBonus: 0, manual: true, hp: { current: 7, max: 7 }, ac: 15 }
+  ]
+};
+
+(async () => {
+  // 1. GET with no blob yet -> empty combat defaults, not an error.
+  let r = await call('GET');
+  assert.strictEqual(r.status, 200, 'GET empty should be 200');
+  assert.strictEqual(r.json.active, false, 'GET empty: active false');
+  assert.strictEqual(r.json.round, 1, 'GET empty: round 1');
+  assert.strictEqual(r.json.current, 0, 'GET empty: current 0');
+  assert.deepStrictEqual(r.json.entries, [], 'GET empty: entries []');
+  assert.strictEqual(r.json.fightMode, false, 'GET empty: fightMode false');
+  assert.strictEqual(r.json.rev, 0, 'GET empty: rev 0');
+  assert.strictEqual(r.json.blobConfigured, false, 'no store id in test env -> not configured');
+
+  // 2. POST combat, then GET it back through the web-stream reader.
+  r = await call('POST', JSON.stringify(COMBAT));
+  assert.strictEqual(r.status, 200, 'POST should be 200');
+  assert.strictEqual(r.json.ok, true, 'POST should return ok');
+  assert.strictEqual(r.json.rev, 7, 'POST should echo rev');
+  assert.ok(r.json.updatedAt, 'POST should stamp updatedAt');
+
+  r = await call('GET');
+  assert.strictEqual(r.status, 200, 'GET after POST should be 200, not 500');
+  assert.strictEqual(r.json.active, true, 'GET returns active');
+  assert.strictEqual(r.json.round, 2, 'GET returns round');
+  assert.strictEqual(r.json.current, 1, 'GET returns current');
+  assert.strictEqual(r.json.fightMode, true, 'GET returns fightMode');
+  assert.strictEqual(r.json.rev, 7, 'GET returns rev');
+  assert.strictEqual(r.json.entries.length, 2, 'GET returns both entries');
+  const hero = r.json.entries[0];
+  assert.strictEqual(hero.name, 'Test Hero', 'hero entry kept');
+  assert.strictEqual(hero.hp, undefined, 'character HP must NOT be stored in combat.json');
+  assert.strictEqual(hero.smuggled, undefined, 'unknown fields must be dropped');
+  assert.strictEqual(hero.ac, 16, 'character AC kept');
+  const goblin = r.json.entries[1];
+  assert.strictEqual(goblin.name, 'Goblin', 'foe entry kept');
+  assert.deepStrictEqual(goblin.hp, { current: 7, max: 7 }, 'foe HP lives in combat.json');
+  assert.strictEqual(goblin.manual, true, 'foe manual flag kept');
+
+  // 3. POST without entries -> 400, and the stored combat is untouched.
+  r = await call('POST', JSON.stringify({ active: true }));
+  assert.strictEqual(r.status, 400, 'POST without entries should be 400');
+  assert.strictEqual(r.json.error, 'expected { entries: [...] }');
+  r = await call('GET');
+  assert.strictEqual(r.json.entries.length, 2, 'failed POST must not clobber stored combat');
+
+  // 4. POST an empty combat (End combat), then GET -> defaults again.
+  r = await call('POST', JSON.stringify({ active: false, round: 1, current: 0, entries: [], fightMode: false, rev: 8 }));
+  assert.strictEqual(r.status, 200, 'cleanup POST should be 200');
+  r = await call('GET');
+  assert.strictEqual(r.status, 200, 'GET after cleanup should be 200');
+  assert.strictEqual(r.json.active, false, 'GET after cleanup: inactive');
+  assert.deepStrictEqual(r.json.entries, [], 'GET after cleanup: no entries');
+  assert.strictEqual(r.json.rev, 8, 'GET after cleanup: rev kept (monotonic)');
+
+  // 5. blobConfigured reflects a store id even without VERCEL_OIDC_TOKEN.
+  process.env.BLOB_STORE_ID = 'store_test';
+  r = await call('GET');
+  assert.strictEqual(r.json.blobConfigured, true, 'store id present -> configured, even with no OIDC env var');
+  assert.strictEqual(r.json.diag.hasStoreId, true);
+  assert.strictEqual(r.json.diag.hasOidc, false, 'VERCEL_OIDC_TOKEN is not injected into the runtime');
+  delete process.env.BLOB_STORE_ID;
+
+  console.log('combat-api-test: all assertions passed');
+})().catch((e) => { console.error('combat-api-test FAILED:', e); process.exit(1); });

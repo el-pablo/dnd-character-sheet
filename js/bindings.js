@@ -1,0 +1,389 @@
+"use strict";
+/* ============ Sheet bindings ============ */
+function bindSheet(c){
+  var root=$("viewSheet");
+  root.querySelectorAll("[data-f]").forEach(function(inp){
+    inp.addEventListener("change",function(){
+      var path=inp.getAttribute("data-f");
+      var val=inp.type==="checkbox"?inp.checked:(inp.type==="number"?+inp.value||0:inp.value);
+      if(path==="level")val=Math.max(1,Math.min(20,+val||1));
+      setPath(c,path,val);
+      /* A hand-edited AC is the player's own number: stop recomputing
+         it from armour when Dex changes. Adding armour again later
+         re-establishes the auto tracking. */
+      if(path==="ac") c.autoAC={armour:"",shield:false};
+      save();
+      if(["level","name","className","race"].indexOf(path)>=0||path.indexOf("abilities.")===0||path==="hitDice.die"||path.indexOf("hp.")===0)renderSheet();
+      /* HP edits (including typing a number straight into the Current /
+         Max / Temp HP fields) re-render, so the party HP strip in fight
+         mode updates live without a reload or a tab switch. The change
+         event fires on blur/Enter, not on every keystroke, so typing
+         is not interrupted by the re-render. */
+    });
+  });
+  root.querySelectorAll("[data-arr]").forEach(function(inp){
+    inp.addEventListener("change",function(){
+      var arr=c[inp.getAttribute("data-arr")];var item=arr[+inp.getAttribute("data-i")];
+      item[inp.getAttribute("data-k")]=inp.type==="number"?+inp.value||0:inp.value;
+      /* A hand-edited attack bonus is the player's own number: stop
+         auto-recalculating it from proficiency + ability. */
+      if(inp.getAttribute("data-arr")==="attacks"&&inp.getAttribute("data-k")==="bonus") item.autoBonus=false;
+      save();
+      if(inp.getAttribute("data-arr")==="inventory")renderSheet();
+    });
+  });
+  root.querySelectorAll("[data-arrbool]").forEach(function(inp){
+    inp.addEventListener("change",function(){
+      var arr=c[inp.getAttribute("data-arrbool")];arr[+inp.getAttribute("data-i")][inp.getAttribute("data-k")]=inp.checked; save();
+    });
+  });
+  function on(sel,fn){root.querySelectorAll(sel).forEach(function(n){n.addEventListener("click",function(){fn(n);});});}
+  on("[data-roll-ability]",function(n){var k=n.getAttribute("data-roll-ability");rollCheck(c,ABILITY_FULL[k]+" check",[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}]);});
+  on("[data-roll-save]",function(n){var k=n.getAttribute("data-roll-save");var parts=[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}];if(c.saveProf[k])parts.push({label:"Proficiency",value:profBonus(c.level)});rollCheck(c,ABILITY_FULL[k]+" save",parts);});
+  on("[data-roll-skill]",function(n){var k=n.getAttribute("data-roll-skill");var nm=k,ab="str";SKILLS.forEach(function(s){if(s[0]===k){nm=s[1];ab=s[2];}});var parts=[{label:ABIL_SHORT[ab],value:mod(c.abilities[ab])}];var prof=c.skills[k]||0;if(prof===1)parts.push({label:"Proficiency",value:profBonus(c.level)});else if(prof===2)parts.push({label:"Expertise",value:2*profBonus(c.level)});rollCheck(c,nm,parts);});
+  on("[data-saveprof]",function(n){var k=n.getAttribute("data-saveprof");c.saveProf[k]=!c.saveProf[k];save();renderSheet();});
+  on("[data-skillprof]",function(n){var k=n.getAttribute("data-skillprof");c.skills[k]=((c.skills[k]||0)+1)%3;save();renderSheet();});
+  on("[data-die]",function(n){var d=+n.getAttribute("data-die");var r=rollDie(d);var kind=d===20&&r===20?"crit":d===20&&r===1?"fumble":"";logRoll(c,"d"+d+" roll",r,"Rolled "+r+" on a d"+d,kind);save();renderSheetLogOnly();});
+  on("[data-cond]",function(n){var x=n.getAttribute("data-cond");var i=c.conditions.indexOf(x);if(i>=0)c.conditions.splice(i,1);else c.conditions.push(x);save();renderSheet();});
+  on("[data-ds]",function(n){
+    var kind=n.getAttribute("data-ds"),idx=+n.getAttribute("data-dsi");
+    c.deathSaves[kind]=(c.deathSaves[kind]===idx+1)?idx:idx+1; save(); renderSheet();
+  });
+  on("[data-slot]",function(n){
+    var lvl=+n.getAttribute("data-slot"),idx=+n.getAttribute("data-sloti");
+    c.spellSlots[lvl].used=(idx<c.spellSlots[lvl].used)?idx:idx+1; save(); renderSheet();
+  });
+  on("[data-slotadj]",function(n){var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();});
+  on("[data-featureuse]",function(n){
+    var f=c.limitedFeatures[+n.getAttribute("data-featureuse")]; if(!f)return;
+    var left=Math.max(0,(+f.max||0)-(+f.used||0));
+    if(left<=0){showToast(f.name,"No uses left","All "+(+f.max||0)+" uses spent — rest to recover","");return;}
+    f.used=(+f.used||0)+1; save();
+    showToast(f.name+" used",(Math.max(0,(+f.max||0)-f.used))+" / "+(+f.max||0)+" left","Used 1 of "+(+f.max||0)+" ("+(f.recharge==="short"?"short rest":f.recharge==="long"?"long rest":"no recharge")+")","");
+    renderSheet();
+  });
+  on("[data-featurerestore]",function(n){
+    var f=c.limitedFeatures[+n.getAttribute("data-featurerestore")]; if(!f)return;
+    if((+f.used||0)<=0)return;
+    f.used=(+f.used||0)-1; save(); renderSheet();
+  });
+  on("[data-featuredel]",function(n){c.limitedFeatures.splice(+n.getAttribute("data-featuredel"),1);save();renderSheet();});
+  var fpAdd=$("featurePresetAdd"); if(fpAdd)fpAdd.onclick=function(){
+    var sel=$("featurePreset"); if(!sel)return;
+    var pr=null; FEATURE_PRESETS.forEach(function(p){if(p.name===sel.value)pr=p;});
+    if(!pr)return;
+    var f=addLimitedFeature(c,pr.name,presetMaxFor(pr,c),pr.recharge);
+    save(); renderSheet();
+    showToast("Feature added",f.name,f.max+" uses, "+(f.recharge==="short"?"short rest":"long rest")+" recharge","");
+  };
+  var fmAdd=$("featureManualAdd"); if(fmAdd)fmAdd.onclick=function(){
+    var nameEl=$("featureManualName"); var name=nameEl?String(nameEl.value||"").trim():"";
+    if(!name){if(nameEl)nameEl.focus();return;}
+    var mx=Math.max(1,+$("featureManualMax").value||1);
+    var rc=$("featureManualRecharge")?$("featureManualRecharge").value:"long";
+    addLimitedFeature(c,name,mx,rc); save(); renderSheet();
+    showToast("Feature added",name,mx+" uses, "+(rc==="short"?"short rest":rc==="long"?"long rest":"no recharge")+"","");
+  };
+  on("[data-atk]",function(n){var a=c.attacks[+n.getAttribute("data-atk")];rollCheck(c,a.name+" attack",attackParts(c,a));});
+  on("[data-dmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-dmg")],false);});
+  on("[data-critdmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-critdmg")],true);});
+  on("[data-delatk]",function(n){c.attacks.splice(+n.getAttribute("data-delatk"),1);save();renderSheet();});
+  on("[data-cast]",function(n){castSpell(c,+n.getAttribute("data-cast"));});
+  on("[data-delspell]",function(n){c.spells.splice(+n.getAttribute("data-delspell"),1);save();renderSheet();});
+  on("[data-delitem]",function(n){c.inventory.splice(+n.getAttribute("data-delitem"),1);save();renderSheet();});
+  var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(c);});
+  /* Fight mode + initiative tracker. shFight / qbFight only flip the
+     theme (and open Combat); rolling the party's initiative is the
+     Start combat button's job, so flipping the theme never re-rolls
+     anything. */
+  var shI=$("shInit"); if(shI)shI.onclick=function(){rollInitiative(c);};
+  var qbI=$("qbInit"); if(qbI)qbI.onclick=function(){rollInitiative(c);};
+  function toggleFight(){
+    if(fightMode){combatEnd();return;}
+    setFightMode(true);
+    setSheetTab(c,"combat"); renderSheet();
+  }
+  var shF=$("shFight"); if(shF)shF.onclick=function(){toggleFight();};
+  var qbF=$("qbFight"); if(qbF)qbF.onclick=function(){toggleFight();};
+  var cs=$("combatStart"); if(cs)cs.onclick=function(){combatStart();};
+  var irn=$("initRollNow"); if(irn)irn.onclick=function(){rollInitiative(c);};
+  var cri=$("combatRollInit"); if(cri)cri.onclick=function(){rollInitiative(c);};
+  var ce=$("combatEnd"); if(ce)ce.onclick=function(){combatEnd();};
+  var cet=$("combatEndTurn"); if(cet)cet.onclick=function(){combatNext();};
+  var cra=$("combatRollAll"); if(cra)cra.onclick=function(){combatRollAll();renderSheet();};
+  /* No foe form on a player sheet any more: foes are added only in
+     the DM Combat view (see renderDM / combatAddManual). */
+  on("[data-combat-reroll]",function(n){combatReroll(n.getAttribute("data-combat-reroll"));});
+  $("shBack").onclick=function(){state.activeId=null;save();renderRoster();};
+  $("shExport").onclick=function(){exportCharacter(c.id);};
+  $("shFoundry").onclick=function(){$("fileFoundrySheet").click();};
+  function hpChange(amtEl,heal){
+    var amt=Math.max(0,+(amtEl.value)||0); if(!amt)return;
+    var before=c.hp.current;
+    if(heal){ c.hp.current=Math.min(c.hp.max,c.hp.current+amt); if(c.hp.current>0)c.deathSaves={succ:0,fail:0}; }
+    else { var temp=c.hp.temp||0; var absorbed=Math.min(temp,amt); c.hp.temp=temp-absorbed; c.hp.current=Math.max(0,c.hp.current-(amt-absorbed)); }
+    /* Dropping to 0 HP is a moment: log it, so the dice log (and the
+       death-save box in fight mode) tell the story. */
+    if(!heal&&before>0&&c.hp.current===0)logRoll(c,c.name+" drops to 0 HP",0,"Unconscious — death saves begin","");
+    save(); renderSheet();
+  }
+  $("hpDamage").onclick=function(){hpChange($("hpAmt"),false);};
+  $("hpHeal").onclick=function(){hpChange($("hpAmt"),true);};
+  var hdC=$("hpDamageC"); if(hdC)hdC.onclick=function(){hpChange($("hpAmtC"),false);};
+  var hhC=$("hpHealC"); if(hhC)hhC.onclick=function(){hpChange($("hpAmtC"),true);};
+  $("rollDeath").onclick=function(){
+    var r=rollDie(20);
+    if(r===20){c.hp.current=1;c.deathSaves={succ:0,fail:0};logRoll(c,"Death save",r,"Natural 20 — back up with 1 HP!","crit");}
+    else if(r===1){c.deathSaves.fail=Math.min(3,c.deathSaves.fail+2);logRoll(c,"Death save",r,"Natural 1 — two failures","fumble");}
+    else if(r>=10){c.deathSaves.succ=Math.min(3,c.deathSaves.succ+1);logRoll(c,"Death save",r,"Success ("+c.deathSaves.succ+"/3)","");}
+    else{c.deathSaves.fail=Math.min(3,c.deathSaves.fail+1);logRoll(c,"Death save",r,"Failure ("+c.deathSaves.fail+"/3)","");}
+    save(); renderSheet();
+  };
+  $("shShort").onclick=function(){shortRest(c);};
+  $("shLong").onclick=function(){longRest(c);};
+  var aa=$("addAttack"); if(aa)aa.onclick=function(){c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();};
+  var as=$("addSpell"); if(as)as.onclick=function(){c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();};
+  $("addItem").onclick=function(){openItemPicker(c);};
+  var cl=$("clearLog"); if(cl)cl.onclick=function(){c.diceLog=[];save();renderSheet();};
+  on("[data-tabbtn]",function(n){setSheetTab(c,n.getAttribute("data-tabbtn"));});
+  on("[data-locktoggle]",function(n){toggleLock(c,n.getAttribute("data-locktoggle"),n);});
+  /* Long text preview toggle: per-field Show more / Show less. The
+     expanded state lives in longtextExpanded and survives re-renders;
+     renderSheet() does not scroll, so toggling never moves the page. */
+  on("[data-longtext-toggle]",function(n){
+    var k=n.getAttribute("data-longtext-toggle");
+    longtextExpanded[c.id+"|"+k]=!longtextExpanded[c.id+"|"+k];
+    renderSheet();
+  });
+  /* Auto-grow textareas: re-measure as you type, and keep the
+     character/word count under the field live. Saving still happens
+     on change, exactly as before. */
+  root.querySelectorAll("textarea.autogrow").forEach(function(ta){
+    ta.addEventListener("input",function(){
+      fitTextarea(ta);
+      var cnt=root.querySelector("[data-longtext-count='"+ta.getAttribute("data-f")+"']");
+      if(cnt)cnt.textContent=longtextCountText(ta.value);
+    });
+  });
+  fitTextareas();
+  var qbH=$("qbHide"); if(qbH)qbH.onclick=function(){setQuickbarCollapsed(true);};
+  var qbS=$("qbShow"); if(qbS)qbS.onclick=function(){setQuickbarCollapsed(false);};
+  var qbHp=$("qbHp"); if(qbHp)qbHp.onclick=function(){setSheetTab(c,"combat");};
+  /* Party HP strip (fight mode only): tapping a line switches to that
+     character and opens their Combat tab. Switching characters is
+     navigation to a new view, so scrolling to the top is intended
+     here (unlike a tab switch, which must never scroll). */
+  on("[data-partyhp]",function(n){
+    var id=n.getAttribute("data-partyhp");
+    var ch=null; state.characters.forEach(function(x){if(x.id===id)ch=x;});
+    if(!ch)return;
+    state.activeId=ch.id; save(); setSheetTab(ch,"combat"); renderSheet(); window.scrollTo(0,0);
+  });
+  var qbSh=$("qbShort"); if(qbSh)qbSh.onclick=function(){shortRest(c);};
+  var qbLo=$("qbLong"); if(qbLo)qbLo.onclick=function(){longRest(c);};
+}
+function rollDamage(c,a,crit){
+  var p=parseDice(a.damage);
+  if(!p){showToast(a.name+" damage","—","Couldn't parse damage \""+a.damage+"\" — use e.g. 1d8+3","");return;}
+  /* Safety net: a bare damage string ("1d8") carries no ability modifier.
+     Weapon damage in 5e is dice + the ability modifier used for the
+     attack, so a legacy / hand-entered weapon attack rolls 1d8+mod, not
+     just 1d8. Never double-add: only when the string has no explicit
+     modifier, and only for attacks with dice (a flat "1" stays 1).
+     Spell attacks (cantrips etc.) are not weapons: their damage does not
+     add an ability modifier, so the net only applies to attacks that are
+     SRD weapons by name, using the same ability the attack bonus uses. */
+  if(p.bonus===0 && p.count>0 && window.SRD_DATA){
+    var ws=window.SRD_DATA.WEAPONS||[];
+    for(var wi=0;wi<ws.length;wi++){
+      if(ws[wi].name===a.name){
+        var dmgAbility=a.ability||weaponAbilityKey(c,ws[wi]);
+        if(dmgAbility && c.abilities && c.abilities[dmgAbility]!==undefined) p.bonus=mod(c.abilities[dmgAbility]);
+        break;
+      }
+    }
+  }
+  var count=crit?p.count*2:p.count;
+  var rolls=[],total=p.bonus;
+  for(var i=0;i<count;i++){var r=rollDie(p.sides);rolls.push(r);total+=r;}
+  var detail=damageDetail(p,rolls,damageParts(c,a,p.bonus),total,crit,a.damageType);
+  logRoll(c,a.name+(crit?" crit damage":" damage"),total,detail,crit?"crit":""); save(); renderSheetLogOnly();
+}
+/* Attack with crit handling: wrap rollCheck for attacks */
+function castSpell(c,i){
+  var sp=c.spells[i]; if(!sp)return;
+  if(+sp.level===0){logRoll(c,sp.name+" (cantrip)","—","Cast — no slot needed","");save();renderSheetLogOnly();return;}
+  var slot=c.spellSlots[sp.level];
+  if(!slot||slot.max===0||slot.used>=slot.max){
+    showToast(sp.name,"No slot","No level "+sp.level+" spell slots available — long rest to recover","");return;
+  }
+  slot.used++; logRoll(c,sp.name,"Cast","Spent a level "+sp.level+" slot ("+(slot.max-slot.used)+" left)","");
+  save(); renderSheet();
+}
+/* Pact Magic (5e 2014): a Warlock regains all expended pact slots on a
+   short rest. Other classes regain slots only on a long rest. */
+function isWarlock(c){return /warlock/i.test(String(c.className||""));}
+function restorePactSlots(c){for(var i=1;i<=9;i++)if(c.spellSlots[i])c.spellSlots[i].used=0;}
+function pactSlotsUsed(c){var n=0;for(var i=1;i<=9;i++)if(c.spellSlots[i])n+=+c.spellSlots[i].used||0;return n;}
+/* ---- Limited-use features (Rage, Bladesong, ...) ---- */
+var FEATURE_PRESETS=[
+ {name:"Rage",recharge:"long",maxFor:function(c){var l=+c.level||1;return l>=17?6:l>=12?5:l>=6?4:l>=3?3:2;}},
+ {name:"Bladesong",recharge:"long",maxFor:function(c){return Math.max(1,profBonus(c.level));}},
+ {name:"Bardic Inspiration",recharge:"long",maxFor:function(c){return Math.max(1,mod(c.abilities.cha));}},
+ {name:"Channel Divinity",recharge:"short",maxFor:function(c){var l=+c.level||1;return l>=18?3:l>=6?2:1;}},
+ {name:"Wild Shape",recharge:"short",maxFor:function(c){return 2;}},
+ {name:"Action Surge",recharge:"short",maxFor:function(c){return (+c.level||1)>=17?2:1;}},
+ {name:"Second Wind",recharge:"short",maxFor:function(c){return 1;}},
+ {name:"Ki points",recharge:"short",maxFor:function(c){return Math.max(1,+c.level||1);}},
+ {name:"Sorcery points",recharge:"long",maxFor:function(c){return Math.max(1,+c.level||1);}},
+ {name:"Lay on Hands",recharge:"long",maxFor:function(c){return Math.max(0,(+c.level||1)*5);}}
+];
+function presetMaxFor(preset,c){return preset.maxFor?+preset.maxFor(c)||0:0;}
+function addLimitedFeature(c,name,max,recharge){
+  if(!c.limitedFeatures)c.limitedFeatures=[];
+  var ex=null;c.limitedFeatures.forEach(function(f){if(f.name===name)ex=f;});
+  if(ex){ex.max=Math.max(0,+max||0);ex.recharge=recharge||"long";return ex;}
+  var f={id:uid(),name:name,max:Math.max(0,+max||0),used:0,recharge:recharge||"long"};
+  c.limitedFeatures.push(f); return f;
+}
+/* A short rest restores short-rest features; a long rest restores both
+   short- and long-rest features. "none" never auto-restores. */
+function restoreFeatureUses(c,kind){
+  if(!c.limitedFeatures)return;
+  c.limitedFeatures.forEach(function(f){
+    if(f.recharge===kind||kind==="long")f.used=0;
+  });
+}
+function shortRest(c){
+  var avail=c.hitDice.total-c.hitDice.used;
+  if(c.hp.current>=c.hp.max){
+    var hadShort=false;
+    if(c.limitedFeatures)c.limitedFeatures.forEach(function(f){if(f.recharge==="short"&&f.used>0)hadShort=true;});
+    restoreFeatureUses(c,"short");
+    if(isWarlock(c)&&pactSlotsUsed(c)>0){
+      restorePactSlots(c);
+      logRoll(c,"Short rest","Pact slots recovered","Already at full HP — Pact Magic slots recovered on a short rest"+(hadShort?" — short-rest features recovered":""),"");
+      save(); renderSheet(); return;
+    }
+    if(hadShort){logRoll(c,"Short rest","Short-rest features recovered","Already at full HP — short-rest features recovered","");save();renderSheet();return;}
+    showToast("Short rest","—","Already at full HP","");return;
+  }
+  if(avail<=0){showToast("Short rest","—","No hit dice left to spend","");return;}
+  confirmModal("Short rest","Spend one hit die (d"+c.hitDice.die+" + CON "+fmtMod(mod(c.abilities.con))+") to recover HP? You have "+avail+" hit dice left.",[
+    {label:"Not now"},
+    {label:"Spend a hit die",primary:true,fn:function(){
+      var r=rollDie(+c.hitDice.die); var heal=Math.max(0,r+mod(c.abilities.con));
+      c.hitDice.used++; var before=c.hp.current; c.hp.current=Math.min(c.hp.max,c.hp.current+heal);
+      var pactNote="";
+      var hadShortUsed=c.limitedFeatures&&c.limitedFeatures.some(function(f){return f.recharge==="short"&&(+f.used||0)>0;});
+      restoreFeatureUses(c,"short");
+      if(isWarlock(c)&&pactSlotsUsed(c)>0){restorePactSlots(c);pactNote=" — pact slots recovered";}
+      if(hadShortUsed)pactNote+=" — short-rest features recovered";
+      logRoll(c,"Short rest — hit die",c.hp.current-before,"Rolled "+r+" + CON "+fmtMod(mod(c.abilities.con))+" → healed "+(c.hp.current-before)+" HP"+pactNote,"");
+      save(); renderSheet();
+    }}
+  ]);
+}
+function longRest(c){
+  c.hp.current=c.hp.max; c.hp.temp=0; c.deathSaves={succ:0,fail:0};
+  for(var i=1;i<=9;i++)c.spellSlots[i].used=0;
+  restoreFeatureUses(c,"long");
+  var regain=Math.max(1,Math.floor(c.hitDice.total/2));
+  c.hitDice.used=Math.max(0,c.hitDice.used-regain);
+  if(c.conditions.indexOf("Exhaustion")>=0){/* exhaustion drops by 1 level — tracked as a single tag, leave note in log */}
+  logRoll(c,"Long rest","Full HP","HP restored, spell slots recovered, regained "+regain+" hit dice","");
+  save(); renderSheet();
+}
+
+/* ============ File import handling ============ */
+function readJsonFile(file,fn){
+  var reader=new FileReader();
+  reader.onload=function(){try{fn(JSON.parse(reader.result));}catch(e){showToast("Import failed","—","That file isn't valid JSON","");}};
+  reader.onerror=function(){showToast("Import failed","—","Couldn't read that file","");};
+  reader.readAsText(file);
+}
+function importCharacters(list,sourceLabel){
+  if(!list.length){showToast("Import","—","No characters found in that file","");return;}
+  confirmModal("Import "+list.length+" character"+(list.length===1?"":"s")+"?","From "+sourceLabel+". Add them to this party, or replace the whole roster?",[
+    {label:"Cancel"},
+    {label:"Replace party",fn:function(){state.characters=list;state.activeId=null;save();renderRoster();showToast("Party replaced",list.length+" character(s)","Imported from "+sourceLabel,"");}},
+    {label:"Add to party",primary:true,fn:function(){list.forEach(function(c){state.characters.push(c);});save();renderRoster();showToast("Imported",list.length+" character(s) added","From "+sourceLabel,"");}}
+  ]);
+}
+$("fileFoundry").addEventListener("change",function(){
+  var f=this.files[0]; this.value=""; if(!f)return;
+  readJsonFile(f,function(obj){
+    if(isFoundryActor(obj)){var c=foundryParse(obj);importCharacters([c],"Foundry export: "+f.name);}
+    else showToast("Not a Foundry actor","—","Expected a Foundry VTT character export (.json)","");
+  });
+});
+$("fileFoundrySheet").addEventListener("change",function(){
+  var f=this.files[0]; this.value=""; if(!f)return;
+  var target=activeChar(); if(!target)return;
+  readJsonFile(f,function(obj){
+    if(!isFoundryActor(obj)){showToast("Not a Foundry actor","—","Expected a Foundry VTT character export (.json)","");return;}
+    confirmModal("Replace this sheet with the Foundry import?","The current contents of "+target.name+"'s sheet will be replaced by "+(obj.name||"the imported character")+". Export first if you need a copy.",[
+      {label:"Cancel"},
+      {label:"Replace sheet",primary:true,fn:function(){
+        var c=foundryParse(obj); c.id=target.id;
+        for(var i=0;i<state.characters.length;i++)if(state.characters[i].id===target.id)state.characters[i]=c;
+        save(); renderSheet(); showToast("Foundry import",c.name,"Abilities, skills, spells, inventory and more imported","");
+      }}
+    ]);
+  });
+});
+$("fileParty").addEventListener("change",function(){
+  var f=this.files[0]; this.value=""; if(!f)return;
+  readJsonFile(f,function(obj){
+    if(obj&&obj.type==="dnd-standalone-character"&&obj.character){if(obj.homebrew)mergeHomebrew(obj.homebrew);importCharacters([ensureShape(obj.character)],f.name);return;}
+    if(obj&&obj.type==="dnd-standalone-party"&&Array.isArray(obj.characters)){if(obj.homebrew)mergeHomebrew(obj.homebrew);importCharacters(obj.characters.map(ensureShape),f.name);return;}
+    if(obj&&Array.isArray(obj.characters)){importCharacters(obj.characters.map(ensureShape),f.name);return;}
+    if(isFoundryActor(obj)){importCharacters([foundryParse(obj)],"Foundry export: "+f.name);return;}
+    if(obj&&obj.abilities&&obj.name){importCharacters([ensureShape(obj)],f.name);return;}
+    showToast("Import failed","—","Couldn't find a character or party in that file","");
+  });
+});
+
+/* ============ Toolbar ============ */
+$("btnRoster").onclick=function(){state.activeId=null;save();renderRoster();};
+/* Maps button: openMap is defined in js/map-render.js, which loads
+   after this file — the reference inside the closure resolves at
+   click time, so this is safe. */
+$("btnMaps").onclick=function(){closeMore();openMap();};
+$("fileMapImage").addEventListener("change",function(){
+  var f=this.files[0]; this.value=""; if(!f)return;
+  handleMapImageFile(f);
+});
+$("btnAddTop").onclick=function(){addCharacter();};
+$("btnExportParty").onclick=function(){
+  if(!state.characters.length){showToast("Nothing to export","—","Add a character first","");return;}
+  download("dnd-party.json",JSON.stringify({type:"dnd-standalone-party",version:1,exported:new Date().toISOString(),characters:state.characters,homebrew:homebrew},null,2));
+};
+$("btnImportParty").onclick=function(){closeMore();$("fileParty").click();};
+$("btnImportFoundryTop").onclick=function(){closeMore();$("fileFoundry").click();};
+$("btnExample").onclick=function(){closeMore();loadExampleCharacter();};
+/* More menu: import/export, ruleset and sync status, closed by default. */
+var moreMenu=$("moreMenu"), moreBtn=$("btnMore");
+function closeMore(){if(moreMenu&&moreMenu.hidden===false){moreMenu.hidden=true;moreBtn.setAttribute("aria-expanded","false");moreBtn.textContent="More ▾";}}
+function toggleMore(){var open=moreMenu.hidden;moreMenu.hidden=!open;moreBtn.setAttribute("aria-expanded",String(open));moreBtn.textContent=open?"More ▴":"More ▾";if(open){try{if(window.DND_SYNC&&window.DND_SYNC.renderSyncStatus)window.DND_SYNC.renderSyncStatus();}catch(e){}}}
+if(moreBtn)moreBtn.addEventListener("click",function(e){e.stopPropagation();toggleMore();});
+if(moreMenu){
+  moreMenu.addEventListener("click",function(e){e.stopPropagation();});
+  var exportBtn=$("btnExportParty");
+  if(exportBtn)exportBtn.addEventListener("click",function(){closeMore();});
+  var refBtn=$("btnReference");
+  if(refBtn)refBtn.addEventListener("click",function(){closeMore();});
+  var pick=$("rulesetPick");
+  if(pick)pick.addEventListener("change",function(){closeMore();});
+  document.addEventListener("click",function(e){if(moreMenu.hidden===false&&!moreMenu.contains(e.target)&&e.target!==moreBtn)closeMore();});
+  document.addEventListener("keydown",function(e){if(e.key==="Escape")closeMore();});
+}
+document.querySelectorAll(".rollmode button").forEach(function(b){
+  b.addEventListener("click",function(){
+    rollMode=b.getAttribute("data-mode");
+    document.querySelectorAll(".rollmode button").forEach(function(x){x.className=x===b?"on":"";});
+  });
+});
+
+/* ============ Init ============ */
+if(state.activeId&&activeChar())renderSheet();else renderRoster();
