@@ -240,18 +240,36 @@
      when the op list empties, or when an adopt leaves nothing
      pending. A later flush always mints a fresh id. */
   var partyFlushWriteId = null;
+  /* The op list the flush behind partyFlushWriteId carries (review
+     6138270326 fix 1): FROZEN when the id is minted, re-sent verbatim
+     by retries and the beacon. Recomputing the diff on a retry would
+     fold edits made since the POST into the same id — and the server
+     ring-hits that id (the first attempt already landed), so the
+     merged op list never applies, and the snapshot merge then
+     discards the meanwhile edit. Edits made after the mint wait for
+     the id to resolve, then go under a fresh id. Cleared with the
+     id. The server rejects an upsert for a tombstoned id, so a
+     frozen op can never resurrect a character another browser
+     deleted while the attempt was uncertain. */
+  var partyFlushOps = null;
   /* The party as it stood when the flush behind partyFlushWriteId
-     was POSTed (review 6136246335 fix 2): the state whose ops the
-     POST carried. When the server doc's ring holds the id, the flush
-     landed — and the doc may also hold writes other browsers made
-     after mine, so a flushed adopt (keep local as-is) would silently
-     revert them. Instead adoptPartyDoc merges against this snapshot:
-     mergeParty(snapshot, serverDoc, local) keeps edits made since
-     the POST and adopts the other writers' changes. Set wherever the
-     id is minted or the POST/beacon is sent; cleared with the id.
-     Residual (accepted, see SYNC_PROTOCOL.md §5): two back-to-back
-     uncertain attempts under one id leave it unclear which snapshot
-     landed. */
+     was minted (review 6136246335 fix 2, frozen by 6138270326 fix
+     1): the state whose ops the POST carried. When the server doc's
+     ring holds the id, the flush landed — and the doc may also hold
+     writes other browsers made after mine, so a flushed adopt (keep
+     local as-is) would silently revert them. Instead adoptPartyDoc
+     merges against this snapshot: mergeParty(snapshot, serverDoc,
+     local) keeps edits made since the POST and adopts the other
+     writers' changes. Frozen when the id is minted — refreshing it
+     on every attempt was itself a lost update (review 6138270326
+     fix 1): the retry's snapshot was the post-edit state, so the
+     ring-landed merge saw no local diff and the meanwhile edit
+     vanished. It moves exactly once per rebase: adoptPartyDoc
+     refreshes it to the post-adopt local state whenever the id
+     survives an adopt, because that adopt already folded the pending
+     ops into local against the new baseline — without the move, the
+     next merge would apply my delta a second time. Cleared with
+     the id. */
   var partyFlushSnapshot = null;
   /* The party as loaded from localStorage, before any edit this
      session: the baseline a first adopt merges against when this
@@ -330,6 +348,18 @@
         showToast('Character removed', '—', droppedNames.join(', ') + ' was deleted on another browser, so it is gone here too.', '');
       }
     }
+    /* Monotonic adopt (review 6138270326 fix 2): a doc older than
+       the one already adopted must not move partyAdopted backwards.
+       A delayed 200 can arrive after a poll already adopted a newer
+       doc, and adopting the older doc would rebase the local delta
+       onto a server HP that already includes another writer's, then
+       double-apply it (adopted regresses to rev 2, local 32 diffed
+       against 37 gives adjustHp -5, which 409s, rebases and lands
+       at 27). The rejected handling above still runs: a stale
+       response's rejected upserts are still dropped locally. Equal
+       revs are not stale (the redundant re-adopt case), and the
+       first adopt has no adopted rev to regress from. */
+    if (partyAdopted && j.serverRev !== undefined && +j.serverRev < partyServerRev) return;
     var ringLanded = false;
     if (!partyAdopted && !partyPending) {
       /* Fresh load, no edits this session: server wins wholesale. */
@@ -417,7 +447,7 @@
        snapshot goes with the id: it describes the flush the id
        belonged to, and a stale snapshot would merge a later adopt
        against the wrong baseline. */
-    if (!partyPending) { partyFlushWriteId = null; partyFlushSnapshot = null; }
+    if (!partyPending) { partyFlushWriteId = null; partyFlushOps = null; partyFlushSnapshot = null; }
     if (ringLanded) {
       /* The landed flush's id is spent even when edits made since
          the POST are still pending: the ops it carried are on the
@@ -427,8 +457,28 @@
          retry) just confirmed is reflected in the status when
          nothing is left pending. */
       partyFlushWriteId = null;
+      partyFlushOps = null;
       partyFlushSnapshot = null;
       if (!partyPending) { noteSaved(); setStatus('Saved to cloud • ' + timeNow()); }
+    }
+    /* Rebase the snapshot (review 6138270326 fix 1, refinement):
+       when the flush id SURVIVES this adopt, the adopt just rebased
+       local onto the server doc — the pending ops are already folded
+       into local against the new baseline, so the snapshot must move
+       to the post-adopt local state. Otherwise the next merge would
+       measure local against the mint-time snapshot and apply my
+       delta a second time: a genuine-409 retry (B deals 5, 409s,
+       adopts 37, retries -5, and the 200 merges -7 against the
+       mint-time 39 onto 32, landing 25) and a poll adopt while the
+       POST was in flight both double-counted. The freeze still holds
+       where it matters: no adopt happens between a lost response and
+       its retry, so a ring-hit retry still merges against the
+       mint-time snapshot and the meanwhile edit survives. A
+       ring-landed adopt clears the id above, so it never refreshes;
+       the op list stays frozen throughout — only the merge baseline
+       moves, and only on a rebase. */
+    if (partyFlushWriteId) {
+      partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
     }
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as
@@ -492,6 +542,7 @@
     if (!d.ops.length) {
       partyPending = false;
       partyFlushWriteId = null;
+      partyFlushOps = null;
       partyFlushSnapshot = null;
       setStatus('Saved to cloud • ' + timeNow());
       setExplainer();
@@ -502,12 +553,25 @@
     setStatus('Saving to cloud…');
     /* One id per flush, kept across retries: a lost response
        re-POSTs the same id, so the server recognises the retry as
-       the same flush (ring hit) instead of a new write. Snapshot
-       the state this POST carries (review 6136246335 fix 2): the
-       ring-landed adopt merges against it. */
-    if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
-    partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
-    return postJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId }).then(function (res) {
+       the same flush (ring hit) instead of a new write. The op list
+       and snapshot are FROZEN when the id is minted (review
+       6138270326 fix 1): a retry re-sends that exact body — it must
+       not recompute the diff or refresh the snapshot, or edits made
+       since the POST fold into the same id, the server ring-hits
+       it, and the snapshot merge discards them. A genuine-409 retry
+       is the same logical flush too: it re-sends the frozen ops
+       against the fresh baseRev the adopt just set. */
+    if (!partyFlushWriteId) {
+      partyFlushWriteId = newWriteId();
+      partyFlushOps = d.ops;
+      partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
+    } else if (!partyFlushOps) {
+      /* Defensive: an id with no frozen ops (no mint site leaves
+         one behind). Freeze the current diff rather than re-sending
+         a recomputed body on every retry. */
+      partyFlushOps = d.ops;
+    }
+    return postJson('/api/party', { baseRev: partyServerRev, ops: partyFlushOps, writeId: partyFlushWriteId }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
       /* A 409 whose document ring contains this flush's write id
@@ -539,6 +603,7 @@
            already includes it. */
         adoptPartyDoc(j, j.rejected, { flushed: true });
         partyFlushWriteId = null;
+        partyFlushOps = null;
         partyFlushSnapshot = null;
         noteSaved();
         if (partyPending) {
@@ -699,13 +764,19 @@
     if (!d.ops.length) return false;
     /* The beacon carries the same per-flush id: if it lands, a later
        flush of the same still-pending ops reuses the id and the
-       server ring-hits instead of applying them twice. Snapshot
-       the state it carries, as at POST time: a poll that arrives
-       while the page stays alive can ring-land on this id before
-       any retry POSTs. */
-    if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
-    partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
-    return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId });
+       server ring-hits instead of applying them twice. The op list
+       and snapshot are frozen with the id (review 6138270326 fix
+       1): a visibilitychange beacon fired while a POST is in flight
+       must re-send that exact body, not refresh the snapshot — the
+       refresh was the same lost update as the retry path. */
+    if (!partyFlushWriteId) {
+      partyFlushWriteId = newWriteId();
+      partyFlushOps = d.ops;
+      partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
+    } else if (!partyFlushOps) {
+      partyFlushOps = d.ops;
+    }
+    return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: partyFlushOps, writeId: partyFlushWriteId });
   }
   registerSyncStore({
     name: 'party', initDone: function () { return partyInitDone; }, init: partyInit,

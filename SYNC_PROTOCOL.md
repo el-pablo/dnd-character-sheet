@@ -450,8 +450,8 @@ the response path was (a 200, a 409, or a poll that arrived while
 the response was in flight, including a beacon that landed while
 the page stayed alive). The adopt then merges against the
 POST-time snapshot (`state.characters` + ruleset as sent, kept
-with the id and refreshed on every POST/beacon attempt) instead of
-the old baseline: `mergeParty(snapshot, serverDoc, local)` keeps
+with the id and FROZEN when the id is minted — see below) instead
+of the old baseline: `mergeParty(snapshot, serverDoc, local)` keeps
 edits made since the POST and adopts the other writers' changes.
 When the response document IS this flush's result
 (`j.writeId === partyFlushWriteId`) the merge reduces to the
@@ -462,13 +462,11 @@ those are new ops and must go under a FRESH id — reusing the
 landed one would ring-hit and answer 200 without applying them.
 The adopt also confirms the save in the status when nothing is
 left pending (before this, a poll-confirmed flush left the status
-stuck on "Not saved to cloud — retrying"). Residual, accepted:
-two back-to-back uncertain attempts under one id leave it unclear
-which snapshot landed. Combat, map and rolls are NOT changed
-here: their ops are absolute or uid-deduped, so a poll cannot
-double-apply them — and on this branch their flushes are still
-diff-based, so the ring-hit revert shape exists for them in
-principle; PR #3's recorded intents remove the re-diff there, so
+stuck on "Not saved to cloud — retrying"). Combat, map and rolls
+are NOT changed here: their ops are absolute or uid-deduped, so a
+poll cannot double-apply them — and on this branch their flushes
+are still diff-based, so the ring-hit revert shape exists for them
+in principle; PR #3's recorded intents remove the re-diff there, so
 it is recorded as a residual rather than fixed twice. Pinned by
 suite cases `sync-field-writeid-poll-double-apply` (fails on the
 old code as server 30, rev 3, 3 POSTs) and
@@ -538,6 +536,51 @@ could never run; a missing file now takes the create-only put.
 If `versions.json` does not exist, GET /api/versions derives the
 revs from the four documents directly and best-effort writes the
 file for next time (create-only put).
+
+Frozen attempt, and monotonic adopt (1 Dec 2026, review 6138270326
+fixes 1+2) — two holes the ring check itself left open. First,
+refreshing the POST-time snapshot on every attempt was a
+single-browser lost update: a flush lands, its response is lost,
+the player edits (local 34), and the debounced flush or the 2s
+retry re-POSTs the same id with a recomputed op list (adjustHp -10)
+and a refreshed snapshot (34); the server ring-hits the id (the -7
+already landed) and answers duplicate 200 with the doc at 37, and
+the ring-landed merge against the refreshed snapshot sees no local
+diff — the -3 is gone with "Saved to cloud". The fix freezes the
+attempt under the id: the op list and snapshot are stored when the
+id is minted, and retries and the beacon re-send that exact body.
+Edits made in the meantime wait until the id resolves, then go
+under a fresh id. The snapshot moves exactly once per rebase, and
+only there: when an adopt keeps the flush id alive, the adopt has
+already folded the pending ops into local against the new baseline,
+so `adoptPartyDoc` refreshes the snapshot to the post-adopt local
+state — without that move the next merge would apply my delta a
+second time (a genuine-409 retry, or a poll adopt while the POST was
+in flight, both double-counted: the suite's monotonic-adopt case
+first caught it as server 25, rev 4, 4 POSTs). A ring-landed adopt
+spends the id, so it never refreshes — and no adopt happens between
+a lost response and its retry, so the freeze still holds where it
+matters. (The server rejects an upsert for a tombstoned id, so a
+frozen op can never resurrect a character another browser deleted
+while the attempt was uncertain.) Pinned by suite case
+`sync-field-writeid-frozen-attempt` (fails on the old code as
+server 37, A 37, where 34 is expected). Second, a poll
+that adopts a newer doc before the delayed 200 arrives
+double-applies the other writer's delta: A's POST lands at rev 2
+but its response is slow, B lands at rev 3 (32), A's poll adopts
+rev 3 correctly, then A's own 200 arrives carrying the rev 2 doc
+(37) — with the id already spent it takes the flushed/alreadyMine
+path, partyAdopted regresses to rev 2, local 32 diffed against 37
+gives adjustHp -5, that 409s, rebases and lands at 27. The fix
+makes the adopt monotonic: a doc whose serverRev is below the
+adopted one is ignored (its `rejected` handling still runs), on
+POST responses and polls alike — a slow poll GET overtaking a newer
+adopt is covered the same way. Pinned by suite case
+`sync-field-writeid-monotonic-adopt` (fails on the old code as
+server 27, rev 4, 5 POSTs). The duplicate branch's `writeVersions`
+call is pinned by an API-level assertion in
+`tests/party-api-test.js` (versions rewound one rev behind, brought
+current by the duplicate retry).
 
 ## 6. Shared dice log
 

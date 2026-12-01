@@ -2827,6 +2827,118 @@ async function syncFieldWriteidRollsMidflight(ctx) {
   };
 }
 
+// Review 6138270326 fix 1 — an edit made between a lost attempt and
+// its retry must NOT be silently lost. A deals 7 (44 -> 37); the
+// flush lands but its response is lost. A then deals 3 more (local
+// 34): the debounced flush (or the 2s retry) re-POSTs id X. On the
+// old code the retry recomputes the diff (adjustHp -10) and
+// refreshes the snapshot to S2 (34); the server ring-hits X (the -7
+// already landed) and answers duplicate 200 with the doc at 37, and
+// the ring-landed merge against S2 sees no local diff — server ends
+// at 37, A at 37, the -3 gone with "Saved to cloud". The fix freezes
+// the op list and snapshot when the id is minted: the retry re-sends
+// [-7] against S1 (37), the merge keeps the -3, and the chained
+// flush lands it under a fresh id — server ends at 34 (rev 3,
+// 3 POSTs). The poller is stopped so no background tick moves
+// anything under the assertions.
+async function syncFieldWriteidFrozenAttempt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // The meanwhile edit: local 34, still inside the lost attempt's
+  // retry window. Its debounced flush is the retry.
+  syncDmDamage(a, 'Test Fighter', 3);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 34 ? true : null;
+    }, 10000, 'server to hold the meanwhile edit at 34');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6138270326 fix 2 — a poll that adopts a newer doc before my
+// own delayed 200 must NOT double-apply the other writer's delta. A
+// deals 7; the POST lands at rev 2 but its response is delayed 4s.
+// B deals 5 and lands at rev 3 (32). A's combat poll fetches rev 3
+// and ring-lands correctly (A goes to 32, id cleared). A's own 200
+// then arrives carrying the rev 2 doc (37). On the old code the id
+// is gone, so it takes the flushed/alreadyMine path: partyAdopted
+// regresses to rev 2, local 32 diffed against 37 gives adjustHp -5,
+// that 409s, rebases and lands — server ends at 27 (rev 4, 5 POSTs),
+// B's damage applied twice. The fix makes the adopt monotonic: a
+// doc older than the adopted rev is ignored (rejected handling
+// aside), so the delayed 200 changes nothing — server stays at 32
+// (rev 3, 3 POSTs). The poller is stopped and the tick is driven by
+// hand so the timing is deterministic.
+async function syncFieldWriteidMonotonicAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so A's poll fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE the damage: A's POST applies at once but
+  // its response resolves 4s later.
+  fc.delayNextResponse('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's delayed flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B deals 5 while A's response is still in flight: B's flush 409s
+  // on the moved rev, rebases and retries onto 32.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 10000, "B's rebased write to land at rev 3");
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick: A adopts the rev 3 doc before its own delayed
+  // 200 arrives.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the poll adopt');
+  // Wait out the 4s response delay (from A's POST) plus the old
+  // code's chained re-flush, so the actuals settle either way.
+  await sleep(5000);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
 // Review 6131907752 minor (c) — newCharacter() keys must be a subset
 // of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
 // field the sheet carries but the sync whitelist omits cannot
@@ -2880,6 +2992,8 @@ var SYNC_SCENARIOS = {
   'sync-field-writeid-poll-double-apply': syncFieldWriteidPollDoubleApply,
   'sync-field-writeid-ring-hit-keeps-other-writer': syncFieldWriteidRingHitKeepsOtherWriter,
   'sync-field-writeid-rolls-midflight': syncFieldWriteidRollsMidflight,
+  'sync-field-writeid-frozen-attempt': syncFieldWriteidFrozenAttempt,
+  'sync-field-writeid-monotonic-adopt': syncFieldWriteidMonotonicAdopt,
   'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 

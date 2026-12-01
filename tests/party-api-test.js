@@ -407,6 +407,24 @@ async function main() {
   assert.strictEqual(ft.hp.current, 37, 'the -7 applied exactly once (44 - 7), not twice');
   assert.strictEqual(doc.serverRev, 2, 'no second rev bump for the duplicate');
 
+  // (a2) The duplicate branch calls writeVersions (review 6138270326
+  // minor): a versions doc left one rev behind by a landed attempt
+  // that died before its versions write is brought current by the
+  // duplicate retry — not left stale until the next write. Rewind
+  // versions.json to rev 1 by hand, then re-send the duplicate.
+  var versionsRec = store.get('versions.json');
+  assert.ok(versionsRec, 'the first flush must have written versions.json');
+  var versionsDoc = JSON.parse(versionsRec.body);
+  assert.strictEqual(versionsDoc.party.rev, 2, 'versions must say party rev 2 after the first flush');
+  versionsDoc.party = { rev: 1, writeId: 'w-seed' };
+  store.set('versions.json', { body: JSON.stringify(versionsDoc), etag: nextEtag() });
+  r = await postWithId(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }], 'w-dup-1');
+  assert.strictEqual(r.status, 200, 'duplicate-id retry must be 200');
+  assert.strictEqual(r.json.duplicate, true, 'retry is reported as a duplicate');
+  versionsDoc = JSON.parse(store.get('versions.json').body);
+  assert.strictEqual(versionsDoc.party.rev, 2, 'the duplicate branch must bring versions current (was rewound to 1)');
+  assert.strictEqual(versionsDoc.party.writeId, 'w-dup-1', 'versions carries the landed write id');
+
   // (b) A genuine loser — a different write id against a doc another
   // writer has moved — still 409s. The ring must not over-match:
   // this guards the duplicate branch above. (It passes on the old

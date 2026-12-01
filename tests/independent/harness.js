@@ -772,6 +772,13 @@ function createFakeCloud() {
        as normal, then its response is LOST (the promise rejects) —
        the client's retry must re-POST the same write id and the
        server must ring-hit it (review 6134129556 fix 1).
+     - delayNextResponse(name, ms): the next POST is applied exactly
+       as normal, then its response is RESOLVED after ms — the
+       write lands at once but the browser does not learn it for
+       ms, so a poll in the meantime can adopt a newer doc first
+       (review 6138270326 fix 2). Unlike delayNextPost, the
+       application is not deferred: the baseRev race is already
+       decided when the POST lands.
      - forceConflictNextPost(name): the next POST is applied exactly
        as normal, then answered 409 with the live doc — the client's
        409 handler must see its own write id in the doc's ring and
@@ -780,11 +787,13 @@ function createFakeCloud() {
   var getDelays = {};
   var failPosts = {};
   var loseNextResponses = {};
+  var delayNextResponses = {};
   var forceNextConflicts = {};
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function loseNextPostResponse(name) { loseNextResponses[name] = true; }
+  function delayNextResponse(name, ms) { delayNextResponses[name] = ms; }
   function forceConflictNextPost(name) { forceNextConflicts[name] = true; }
   function emptyFor(name) {
     if (name === 'party') return emptyPartyPayload();
@@ -1191,6 +1200,15 @@ function createFakeCloud() {
           processPost();
           return conflictResp();
         }
+        /* Delayed response (review 6138270326 fix 2): the POST is
+           applied NOW, but the response resolves after the delay —
+           so a poll in the meantime can adopt a newer doc first. */
+        if (delayNextResponses[name]) {
+          var rd = delayNextResponses[name];
+          delete delayNextResponses[name];
+          var resp = processPost();
+          return new Promise(function (resolve) { setTimeout(function () { resolve(resp); }, rd); });
+        }
         if (pd) {
           return new Promise(function (resolve) {
             setTimeout(function () { resolve(processPost()); }, pd);
@@ -1207,7 +1225,7 @@ function createFakeCloud() {
       text: function () { return Promise.resolve(''); },
     });
   }
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, forceConflictNextPost: forceConflictNextPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };
