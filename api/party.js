@@ -287,7 +287,7 @@ module.exports = async (req, res) => {
         return ops.conflictDoc(res, result.doc, 'conflict');
       }
       if (result.status === 'bad') {
-        return res.status(400).json({ error: result.error, detail: result.detail });
+        return res.status(400).json({ error: result.error, detail: result.detail, failedOpIndex: result.failedOpIndex });
       }
       var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {

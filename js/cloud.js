@@ -363,12 +363,16 @@
            deleteCharacter intent is pending for that id (roadmap
            item 2): a character disappearing from local state any
            other way must never delete on the server, and the merge
-           restores it instead. */
+           restores it instead. The merge also takes the pending
+           intents themselves, so a field a pending intent touches
+           is preserved from local even when its value nets back
+           to the baseline (A->B->A) — the diff alone would lose
+           it to the server's intermediate value (seed 4243). */
         var pendingDeletes = {};
         if (typeof partyIntents !== 'undefined') {
           partyIntents.forEach(function (op) { if (op.op === 'deleteCharacter' && op.id) pendingDeletes[op.id] = true; });
         }
-        state.characters = mergeParty(baseline, serverDoc, state.characters, pendingDeletes);
+        state.characters = mergeParty(baseline, serverDoc, state.characters, pendingDeletes, (typeof partyIntents !== 'undefined') ? partyIntents : undefined);
         /* Bootstrap (roadmap item 2): the first adopt of a session
            that already made edits merges instead of adopting
            wholesale, so a local-only character (e.g. from a stale
@@ -446,6 +450,19 @@
             var seen = false;
             clone.diceLog.forEach(function (e) { if (e && e.uid === op.entry.uid) seen = true; });
             if (!seen) clone.diceLog.unshift(syncClone(op.entry));
+          } else if (op.op === 'upsertCharacter' && op.character && op.character.id === lc.id) {
+            /* A later queued upsert (a replace, or a second add of
+               the same id) is a whole-character set: it supersedes
+               the refreshed clone, which was built from the
+               adopted doc before this op was recorded. Later
+               intents in the queue fold onto it in turn, in
+               order. */
+            clone = syncClone(op.character);
+          } else if (op.op === 'clearDiceLog' && op.id === lc.id) {
+            /* A later queued clear drops the whole log — including
+               entries the adopted doc gained since the add landed.
+               A later appendRoll folds back on top, in order. */
+            clone.diceLog = [];
           }
         });
         return clone;
@@ -614,12 +631,30 @@
         /* A malformed batch: the server rejected it wholesale
            (e.g. "party is full", or an op that slipped past
            record-time validation). The outcome is known — it did
-           NOT land — so clear the unconfirmed set, but do NOT
-           schedule a retry: the same batch would 400 again
-           forever. Surface it instead; the ops stay queued, so a
-           later user edit re-attempts the flush (e.g. after the
-           user frees a roster slot). */
+           NOT land — so clear the unconfirmed set. When the
+           server names the failing op (failedOpIndex, an index
+           into the sent batch), drop exactly that op and re-flush
+           the rest instead of stopping the store: the rejected op
+           is the only thing wrong with the batch, and leaving it
+           at the head of the queue would block every later edit.
+           The drop is by identity on the sent batch — the queue
+           may have grown while the POST was in flight, so a
+           queue position would be stale. Without a valid index
+           the old behaviour stands: surface it, do NOT schedule
+           a retry (the same batch would 400 again forever), and
+           the ops stay queued for a later user edit. */
         if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
+        var badIdx = (j && typeof j.failedOpIndex === 'number') ? j.failedOpIndex : -1;
+        if (badIdx >= 0 && badIdx < sent.length) {
+          var badPartyOp = sent[badIdx];
+          if (typeof partyIntents !== 'undefined') {
+            partyIntents = partyIntents.filter(function (op) { return op !== badPartyOp; });
+          }
+          try { console.warn('[sync] dropped rejected party op ' + (badPartyOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
+          try { showToast('Change dropped', '—', 'The cloud rejected one change' + (j.detail ? ' (' + j.detail + ')' : '') + ' — it was dropped so the rest could save.', ''); } catch (e) {}
+          partyConflictAttempts = 0;
+          return flushPartyOps(true);
+        }
         setStatus('Sync error — the server rejected the change' + (j && j.error ? ' (' + j.error + ')' : ''));
         try { showToast('Sync error', '—', 'The cloud rejected the last change' + (j && j.detail ? ': ' + j.detail : '') + '. Nothing was saved.', ''); } catch (e) {}
         return false;
@@ -1075,9 +1110,24 @@
       if (res.status === 400) {
         /* A malformed batch (see flushPartyOps): the outcome is
            known — it did NOT land — so clear the unconfirmed
-           set, but do NOT schedule a retry. Surface it instead;
-           the ops stay queued for a later user edit. */
+           set. When the server names the failing op
+           (failedOpIndex, an index into the sent batch), drop
+           exactly that op by identity and re-flush the rest
+           instead of stopping the store; without a valid index
+           the old behaviour stands: surface it, do NOT schedule
+           a retry, and the ops stay queued for a later edit. */
         if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
+        var badCombatIdx = (j && typeof j.failedOpIndex === 'number') ? j.failedOpIndex : -1;
+        if (badCombatIdx >= 0 && badCombatIdx < sent.length) {
+          var badCombatOp = sent[badCombatIdx];
+          if (typeof combatIntents !== 'undefined') {
+            combatIntents = combatIntents.filter(function (op) { return op !== badCombatOp; });
+          }
+          try { console.warn('[sync] dropped rejected combat op ' + (badCombatOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
+          try { showToast('Combat change dropped', '—', 'The cloud rejected one combat change' + (j.detail ? ' (' + j.detail + ')' : '') + ' — it was dropped so the rest could save.', ''); } catch (e) {}
+          combatConflictAttempts = 0;
+          return flushCombatOps(true);
+        }
         setCombatStatus('Combat sync error — the server rejected the change' + (j && j.error ? ' (' + j.error + ')' : ''));
         try { showToast('Combat sync error', '—', 'The cloud rejected the last combat change' + (j && j.detail ? ': ' + j.detail : '') + '. Nothing was saved.', ''); } catch (e) {}
         return false;

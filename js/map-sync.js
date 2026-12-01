@@ -396,9 +396,24 @@ function flushMapOps(chained) {
     if (res.status === 400) {
       /* A malformed batch (see js/cloud.js flushPartyOps): the
          outcome is known — it did NOT land — so clear the
-         unconfirmed set, but do NOT schedule a retry. Surface it
-         instead; the ops stay queued for a later user edit. */
+         unconfirmed set. When the server names the failing op
+         (failedOpIndex, an index into the sent batch), drop
+         exactly that op by identity and re-flush the rest
+         instead of stopping the store; without a valid index
+         the old behaviour stands: surface it, do NOT schedule
+         a retry, and the ops stay queued for a later edit. */
       if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
+      var badMapIdx = (j && typeof j.failedOpIndex === 'number') ? j.failedOpIndex : -1;
+      if (badMapIdx >= 0 && badMapIdx < sent.length) {
+        var badMapOp = sent[badMapIdx];
+        if (typeof mapIntents !== 'undefined') {
+          mapIntents = mapIntents.filter(function (op) { return op !== badMapOp; });
+        }
+        try { console.warn('[sync] dropped rejected map op ' + (badMapOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
+        try { showToast("Map change dropped", "—", "The cloud rejected one map change" + (j.detail ? " (" + j.detail + ")" : "") + " — it was dropped so the rest could save.", ""); } catch (e) {}
+        mapConflictAttempts = 0;
+        return flushMapOps(true);
+      }
       setMapStatus("Map sync error — the server rejected the change" + (j && j.error ? " (" + j.error + ")" : ""));
       try { showToast("Map sync error", "—", "The cloud rejected the last map change" + (j && j.detail ? ": " + j.detail : "") + ". Nothing was saved.", ""); } catch (e) {}
       return false;

@@ -1100,7 +1100,14 @@ function adoptMerge(b, store, oldAdopted, newAdopted) {
     });
     var merged = b.model === 'old'
       ? oldMergeParty(oldAdopted, newAdopted, b.local.party.characters)
-      : F.mergeParty(oldAdopted, newAdopted, b.local.party.characters, b.model === 'current' ? pendingDeletes : undefined);
+      : F.mergeParty(oldAdopted, newAdopted, b.local.party.characters, b.model === 'current' ? pendingDeletes : undefined,
+        /* Current model: the merge takes the REAL pending queue
+           (op-shaped, like mergeCombat / mergeMap above), so a
+           field a pending intent touches is preserved from local
+           even when its value nets back to the baseline (A->B->A,
+           seed 4243). The diff/old models keep their diff-derived
+           behaviour (no extra param). */
+        b.model === 'current' && b.ic ? b.ic.partyIntents.slice(0) : undefined);
     if (b.model === 'current') checkPartyMerge(b, oldAdopted, newAdopted, localBefore, merged, b.run);
     b.local.party.characters = merged;
     // Ruleset: adopt the server's unless this session changed it.
@@ -1243,7 +1250,12 @@ function flushBrowser(b, store) {
         var coveredIntents = produced.coveredIntents || b.intents[store].slice(prevCovered, produced.coveredCount);
         run.acceptSeq++;
         coveredIntents.forEach(function (it) { it.acceptSeq = run.acceptSeq; });
-        run.flushLog.push({ store: store, browser: b.id, acceptSeq: run.acceptSeq, accepted: outcome.accepted, coveredIntents: coveredIntents });
+        /* The response rev is this commit's rev — the landing order
+           within the store (each commit bumps it by one). checkReplay
+           sorts by it: a delayed 200 can be recorded after another
+           browser's write lands, so response-arrival order is not
+           application order (seeds 4242, 6). */
+        run.flushLog.push({ store: store, browser: b.id, acceptSeq: run.acceptSeq, rev: (j && typeof j.serverRev === 'number') ? j.serverRev : null, accepted: outcome.accepted, coveredIntents: coveredIntents });
         handleRejections(b, store, outcome, run);
         runHpCheck(b, store, attempt, outcome, run);
         b.adopted[store] = stripResponse(clone(j));
@@ -1270,13 +1282,18 @@ function flushBrowser(b, store) {
         run.stats.conflicts409++;
         if (conflicts > 3) return { status: 'conflict' };
         /* The sent ops did NOT land (outcome known). Adopt FIRST,
-           then resolve the unconfirmed set — the order the client
-           uses since the 409 adopt-first fix (PR #3 round 2): the
-           adopt's prune must see the sent ops as still
-           unconfirmed. (This branch never prunes and adoptMerge
-           does not touch the unconfirmed set, so the swap is
-           behaviourally neutral today; the order is kept so the
-           fuzzer stays faithful to the client.) */
+           then resolve the unconfirmed set. NOTE the order differs
+           from the client (js/cloud.js flushPartyOps): the client
+           resolves the ops THIS post marked unconfirmed for the
+           first time BEFORE the adopt, so the adopt's prune never
+           considers them, then adopts and resolves the rest. The
+           fuzzer adopts first and resolves after — which is
+           neutral HERE because this branch never prunes (pruning
+           happens in pollBrowser) and the merge reads the QUEUE,
+           which neither step drains (the drain runs only on a
+           200). The adopt-first order is kept so the sent intents
+           are still queued — and still counted as touched — when
+           the merge runs. */
         var oldAdopted = b.adopted[store];
         b.adopted[store] = stripResponse(clone(j));
         if (store === 'combat') b.fightMode = !!b.adopted[store].fightMode;
@@ -1375,7 +1392,13 @@ function checkConvergence(browsers, fc, F, run) {
 function checkFieldLedger(fc, F, run) {
   var FIELDS = F.PARTY_UPDATE_FIELDS.filter(function (f) { return f !== 'hp' && f !== 'diceLog'; });
   var intentValue = {}, opValue = {};
-  run.flushLog.forEach(function (fl) {
+  /* Last-write-wins is by LANDING order, not response-arrival
+     order (see checkReplay): a delayed 200 can be recorded after
+     another browser's write lands, so the acceptance order can put
+     two writes to the same field the wrong way round. The response
+     rev is the landing order within the store. */
+  var ordered = run.flushLog.slice().sort(function (a, b) { return (a.rev || 0) - (b.rev || 0); });
+  ordered.forEach(function (fl) {
     if (fl.store !== 'party') return;
     fl.coveredIntents.forEach(function (it) {
       if (it.kind === 'field') {
@@ -1400,7 +1423,7 @@ function checkFieldLedger(fc, F, run) {
   });
   // Ruleset: last accepted setRuleset vs final, and vs last intent.
   var lastSetRuleset = null, lastRulesetIntent = null;
-  run.flushLog.forEach(function (fl) {
+  ordered.forEach(function (fl) {
     if (fl.store !== 'party') return;
     fl.coveredIntents.forEach(function (it) { if (it.kind === 'ruleset') lastRulesetIntent = it.value; });
     fl.accepted.forEach(function (op) { if (op.op === 'setRuleset') lastSetRuleset = op.ruleset; });
@@ -1429,7 +1452,12 @@ function checkFieldLedger(fc, F, run) {
    strict order check (they are counted, not asserted). */
 function checkLogLedger(fc, run) {
   var coveredByChar = {};
-  run.flushLog.forEach(function (fl) {
+  /* The expected log order is the LANDING order (each appendRoll
+     unshifts, so the last-landed is newest-first), not the
+     response-arrival order — see checkReplay (seed 17: two rolls
+     land in the opposite order to their 200s). */
+  var ordered = run.flushLog.slice().sort(function (a, b) { return (a.rev || 0) - (b.rev || 0); });
+  ordered.forEach(function (fl) {
     if (fl.store !== 'party') return;
     fl.coveredIntents.forEach(function (it) {
       if (it.kind !== 'log') return;
@@ -1469,8 +1497,21 @@ async function checkReplay(fc, run) {
   fc2.store.party = initialParty();
   fc2.store.combat = initialCombat();
   fc2.store.map = initialMap();
-  for (var i = 0; i < run.flushLog.length; i++) {
-    var fl = run.flushLog[i];
+  /* Replay in LANDING order, not response-arrival order: a POST
+     lands at once but its 200 can be delayed (the response race),
+     so another browser's write can land — and be recorded — first.
+     The two orders differ, and order-sensitive ops (a heal capped
+     at max HP, a token's insertion order) then replay to a
+     different state than the server holds (seeds 4242, 6). The
+     response rev IS the landing order within a store (each commit
+     bumps it by one), so a stable sort by rev replays each store's
+     ops in the order the server applied them; cross-store
+     interleaving is irrelevant (each POST targets one store with
+     that store's own baseRev). The op SET is unchanged — the
+     server applied every accepted op exactly once. */
+  var ordered = run.flushLog.slice().sort(function (a, b) { return (a.rev || 0) - (b.rev || 0); });
+  for (var i = 0; i < ordered.length; i++) {
+    var fl = ordered[i];
     for (var j = 0; j < fl.accepted.length; j++) {
       var op = fl.accepted[j];
       var baseRev = fc2.store[fl.store].serverRev || 0;

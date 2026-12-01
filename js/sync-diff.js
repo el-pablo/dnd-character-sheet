@@ -187,7 +187,7 @@ function diffParty(adopted, localChars, localRuleset) {
    HP; a whole-hp set wins; my new dice-log entries go on top of the
    server's log; every other field I changed wins, everything else is
    the server's. */
-function mergePartyChar(a, s, l) {
+function mergePartyChar(a, s, l, touchedFields) {
   var merged = syncClone(s);
   var d = partyCharFieldDiff(a, l);
   if (d.hpOp) {
@@ -236,6 +236,28 @@ function mergePartyChar(a, s, l) {
     if (f === 'hp') return; /* handled above */
     merged[f] = syncClone(d.fields[f]);
   });
+  /* Intent-aware (roadmap item 2): a field with a pending intent is
+     touched even when the local value nets back to the baseline
+     (A->B->A) — the diff above is empty for it, but the intent
+     still stands and the local value is its net effect. Without
+     this the merge takes the server's intermediate value and the
+     flushed intent's effect is lost from the local copy: seed 4243
+     (inspiration toggled on then off before a 409) ends with the
+     local inspiration true while the server holds false, an empty
+     queue, and no way back. mergeCombat / mergeMap already read
+     the pending intents this way; mergeParty is the last one to
+     catch up. hp / deathSaves / diceLog are excluded: hp has its
+     own rebase above and post-flush reconcile, deathSaves is
+     entangled with the hpOp death-save-clear mirror, and diceLog
+     has its own uid-based merge below. */
+  if (touchedFields) {
+    Object.keys(touchedFields).forEach(function (f) {
+      if (f === 'hp' || f === 'deathSaves' || f === 'diceLog') return;
+      if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) return;
+      if (f in d.fields) return; /* already kept above */
+      if (l[f] !== undefined) merged[f] = syncClone(l[f]);
+    });
+  }
   /* Write the merged content into the live local object, preserving
      its identity (the open sheet is bound to it). */
   Object.keys(merged).forEach(function (k) { l[k] = merged[k]; });
@@ -244,14 +266,39 @@ function mergePartyChar(a, s, l) {
 
 /* Merge a newer server party doc into local characters. Returns the
    new local character list (the caller assigns it to state.characters
-   and saves locally). */
-function mergeParty(adopted, server, localChars, pendingDeletes) {
+   and saves locally). pendingIntents (optional, roadmap item 2) is
+   the still-queued intent list: a field it touches is preserved
+   from local even when the local value nets back to the baseline,
+   the way mergeCombat / mergeMap already do — see mergePartyChar.
+   Without it (the diff model) the merge keeps its diff-derived
+   behaviour. */
+function mergeParty(adopted, server, localChars, pendingDeletes, pendingIntents) {
   var aChars = syncById(adopted && adopted.characters);
   var sChars = syncById(server && server.characters);
   var lChars = syncById(localChars);
   var tomb = (server && server.deletedCharacters) || [];
   var out = [];
   var seen = {};
+  /* Which (character, field) pairs this session touched, read from
+     the pending intents — not from a diff, which is empty for a
+     net-zero A->B->A edit. updateCharacter touches its fields; an
+     upsertCharacter touches the whole character it carries. */
+  var touchedFieldsById = {};
+  if (pendingIntents) {
+    pendingIntents.forEach(function (op) {
+      if (!op || typeof op !== 'object') return;
+      if (op.op === 'updateCharacter' && op.id && op.fields && typeof op.fields === 'object') {
+        Object.keys(op.fields).forEach(function (f) {
+          (touchedFieldsById[op.id] = touchedFieldsById[op.id] || {})[f] = true;
+        });
+      } else if (op.op === 'upsertCharacter' && op.character && op.character.id) {
+        Object.keys(op.character).forEach(function (f) {
+          if (f === 'id') return;
+          (touchedFieldsById[op.character.id] = touchedFieldsById[op.character.id] || {})[f] = true;
+        });
+      }
+    });
+  }
   /* Server characters first (server order is the shared order). */
   Object.keys(sChars).forEach(function (id) {
     seen[id] = true;
@@ -282,11 +329,17 @@ function mergeParty(adopted, server, localChars, pendingDeletes) {
       out.push(l);
       return;
     }
-    if (syncSame(a, l)) {
+    if (syncSame(a, l) && !touchedFieldsById[id]) {
       /* Untouched locally: adopt the server's value. Content-identical
          to local: keep the live local object for the same reason as
          before (sheet bindings). Only a genuine remote change
-         replaces the object — and then the caller re-binds the sheet. */
+         replaces the object — and then the caller re-binds the sheet.
+         The touched check matters: a local value that nets back to
+         the baseline (A->B->A) is identical to it, but a pending
+         intent still stands for that field — so such a character
+         must go through mergePartyChar below, which preserves the
+         touched field from local instead of adopting the server's
+         intermediate value (seed 4243). */
       if (syncSame(l, s)) { out.push(l); return; }
       out.push(syncClone(s));
       return;
@@ -296,7 +349,7 @@ function mergeParty(adopted, server, localChars, pendingDeletes) {
        silently drop the other browser's change: a DM's damage to a
        character the player also rolled on now survives, because the
        merge keeps the server's HP and the player's new log entry. */
-    mergePartyChar(a, s, l);
+    mergePartyChar(a, s, l, touchedFieldsById[id]);
     out.push(l);
   });
   /* Local-only characters the server has never seen (pending adds).

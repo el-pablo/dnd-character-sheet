@@ -150,6 +150,17 @@ function warlock(over) {
   return Object.assign(base, over || {});
 }
 
+/* N filler characters for a full roster: the fixture counts as one,
+   so fullRoster(49) + fighter() is a 50-character party at the
+   server cap — one more upsert 400s with 'party is full'. */
+function fullRoster(count) {
+  var out = [];
+  for (var i = 0; i < count; i++) {
+    out.push(fighter({ name: 'Roster Hero ' + (i + 1) }));
+  }
+  return out;
+}
+
 function freshL1(over) {
   var base = {
     name: 'Test Hero', level: 1, race: 'Human', className: 'Fighter',
@@ -1734,6 +1745,14 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-intent-409-refresh-keeps-later-edit' },
     expected: { syncState: { serverNotes: 'A typed this', aNotes: 'A typed this', serverHeroHp: 3, serverRev: 4, aQueue: 0 } } },
+  { id: 'sync-intent-400-drop-and-reflush', group: 'sync', name: '400 DROP AND REFLUSH (PR #3 fourth review): the roster is full at 50, so A\'s batch [notes edit (valid), add 51st character (upsert, invalid)] 400s with failedOpIndex 1. The fix drops only the upsert and re-flushes the notes edit, and a later edit still flows: the server ends with the notes, 50 characters, rev 4 (the refused character is deleted locally afterwards, tombstoning it), and an empty queue. FAILS on the old code (the queue stays blocked: the notes never land, rev stays 1, queue stays 2)',
+    fixture: fighter(), party: fullRoster(49), sync: true,
+    action: { type: 'sync-intent-400-drop-and-reflush' },
+    expected: { syncState: { serverNotes: 'After the drop', serverRoster: 50, serverRev: 4, aQueue: 0 } } },
+  { id: 'sync-intent-409-aba-field', group: 'sync', name: '409 A->B->A FIELD (PR #3 fourth review, fuzzer seed 4243): A sets the Warlock inspiration on and flushes (server true, rev 2). B, still on the old baseline, toggles inspiration on then off inside one debounce window, so the queue holds [on, off] and B\'s local value nets back to false. B\'s flush 409s and the merge must preserve the touched field from local — the server and B both end with inspiration false at rev 3, queue empty. FAILS on the old code (the merge takes the server\'s intermediate true, the retry lands false on the server, and B\'s local stays true with an empty queue)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-aba-field' },
+    expected: { syncState: { serverInspiration: false, bInspiration: false, aInspiration: false, serverRev: 3, bQueue: 0 } } },
   { id: 'sync-convergence-fuzz', group: 'sync', name: 'Convergence fuzz (roadmap item 1): three simulated browsers make random edits with random timings (150 steps each, seeds 20261130/7/99) — all must converge with no edit lost; the DM-damage-vs-roll mini-scenario must pass in the new model and lose the damage in the old whole-character model',
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-convergence-fuzz' },

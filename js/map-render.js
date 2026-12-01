@@ -282,11 +282,19 @@ function mapUseImageUrl(url) {
 }
 function mapSetImageUrl(url, width, height) {
   var oldKey = map.map.image && map.map.image.blobKey;
+  var img = { url: url, blobKey: null, width: width || 0, height: height || 0, bytes: 0, format: "" };
+  /* Intent: the new image is an explicit setImage. Record FIRST: a
+     URL the server would reject (e.g. one with a space) is dropped
+     at record time — do not set it locally either, or the sheet
+     would show an image the cloud never holds behind a "whole
+     party can see it now" toast. */
+  if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'setImage', image: img })) {
+    showToast("Image URL", "—", "That link isn't a usable image URL — check for spaces, and use a full https:// link.", "");
+    return;
+  }
   if (oldKey) mapDeleteImageBlob(oldKey);
-  map.map.image = { url: url, blobKey: null, width: width || 0, height: height || 0, bytes: 0, format: "" };
+  map.map.image = img;
   mapWorldSize = { w: width || 1200, h: height || 900 };
-  /* Intent: the new image is an explicit setImage. */
-  if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setImage', image: map.map.image });
   mapMutate();
   renderMap();
   showToast("Map image set", "—", "The whole party can see it now", "");

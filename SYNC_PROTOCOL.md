@@ -146,7 +146,17 @@ is rebased onto the server's HP (server HP + my delta), a whole-hp
 set wins, my new dice-log entries go on top of the server's log
 (deduped by uid, capped at 60; a clear keeps only entries the server
 gained since my baseline), every other field I changed wins, and
-everything else is the server's. A DM's damage and a player's roll
+everything else is the server's. "I changed" is read from the
+pending intents, not just from the local-vs-baseline diff: a field
+a pending intent touches is preserved from local even when its
+value nets back to the baseline (A→B→A — toggling inspiration on
+then off before a flush), because the diff alone would hand the
+field to the server's intermediate value and the flushed intent's
+effect would be lost from the local copy (fuzzer seed 4243).
+`mergeCombat` / `mergeMap` already read the pending intents this
+way. hp, deathSaves and diceLog are excluded from the touched
+rule: hp has its own rebase, deathSaves is entangled with the
+hp death-save-clear mirror, and diceLog has its own uid merge. A DM's damage and a player's roll
 on the same character, made from the same stale baseline, now both
 survive a 409 rebase — the regression the whole-character merge
 used to lose silently (30 Nov 2026, suite case
@@ -273,11 +283,18 @@ would re-send every landed intent (a re-sent upsert overwrites a
 concurrent edit another browser made in between; the same for a
 re-sent `updateCharacter` on the same field and a combat `addEntry`).
 The queue is kept for whatever the prune did not drop, and the
-retry is bounded at 3 attempts. A 400 is NOT retried: the flush
-resolves the unconfirmed set, surfaces the failure (status line +
-toast) and leaves the queue alone — the record-time checks make a
-malformed batch unreachable, and the remaining 400 (e.g. "party is
-full" on an upsert) must surface, not loop. `pending` is
+retry is bounded at 3 attempts. A 400 is NOT retried as a batch:
+the server names the failing op (`failedOpIndex`, an index into
+the sent batch — `lib/ops-store.js` commitOps returns it, and the
+api routes carry it in the 400 JSON), and the flush drops exactly
+that op from the queue BY IDENTITY and re-flushes the rest, so
+one bad op (a roster-full upsert, a bad map image URL) cannot
+block the store for that tab. The drop is by identity on the sent
+batch — the queue may have grown while the POST was in flight, so
+a queue position would be stale. Without a valid index the old
+behaviour stands: the flush resolves the unconfirmed set,
+surfaces the failure (status line + toast) and leaves the queue
+alone. `pending` is
 "queue non-empty", derived — `save()` no longer sets it by itself.
 Beacons drain the queue by identity too, after a successful
 `sendBeacon` (assumed to land, matching the old best-effort
@@ -309,8 +326,14 @@ by value comparison over PARTY_UPDATE_FIELDS minus hp/diceLog for a
 REPLACE (the call site tags a replace with `_replace: true` —
 record time cannot tell them apart, because add / duplicate /
 example / seed push the character into `state.characters` before
-recording, so the id is always present there),
-`deleteCharacter` by tombstone/absence, `setRuleset` by value,
+recording, so the id is always present there). Residual: a replace
+pruned by value has a narrow hole — if the replace landed in a lost
+batch and another browser then edited the same character, the
+comparison fails (the adopted doc no longer matches the replace),
+so the replace is re-sent on the retry and overwrites that edit.
+It needs a lost 200 AND a concurrent edit to the same character in
+the gap, so it is recorded, not fixed, here. The rest of the
+reflection rules: `deleteCharacter` by tombstone/absence, `setRuleset` by value,
 `clearDiceLog` by empty log, combat `setScalar`/`updateEntry` by
 value, map `moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName`/`setDm`/`addToken`/`updateToken`
 by value. **`adjustHp` is NEVER pruned** — a relative delta is

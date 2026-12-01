@@ -3091,6 +3091,151 @@ async function syncIntent409RefreshKeepsLaterEdit(ctx) {
   };
 }
 
+/* 400 drop-and-reflush (PR #3 fourth review, 1 Dec 2026): the roster
+   is full at 50, so a batch [notes edit (valid), add 51st character
+   (upsert, invalid)] 400s with failedOpIndex 1. The fix drops only
+   the upsert and re-flushes the notes edit; a later edit must still
+   flow. The refused character is deleted locally afterwards, so the
+   sheet has no uncovered local change (the dropped upsert leaves
+   "New Hero" local-only, which the divergence guard would flag).
+   FAILS on the old code (the queue stays blocked: the notes never
+   land, rev stays 1, queue stays 2). */
+async function syncIntent400DropAndReflush(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  /* Two intents in one flush batch: the notes edit's save() queues
+     the flush, the add's save() resets the same 800ms timer. */
+  syncEditNotes(a, 'Test Fighter', 'Full roster notes');
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop'); // "New Hero", the 51st character
+  /* The batch 400s (failedOpIndex 1); the fixed client drops the
+     upsert and re-flushes the notes edit. On the old code the queue
+     stays blocked — wait long enough to tell the two apart. */
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.notes === 'Full roster notes' ? true : null;
+    }, 8000, 'server Fighter to hold the notes edit after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  /* A later edit must still flow: the queue is not stuck. */
+  syncEditNotes(a, 'Test Fighter', 'After the drop');
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.notes === 'After the drop' ? true : null;
+    }, 8000, 'server Fighter to hold the later notes edit');
+  } catch (e) { /* fall through to the actuals below */ }
+  /* Remove the refused character locally, so the sheet has no
+     uncovered local change (the dropped upsert left it local-only).
+     The delete lands as a tombstone (the server never had it). */
+  var heroId = (syncCharByName(a, 'New Hero') || {}).id;
+  if (heroId) {
+    a.runInCtx('state.activeId=null; renderRoster();');
+    a.clickData('data-del', heroId);
+    a.clickData('data-mbtn', '1'); // "Delete character" in the confirm modal
+    try {
+      await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 8000, 'A queue did not drain after deleting the refused character');
+    } catch (e) { /* fall through to the actuals below */ }
+  }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  ctx.actual = {
+    serverNotes: serverF.notes || '',
+    serverRoster: fc.store.party ? fc.store.party.characters.length : null,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    aQueue: a.runInCtx('partyIntents.length'),
+  };
+}
+
+/* Toggle a character's inspiration checkbox through the sheet's own
+   UI: open the sheet, switch to the combat tab, flip the checkbox
+   and fire change — the [data-f] handler records the
+   updateCharacter intent. Mirrors syncEditNotes' direct-DOM
+   pattern (set the value, dispatch change). */
+function syncToggleInspiration(s, name) {
+  syncOpenSheet(s, name);
+  s.switchTab('combat');
+  var cbs = s.doc.querySelectorAll('[data-f]');
+  var cb = cbs.find(function (e) { return e.getAttribute('data-f') === 'inspiration'; });
+  if (!cb) throw new Error('inspiration checkbox not found for ' + name);
+  cb.checked = !cb.checked;
+  cb.dispatch('change');
+}
+
+/* 409 A->B->A field (PR #3 fourth review, 1 Dec 2026; fuzzer seed
+   4243): A sets the Warlock inspiration on and flushes (server
+   true, rev 2). B, still on the old baseline, toggles inspiration
+   on then off inside one debounce window, so the queue holds [on,
+   off] and B's local value nets back to false. B's flush 409s and
+   the merge must preserve the touched field from local — the server
+   and B both end with inspiration false at rev 3, queue empty.
+   FAILS on the old code (the merge takes the server's intermediate
+   true, the retry lands false on the server, and B's local stays
+   true with an empty queue). */
+async function syncIntent409AbaField(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  /* A fight must be running for the party to be polled at all
+     (partyFetchIfMoved returns early outside a fight — the PR #4
+     out-of-combat polling is stacked above this branch). A starts
+     it; B adopts the combat doc so B can poll the party too. */
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.runInCtx('combat.active') ? true : null; }, 8000, 'B did not adopt the fight');
+  /* A sets the Warlock inspiration on and flushes (server true,
+     rev 2). B never polls it (poller stopped), so B's baseline is
+     still false. */
+  syncToggleInspiration(a, 'Test Warlock');
+  await a.runInCtx('window.DND_CLOUD.saveNow()');
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.inspiration === true ? true : null;
+  }, 8000, 'server Warlock to hold inspiration true');
+  /* B toggles inspiration on then off inside one debounce window:
+     the queue holds [on, off] and B's local value nets back to
+     false. B's flush 409s (baseRev 1 vs server 2). */
+  syncToggleInspiration(b, 'Test Warlock');
+  syncToggleInspiration(b, 'Test Warlock');
+  await b.runInCtx('window.DND_CLOUD.saveNow()');
+  /* The 409 adopt + retry happen inside saveNow. On the fixed code
+     the merge preserves the touched field (local stays false) and
+     the retry lands false; on the old code the merge takes the
+     server's intermediate true and B's local stays true. */
+  try {
+    await waitFor(function () { return b.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'B queue did not drain after the 409 retry');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  /* A polls the result, so all three sides must agree. */
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  try {
+    await waitFor(function () {
+      var w = syncCharByName(a, 'Test Warlock');
+      return w && w.inspiration === false ? true : null;
+    }, 8000, 'A did not adopt inspiration false');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverW = syncServerChars(ctx, 'Test Warlock') || {};
+  var bW = syncCharByName(b, 'Test Warlock') || {};
+  var aW = syncCharByName(a, 'Test Warlock') || {};
+  ctx.actual = {
+    serverInspiration: !!serverW.inspiration,
+    bInspiration: !!bW.inspiration,
+    aInspiration: !!aW.inspiration,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    bQueue: b.runInCtx('partyIntents.length'),
+  };
+}
+
 // Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
 // browsers make random edits with random timings against the fake
 // cloud, then all must converge with no edit lost. Runs three seeded
@@ -3147,6 +3292,8 @@ var SYNC_SCENARIOS = {
   'sync-intent-409-replace-sheet': syncIntent409ReplaceSheet,
   'sync-intent-spell-cast-blocks-queue': syncIntentSpellCastBlocksQueue,
   'sync-intent-409-refresh-keeps-later-edit': syncIntent409RefreshKeepsLaterEdit,
+  'sync-intent-400-drop-and-reflush': syncIntent400DropAndReflush,
+  'sync-intent-409-aba-field': syncIntent409AbaField,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 

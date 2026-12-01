@@ -109,6 +109,29 @@ function flushRollsQueue(attempts) {
       scheduleRollsRetry();
       return false;
     }
+    if (res.status === 400) {
+      /* A malformed batch: the server rejected it wholesale and
+         nothing in it landed (e.g. a cantrip entry whose total
+         is not a number — sanitizeEntry rejects it). When the
+         server names the failing op (failedOpIndex, an index
+         into the sent batch), drop exactly that entry by identity
+         and re-flush the rest instead of retrying the same batch
+         forever. Without a valid index the batch stays queued
+         for the retry timer. The entry stays in the personal log
+         (js/dice.js) — only the shared copy is dropped — so no
+         toast: the shared log is best-effort. */
+      var badRollsIdx = (j && typeof j.failedOpIndex === 'number') ? j.failedOpIndex : -1;
+      if (badRollsIdx >= 0 && badRollsIdx < batch.length) {
+        var badRoll = batch[badRollsIdx];
+        rollsPendingAppends = rollsPendingAppends.filter(function (e) { return e !== badRoll; });
+        try { console.warn('[sync] dropped rejected shared-roll entry: ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
+        return flushRollsQueue(0);
+      }
+      rollsStatus = "Not saved — retrying";
+      scheduleRollsRetry();
+      refreshSharedLogPanel();
+      return false;
+    }
     if (j && j.error === "blob_not_configured") {
       rollsKnownAbsent = true;
       rollsPendingAppends = [];

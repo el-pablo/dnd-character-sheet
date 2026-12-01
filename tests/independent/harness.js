@@ -920,6 +920,10 @@ function createFakeCloud() {
         if ((doc.deletedCharacters || []).indexOf(c.id) !== -1) return 'rejected:tombstoned';
         var fi = -1;
         doc.characters.forEach(function (x, i) { if (x && x.id === c.id) fi = i; });
+        /* Mirror api/party.js MAX_CHARACTERS = 50: a NEW character
+           past a full roster 400s ('party is full'); replacing an
+           existing one never does. */
+        if (fi === -1 && doc.characters.length >= 50) { var eFull = new Error('party is full'); eFull.status = 400; eFull.code = 'bad_op'; throw eFull; }
         if (fi === -1) doc.characters.push(JSON.parse(JSON.stringify(c)));
         else doc.characters[fi] = JSON.parse(JSON.stringify(c));
         return 'applied';
@@ -990,7 +994,19 @@ function createFakeCloud() {
         return 'applied';
       }
       if (op.op === 'setGrid') { doc.map.grid = JSON.parse(JSON.stringify(op.grid)); return 'applied'; }
-      if (op.op === 'setImage') { doc.map.image = op.image ? JSON.parse(JSON.stringify(op.image)) : null; return 'applied'; }
+      if (op.op === 'setImage') {
+        /* Mirror api/map.js sanitizeImage: null clears the image;
+           a non-null image needs a Blob URL or a whitespace-free
+           https URL, anything else 400s (failedOpIndex in the
+           response names this op). */
+        if (op.image === null || op.image === undefined) { doc.map.image = null; return 'applied'; }
+        var imgUrl = String((op.image && op.image.url) || '');
+        var okImgUrl = /^https:\/\/[^/]+\.blob\.vercel-storage\.com\//.test(imgUrl) ||
+          /^https:\/\/[^\s/$.?#].[^\s]*$/.test(imgUrl);
+        if (!okImgUrl) { var eImg = new Error('setImage needs a valid image or null'); eImg.status = 400; eImg.code = 'bad_op'; throw eImg; }
+        doc.map.image = JSON.parse(JSON.stringify(op.image));
+        return 'applied';
+      }
       if (op.op === 'setName') { doc.name = String(op.name || ''); return 'applied'; }
       if (op.op === 'setDm') { doc.dm = JSON.parse(JSON.stringify(op.dm)); return 'applied'; }
       if (op.op === 'addToken') {
@@ -1112,7 +1128,7 @@ function createFakeCloud() {
           for (var i = 0; i < parsed.ops.length; i++) {
             var r;
             try { r = applyOp(name, readDoc, parsed.ops[i]); } catch (e) {
-              if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || '') });
+              if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || ''), failedOpIndex: i });
               throw e;
             }
             if (r === 'applied') applied.push(parsed.ops[i].op);
