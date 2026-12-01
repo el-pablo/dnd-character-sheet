@@ -1086,7 +1086,7 @@ async function doAction(s, c, ctx) {
       // then drag it. It must snap to whole squares and render 2x2
       // (80px at the 40px grid).
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
-      s.runInCtx('map.tokens[0].size = 2; renderMap();');
+      s.runInCtx('map.tokens[0].size = 2; if (typeof recordMapIntent === "function") recordMapIntent({op: "updateToken", tokenId: map.tokens[0].id, fields: {size: 2}}); renderMap();');
       stubCanvasRect(s);
       mapDragToken(s, 0, 20, 20, 110, 25);
       var tokEl = mapTokenEls(s)[0];
@@ -1192,7 +1192,7 @@ async function doAction(s, c, ctx) {
       // Remove the Warlock from the party after their token exists:
       // the token stays, marked unlinked, draggable only by the DM.
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
-      s.runInCtx('state.characters = state.characters.filter(function(c){ return c.name !== "Test Warlock"; }); save(); renderMap();');
+      s.runInCtx('var __wl = null; state.characters.forEach(function(c){ if (c.name === "Test Warlock") __wl = c; }); state.characters = state.characters.filter(function(c){ return c.name !== "Test Warlock"; }); if (__wl && typeof recordPartyIntent === "function") recordPartyIntent({op: "deleteCharacter", id: __wl.id}); save(); renderMap();');
       stubCanvasRect(s);
       s.clickById('mapDmToggle'); // DM off
       mapDragToken(s, 1, 100, 20, 180, 100);
@@ -1224,7 +1224,7 @@ async function doAction(s, c, ctx) {
       // a full square off its square.
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
       mapDragToken(s, 0, 20, 20, 100, 60);
-      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; renderMap();');
+      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; if (typeof recordMapIntent === "function") recordMapIntent({op: "setGrid", grid: map.map.grid}); renderMap();');
       stubCanvasRect(s);
       var tokEl = mapTokenEls(s)[0];
       var tokStyle = tokEl ? (tokEl.getAttribute('style') || '') : '';
@@ -1236,7 +1236,7 @@ async function doAction(s, c, ctx) {
       // centre (60,60) to the centre of (5,5) must store (5,5) — the
       // offset bug stored (6,6).
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
-      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; renderMap();');
+      s.runInCtx('map.map.grid.offsetX = 40; map.map.grid.offsetY = 40; if (typeof recordMapIntent === "function") recordMapIntent({op: "setGrid", grid: map.map.grid}); renderMap();');
       stubCanvasRect(s);
       mapDragToken(s, 0, 60, 60, 260, 260);
       break;
@@ -1304,7 +1304,7 @@ async function doAction(s, c, ctx) {
       // the map (1200x900 at 40px = 30x22 squares, so max (26,18)),
       // not vanish beyond it.
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
-      s.runInCtx('map.tokens[0].size = 4; renderMap();');
+      s.runInCtx('map.tokens[0].size = 4; if (typeof recordMapIntent === "function") recordMapIntent({op: "updateToken", tokenId: map.tokens[0].id, fields: {size: 4}}); renderMap();');
       stubCanvasRect(s);
       mapDragToken(s, 0, 80, 80, 1150, 850);
       break;
@@ -2853,6 +2853,73 @@ async function syncIntentSpliceAfterPrune(ctx) {
   };
 }
 
+/* 409-handler ordering (PR #3 second review, 1 Dec 2026): a lost
+   200 must not re-send every landed intent. A records two intents
+   in one flush batch (a condition toggle = updateCharacter, and a
+   new character = upsertCharacter); the POST lands but the response
+   is lost (applyThenFailPost), so A's .catch schedules the retry
+   ~2s later. Meanwhile B adopts the batch and deals 7 damage to
+   the new character — the concurrent edit the retry must not
+   clobber. The retry fires with the stale baseRev and gets a 409:
+   the handler must ADOPT (and prune) FIRST, so both landed intents
+   are dropped, and only then resolve. On the unfixed code the
+   handler resolves before the adopt, the prune has nothing to work
+   with, and the retry re-sends the upsert — New Hero is back to
+   10 HP at rev 4 instead of 3 at rev 3. */
+async function syncIntent409Lost200(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  /* A fight must be running for the party to be polled at all
+     (partyFetchIfMoved returns early outside a fight — the PR #4
+     out-of-combat polling is stacked above this branch). A starts
+     it; B adopts the combat doc so B can poll the party too. */
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.runInCtx('combat.active') ? true : null; }, 8000, 'B did not adopt the fight');
+  /* Two intents in one flush batch: the toggle's save() queues the
+     flush, the add's save() resets the same 800ms timer. */
+  syncToggleCondition(a, 'Test Fighter', 'Prone');
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop');
+  /* Arm the fault before the 800ms debounce fires: the POST lands
+     but its response is lost. */
+  fc.applyThenFailPost('party', true);
+  await waitFor(function () { var p = fc.store.party; return p && p.serverRev === 2 ? true : null; }, 8000, 'A lost-200 batch did not land (rev 2)');
+  /* B adopts the batch, then deals 7 damage to New Hero (10 -> 3)
+     — the concurrent edit the retry must not clobber. */
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.T.state.characters.length === 3 ? true : null; }, 8000, 'B did not adopt the new character');
+  syncDmDamage(b, 'New Hero', 7);
+  await b.runInCtx('window.DND_CLOUD.saveNow()');
+  await waitFor(function () { var p = fc.store.party; return p && p.serverRev === 3 ? true : null; }, 8000, 'B damage did not land (rev 3)');
+  /* A's retry fires with the stale baseRev, gets a 409, adopts
+     (pruning both landed intents) and resolves; the queue empties. */
+  await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'A queue did not drain after the 409 retry');
+  /* Server-side assertions only: A's LOCAL New Hero stays at the
+     pre-adopt HP (the merge keeps the live local object for a
+     character absent from the baseline) until the next rev-moving
+     adopt — a known residual, recorded in STATUS.md. The server
+     must hold B's damage (HP 3, not the re-sent 10) and A's
+     condition, at rev 3 — a re-sent upsert would put rev 4 and
+     New Hero back to 10. */
+  var serverHero = syncServerChars(ctx, 'New Hero') || {};
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHeroHp: (serverHero.hp || {}).current,
+    serverHeroTemp: (serverHero.hp || {}).temp,
+    serverConditions: (serverF.conditions || []).join(','),
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
 // Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
 // browsers make random edits with random timings against the fake
 // cloud, then all must converge with no edit lost. Runs three seeded
@@ -2905,6 +2972,7 @@ var SYNC_SCENARIOS = {
   'sync-intent-prune-unsent-aba': syncIntentPruneUnsentAba,
   'sync-intent-prune-unsent-map': syncIntentPruneUnsentMap,
   'sync-intent-splice-after-prune': syncIntentSpliceAfterPrune,
+  'sync-intent-409-lost-200': syncIntent409Lost200,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 
@@ -3054,6 +3122,379 @@ function checkMapExpectations(s, e, result, fail) {
   }
 }
 
+// ---- runCase divergence guard (PR #3 second review) ----------------
+// assertNoUncoveredChanges only runs for sync cases. This guard runs
+// in runCase (the ~230 UI cases), where the action sites actually
+// are: snapshot the state after the fixture loads, clear the queues,
+// record every intent the action records (a wrapper, so a flush
+// draining the queue mid-action loses nothing), then fold the
+// recorded intents onto the snapshot with the fake cloud's applyOp
+// (the server's semantics: temp absorption, death-save clear on
+// heal, uid dedupe) and compare with the live state over the update
+// fields. A local change the fold does not reproduce is an action
+// site that never recorded its intent. A guard that cannot run
+// fails loudly — never silently skipped.
+function guardSame(a, b) {
+  if (a === b) return true;
+  /* null and undefined both mean "no value" in this codebase (the
+     server form writes null where the local object has no property
+     — a combat entry's ac, a token's ownerVisitorId) — they compare
+     equal here, and a null/undefined-valued key is the same as an
+     absent key. */
+  if ((a === null || a === undefined) && (b === null || b === undefined)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (!guardSame(a[i], b[i])) return false;
+    return true;
+  }
+  var ka = Object.keys(a).filter(function (k) { return a[k] !== null && a[k] !== undefined; });
+  var kb = Object.keys(b).filter(function (k) { return b[k] !== null && b[k] !== undefined; });
+  if (ka.length !== kb.length) return false;
+  for (var i = 0; i < ka.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(b, ka[i])) return false;
+    if (!guardSame(a[ka[i]], b[ka[i]])) return false;
+  }
+  return true;
+}
+
+function installRunCaseGuard(s) {
+  /* Snapshot + wrapper + clear, all in the sheet context. Throws
+     when any step fails — the caller records that as a failure, so
+     a guard that cannot run is loud. The wrapper records an intent
+     only when the original accepts it (returns true); a dropped
+     (malformed) op never touched local state, so the fold must not
+     see it either. */
+  var lines = [
+    '(function () {',
+    '  if (typeof recordPartyIntent !== "function") throw new Error("recordPartyIntent not available");',
+    '  if (typeof recordCombatIntent !== "function") throw new Error("recordCombatIntent not available");',
+    '  if (typeof recordMapIntent !== "function") throw new Error("recordMapIntent not available");',
+    '  if (typeof state === "undefined" || !state || !Array.isArray(state.characters)) throw new Error("state.characters not available");',
+    '  if (typeof combat === "undefined" || !combat) throw new Error("combat not available");',
+    '  var snapMap = { tokens: [], map: { grid: {}, image: null }, name: "", dm: { visitorId: null, claimedAt: null }, deletedTokens: [] };',
+    '  if (typeof map !== "undefined" && map) {',
+    '    snapMap = { tokens: map.tokens || [], map: { grid: (map.map && map.map.grid) || {}, image: (map.map && map.map.image) || null }, name: map.name || "", dm: map.dm || { visitorId: null, claimedAt: null }, deletedTokens: map.deletedTokens || [] };',
+    '  }',
+    '  globalThis.__guardSnapshot = JSON.parse(JSON.stringify({',
+    '    party: { characters: state.characters, deletedCharacters: [], ruleset: state.ruleset || "5e2014" },',
+    '    combat: { entries: combat.entries || [], deletedEntries: [], active: !!combat.active, started: !!combat.started, fightMode: (typeof fightMode !== "undefined") ? !!fightMode : false, round: combat.round || 1, current: combat.current || 0 },',
+    '    map: snapMap',
+    '  }));',
+    '  globalThis.__guardRecorded = { party: [], combat: [], map: [] };',
+    '  var __origP = recordPartyIntent, __origC = recordCombatIntent, __origM = recordMapIntent;',
+    '  function __guardPush(list, op) { try { list.push(JSON.parse(JSON.stringify(op))); } catch (e) { list.push(op); } }',
+    '  recordPartyIntent = function (op) { var ok = __origP(op); if (ok) __guardPush(globalThis.__guardRecorded.party, op); return ok; };',
+    '  recordCombatIntent = function (op) { var ok = __origC(op); if (ok) __guardPush(globalThis.__guardRecorded.combat, op); return ok; };',
+    '  recordMapIntent = function (op) { var ok = __origM(op); if (ok) __guardPush(globalThis.__guardRecorded.map, op); return ok; };',
+    '  if (typeof partyIntents !== "undefined") partyIntents.length = 0;',
+    '  if (typeof combatIntents !== "undefined") combatIntents.length = 0;',
+    '  if (typeof mapIntents !== "undefined") mapIntents.length = 0;',
+    '  return "ok";',
+    '})()'
+  ];
+  var r = s.runInCtx(lines.join('\n'));
+  if (r !== 'ok') throw new Error('guard install did not return ok');
+}
+
+function runCaseGuardCheck(s, fc, fail) {
+  /* Fold the recorded intents onto the snapshot and compare with
+     the live state. Uses the case's fake cloud when it has one, else
+     a throwaway (the fold never touches the network). */
+  var foldCloud = fc || harness.createFakeCloud();
+  var snapJson, recJson;
+  try {
+    snapJson = s.runInCtx('JSON.stringify(globalThis.__guardSnapshot || null)');
+    recJson = s.runInCtx('JSON.stringify(globalThis.__guardRecorded || null)');
+  } catch (e) {
+    fail('divergence guard (runCase): guard could not run: ' + e.message);
+    return;
+  }
+  if (!snapJson || snapJson === 'null' || !recJson || recJson === 'null') {
+    fail('divergence guard (runCase): guard could not run: no snapshot/recorded state');
+    return;
+  }
+  var snap = JSON.parse(snapJson);
+  var rec = JSON.parse(recJson);
+  /* Field lists from the sheet itself (js/sync-diff.js for party,
+     js/intents.js for combat/map) — the same lists the server
+     whitelists. */
+  var partyFields, combatFields, mapFields;
+  try {
+    partyFields = JSON.parse(s.runInCtx('JSON.stringify(PARTY_UPDATE_FIELDS)'));
+    combatFields = JSON.parse(s.runInCtx('JSON.stringify(COMBAT_UPDATE_FIELDS)'));
+    mapFields = JSON.parse(s.runInCtx('JSON.stringify(MAP_UPDATE_FIELDS)'));
+  } catch (e) {
+    fail('divergence guard (runCase): guard could not run: ' + e.message);
+    return;
+  }
+  /* The adopted docs, for the two places an adopt (not an intent)
+     moves local state: (1) a fold op for an entity the snapshot
+     lacks may have arrived via an adopt mid-action — seed it from
+     the adopted doc and retry; (2) a local value that matches the
+     adopted doc is adopted state, not an uncovered local change
+     (e.g. map-stale-no-overwrite adopts the live map). */
+  var adopted = { party: null, combat: null, map: null };
+  try { adopted.party = JSON.parse(s.runInCtx('JSON.stringify(window.DND_CLOUD.debugAdopted())')); } catch (e) {}
+  try { adopted.combat = JSON.parse(s.runInCtx('JSON.stringify(window.DND_COMBAT_SYNC.debugAdopted())')); } catch (e) {}
+  try { adopted.map = JSON.parse(s.runInCtx('JSON.stringify(window.DND_MAP_SYNC.debugAdopted())')); } catch (e) {}
+  var problems = [];
+  /* --- fold --- */
+  var foldedParty = JSON.parse(JSON.stringify(snap.party));
+  var foldedCombat = JSON.parse(JSON.stringify(snap.combat));
+  var foldedMap = JSON.parse(JSON.stringify(snap.map));
+  function foldOne(store, folded, ops) {
+    ops.forEach(function (op) {
+      /* appendRoll / clearDiceLog only touch diceLog, which the
+         comparison excludes — skip them in the fold. (They are
+         still recorded and still flushed; the fold just has nothing
+         to predict from them. Skipping also avoids the fold
+         throwing on a non-numeric roll total — a cast announcement
+         logs total "—", which the server itself rejects; that is a
+         separate product bug, recorded in STATUS.md, not a guard
+         matter.) */
+      if (op.op === 'appendRoll' || op.op === 'clearDiceLog') return;
+      var res;
+      try { res = foldCloud.applyOp(store, folded, op); } catch (e) { problems.push(store + ': intent ' + (op.op || '?') + ' threw in the fold: ' + e.message); return; }
+      if (typeof res === 'string' && res.indexOf('rejected') === 0) {
+        /* Not on the snapshot — but it may have arrived via an
+           adopt mid-action (the map opens onto a seeded server
+           doc). Seed it from the adopted doc and retry once. */
+        var seeded = guardSeedFromAdopted(store, folded, adopted[store], op);
+        if (seeded) {
+          try { res = foldCloud.applyOp(store, folded, op); } catch (e) { problems.push(store + ': intent ' + (op.op || '?') + ' threw in the fold after seeding: ' + e.message); return; }
+        }
+        if (typeof res === 'string' && res.indexOf('rejected') === 0) problems.push(store + ': intent ' + (op.op || '?') + ' for ' + guardOpTarget(op) + ' was rejected by the fold (' + res + ') — the snapshot has no such entity, so the action site did not record its add');
+      }
+    });
+  }
+  foldOne('party', foldedParty, rec.party);
+  foldOne('combat', foldedCombat, rec.combat);
+  foldOne('map', foldedMap, rec.map);
+  /* --- compare against the live state --- */
+  var liveJson;
+  try {
+    liveJson = s.runInCtx('JSON.stringify({ party: { characters: state.characters, ruleset: state.ruleset || "5e2014" }, combat: { entries: combat.entries || [], active: !!combat.active, started: !!combat.started, fightMode: (typeof fightMode !== "undefined") ? !!fightMode : false, round: combat.round || 1, current: combat.current || 0 }, map: (typeof map !== "undefined" && map) ? map : null })');
+  } catch (e) {
+    fail('divergence guard (runCase): guard could not run: ' + e.message);
+    return;
+  }
+  var live = JSON.parse(liveJson);
+  /* Store-level adopted short-circuit: when the whole live store
+     equals the adopted doc over the compared fields, the local
+     state is fully adopted (e.g. map-stale-no-overwrite adopts the
+     live map wholesale) — there is no uncovered local change in
+     that store, so skip its entity-level compare. The check is
+     strict (no deathSaves exception): a store that differs from
+     the adopted doc only by the server-clear still runs the
+     entity-level compare, which applies the rule. */
+  function storeEqualsAdopted(store, liveStore, fields) {
+    if (!adopted[store]) return false;
+    var tmp = [];
+    if (store === 'party') guardCompareParty(adopted[store], liveStore, adopted[store], fields, [], tmp);
+    else if (store === 'combat') guardCompareCombat(adopted[store], liveStore, adopted[store], fields, tmp);
+    else guardCompareMap(adopted[store], liveStore, adopted[store], fields, tmp);
+    return tmp.length === 0;
+  }
+  if (!storeEqualsAdopted('party', live.party, partyFields)) guardCompareParty(foldedParty, live.party, adopted.party, partyFields, rec.party, problems);
+  if (!storeEqualsAdopted('combat', live.combat, combatFields)) guardCompareCombat(foldedCombat, live.combat, adopted.combat, combatFields, problems);
+  if (!storeEqualsAdopted('map', live.map, mapFields)) guardCompareMap(foldedMap, live.map, adopted.map, mapFields, problems);
+  problems.forEach(function (p) { fail('divergence guard (runCase): ' + p); });
+}
+
+function guardOpTarget(op) {
+  return op.id || (op.character && op.character.id) || (op.entry && op.entry.id) || op.tokenId || (op.token && op.token.id) || op.key || '?';
+}
+
+/* Seed a fold entity from the adopted doc (see runCaseGuardCheck):
+   the op targets an entity the snapshot lacks but the adopted doc
+   has — it arrived via an adopt mid-action. Returns true when it
+   seeded something. */
+function guardSeedFromAdopted(store, folded, adoptedDoc, op) {
+  if (!adoptedDoc) return false;
+  if (store === 'party') {
+    var pid = op.id || (op.character && op.character.id);
+    if (!pid) return false;
+    var pc = null;
+    (adoptedDoc.characters || []).forEach(function (c) { if (c.id === pid) pc = c; });
+    if (!pc) return false;
+    folded.characters.push(JSON.parse(JSON.stringify(pc)));
+    return true;
+  }
+  if (store === 'combat') {
+    var eid = op.id || (op.entry && op.entry.id);
+    if (!eid) return false;
+    var en = null;
+    (adoptedDoc.entries || []).forEach(function (e) { if (e.id === eid) en = e; });
+    if (!en) return false;
+    folded.entries.push(JSON.parse(JSON.stringify(en)));
+    return true;
+  }
+  if (store === 'map') {
+    var tid = op.tokenId || (op.token && op.token.id);
+    if (!tid) return false;
+    var tk = null;
+    (adoptedDoc.tokens || []).forEach(function (t) { if (t.id === tid) tk = t; });
+    if (!tk) return false;
+    folded.tokens.push(JSON.parse(JSON.stringify(tk)));
+    return true;
+  }
+  return false;
+}
+
+function guardCompareParty(folded, liveParty, adoptedDoc, partyFields, recParty, problems) {
+  var foldedById = {};
+  (folded.characters || []).forEach(function (c) { foldedById[c.id] = c; });
+  var localById = {};
+  (liveParty.characters || []).forEach(function (c) { localById[c.id] = c; });
+  var adoptedById = {};
+  if (adoptedDoc) (adoptedDoc.characters || []).forEach(function (c) { adoptedById[c.id] = c; });
+  var allIds = {};
+  Object.keys(foldedById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(localById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(allIds).forEach(function (id) {
+    var f = foldedById[id], l = localById[id];
+    if (!f) {
+      if (adoptedById[id] && guardSame(adoptedById[id], l)) return; /* adopted, not local */
+      problems.push('party: character ' + (l.name || id) + ' is in local state but not in the folded snapshot — an add with no recorded upsertCharacter');
+      return;
+    }
+    if (!l) {
+      /* In the folded snapshot but not in local state: a delete
+         with no recorded deleteCharacter. (An adopt never removes
+         a fixture character — the party merge keeps local-only
+         characters — so this cannot be an adopt.) */
+      problems.push('party: character ' + (f.name || id) + ' is in the folded snapshot but not in local state — a delete with no recorded deleteCharacter');
+      return;
+    }
+    partyFields.forEach(function (field) {
+      if (field === 'diceLog') return; /* shared log, not covered here */
+      if (guardSame(f[field], l[field])) return;
+      if (field === 'deathSaves') {
+        /* Documented divergence (2): the server clears death saves
+           when a heal lifts HP above 0; the sheet does not clear
+           them locally. Ignore only when the fold cleared them and
+           the action healed this character. */
+        var foldedCleared = f.deathSaves && f.deathSaves.succ === 0 && f.deathSaves.fail === 0;
+        var healed = false;
+        recParty.forEach(function (op) { if (op.op === 'adjustHp' && op.id === id && typeof op.delta === 'number' && op.delta > 0) healed = true; });
+        if (foldedCleared && healed) return;
+      }
+      if (adoptedById[id] && guardSame(adoptedById[id][field], l[field])) return; /* adopted value */
+      problems.push('party: ' + (l.name || id) + ' field ' + field + ' differs — folded ' + JSON.stringify(f[field]) + ', local ' + JSON.stringify(l[field]));
+    });
+  });
+  if (!guardSame(folded.ruleset || '5e2014', liveParty.ruleset || '5e2014')) {
+    if (!adoptedDoc || !guardSame(adoptedDoc.ruleset || '5e2014', liveParty.ruleset || '5e2014')) problems.push('party: ruleset differs — folded ' + folded.ruleset + ', local ' + liveParty.ruleset);
+  }
+}
+
+function guardCompareCombat(folded, liveCombat, adoptedDoc, combatFields, problems) {
+  var scalars = [['active', folded.active, liveCombat.active], ['started', folded.started, liveCombat.started], ['fightMode', folded.fightMode, liveCombat.fightMode], ['round', folded.round, liveCombat.round], ['current', folded.current, liveCombat.current]];
+  scalars.forEach(function (sc) {
+    if (sc[1] === sc[2]) return;
+    if (adoptedDoc && adoptedDoc[sc[0]] === sc[2]) return; /* adopted value */
+    problems.push('combat: scalar ' + sc[0] + ' differs — folded ' + JSON.stringify(sc[1]) + ', local ' + JSON.stringify(sc[2]));
+  });
+  var foldedById = {};
+  (folded.entries || []).forEach(function (e) { foldedById[e.id] = e; });
+  var localById = {};
+  (liveCombat.entries || []).forEach(function (e) { localById[e.id] = e; });
+  var adoptedById = {};
+  if (adoptedDoc) (adoptedDoc.entries || []).forEach(function (e) { adoptedById[e.id] = e; });
+  var allIds = {};
+  Object.keys(foldedById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(localById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(allIds).forEach(function (id) {
+    var f = foldedById[id], l = localById[id];
+    if (!f) {
+      if (adoptedById[id] && guardSame(adoptedById[id], l)) return; /* adopted, not local */
+      problems.push('combat: entry ' + (l.name || id) + ' is in local state but not in the folded snapshot — an add with no recorded addEntry');
+      return;
+    }
+    if (!l) {
+      problems.push('combat: entry ' + (f.name || id) + ' is in the folded snapshot but not in local state — a remove with no recorded removeEntry');
+      return;
+    }
+    combatFields.forEach(function (field) {
+      if (guardSame(f[field], l[field])) return;
+      if (adoptedById[id] && guardSame(adoptedById[id][field], l[field])) return; /* adopted value */
+      problems.push('combat: entry ' + (l.name || id) + ' field ' + field + ' differs — folded ' + JSON.stringify(f[field]) + ', local ' + JSON.stringify(l[field]));
+    });
+  });
+}
+
+function guardCompareMap(folded, liveMap, adoptedDoc, mapFields, problems) {
+  if (!liveMap) return; /* map never opened: nothing to compare */
+  var foldedById = {};
+  (folded.tokens || []).forEach(function (t) { foldedById[t.id] = t; });
+  var localById = {};
+  (liveMap.tokens || []).forEach(function (t) { localById[t.id] = t; });
+  var adoptedById = {};
+  if (adoptedDoc) (adoptedDoc.tokens || []).forEach(function (t) { adoptedById[t.id] = t; });
+  var allIds = {};
+  Object.keys(foldedById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(localById).forEach(function (id) { allIds[id] = true; });
+  Object.keys(allIds).forEach(function (id) {
+    var f = foldedById[id], l = localById[id];
+    if (!f) {
+      if (adoptedById[id] && guardSame(adoptedById[id], l)) return; /* adopted, not local */
+      problems.push('map: token ' + (l.name || id) + ' is in local state but not in the folded snapshot — an add with no recorded addToken');
+      return;
+    }
+    if (!l) {
+      problems.push('map: token ' + (f.name || id) + ' is in the folded snapshot but not in local state — a delete with no recorded deleteToken');
+      return;
+    }
+    if (f.x !== l.x || f.y !== l.y) {
+      if (!(adoptedById[id] && adoptedById[id].x === l.x && adoptedById[id].y === l.y)) problems.push('map: token ' + (l.name || id) + ' position differs — folded (' + f.x + ',' + f.y + '), local (' + l.x + ',' + l.y + ')');
+    }
+    if ((f.ownerVisitorId || null) !== (l.ownerVisitorId || null)) {
+      if (!(adoptedById[id] && (adoptedById[id].ownerVisitorId || null) === (l.ownerVisitorId || null))) problems.push('map: token ' + (l.name || id) + ' owner differs — folded ' + JSON.stringify(f.ownerVisitorId) + ', local ' + JSON.stringify(l.ownerVisitorId));
+    }
+    /* movedBy is part of the token's comparable form (mapTokenKey):
+       a drag records it in the moveToken op, so the fold carries it. */
+    if (!guardSame(f.movedBy || null, l.movedBy || null)) {
+      if (!(adoptedById[id] && guardSame(adoptedById[id].movedBy || null, l.movedBy || null))) problems.push('map: token ' + (l.name || id) + ' movedBy differs — folded ' + JSON.stringify(f.movedBy) + ', local ' + JSON.stringify(l.movedBy));
+    }
+    /* HP / AC / conditions on a CHARACTER token are display copies
+       refreshed from the party on render (refreshTokenCopies) —
+       never synced, never in the mapTokenKey form of an addToken —
+       so they are not map mutations and are not compared here (the
+       party guard covers the underlying character). On a foe token
+       they are real map state (set via updateToken) and are
+       compared. */
+    var isCharToken = (l.kind || 'character') === 'character';
+    mapFields.forEach(function (field) {
+      if ((field === 'hp' || field === 'ac' || field === 'conditions') && isCharToken) return;
+      if (guardSame(f[field], l[field])) return;
+      if (adoptedById[id] && guardSame(adoptedById[id][field], l[field])) return; /* adopted value */
+      problems.push('map: token ' + (l.name || id) + ' field ' + field + ' differs — folded ' + JSON.stringify(f[field]) + ', local ' + JSON.stringify(l[field]));
+    });
+  });
+  var liveGrid = (liveMap.map && liveMap.map.grid) || {};
+  var liveImage = (liveMap.map && liveMap.map.image) || null;
+  if (!guardSame(folded.map.grid, liveGrid)) {
+    if (!(adoptedDoc && adoptedDoc.map && guardSame(adoptedDoc.map.grid, liveGrid))) problems.push('map: grid differs — folded ' + JSON.stringify(folded.map.grid) + ', local ' + JSON.stringify(liveGrid));
+  }
+  if (!guardSame(folded.map.image, liveImage)) {
+    if (!(adoptedDoc && adoptedDoc.map && guardSame(adoptedDoc.map.image, liveImage))) problems.push('map: image differs — folded ' + JSON.stringify(folded.map.image) + ', local ' + JSON.stringify(liveImage));
+  }
+  if ((folded.name || '') !== (liveMap.name || '')) {
+    if (!(adoptedDoc && (adoptedDoc.name || '') === (liveMap.name || ''))) problems.push('map: name differs — folded ' + JSON.stringify(folded.name) + ', local ' + JSON.stringify(liveMap.name));
+  }
+  if (!guardSame(folded.dm, liveMap.dm || null)) {
+    if (!(adoptedDoc && guardSame(adoptedDoc.dm, liveMap.dm || null))) problems.push('map: dm differs — folded ' + JSON.stringify(folded.dm) + ', local ' + JSON.stringify(liveMap.dm));
+  }
+  var fd = (folded.deletedTokens || []).slice().sort();
+  var ld = (liveMap.deletedTokens || []).slice().sort();
+  if (!guardSame(fd, ld)) {
+    var ad = adoptedDoc ? (adoptedDoc.deletedTokens || []).slice().sort() : [];
+    if (!guardSame(ad, ld)) problems.push('map: deletedTokens differ — folded ' + JSON.stringify(fd) + ', local ' + JSON.stringify(ld));
+  }
+}
+
 // ---- One case --------------------------------------------------------------
 async function runCase(code, c) {
   var result = { id: c.id, group: c.group, name: c.name, status: 'PASS', failures: [], actual: {} };
@@ -3099,6 +3540,12 @@ async function runCase(code, c) {
       s.T.renderSheet();
     }
     beforeLogLen = (char.diceLog || []).length;
+    /* Divergence guard (PR #3 second review): snapshot the state
+       after the fixture loads, clear the queues, and record every
+       intent the action records — see installRunCaseGuard. A guard
+       that cannot be installed fails the case loudly. */
+    var guardInstalled = false;
+    try { installRunCaseGuard(s); guardInstalled = true; } catch (e) { result.failures.push('divergence guard (runCase): guard could not run: ' + e.message); }
     // Reference actions re-render the sheet for display checks.
     if (c.action.type === 'roll-ability') doRollAbility(s, c);
     else if (c.action.type === 'slot-toggle') {
@@ -3371,6 +3818,14 @@ async function runCase(code, c) {
     if (s.doc.body.classList.contains(e.bodyClassAbsent)) fail('body class: expected <body> NOT to have class ' + fmt(e.bodyClassAbsent));
   }
   checkMapExpectations(s, e, result, fail);
+  /* Divergence guard (PR #3 second review): fold the recorded
+     intents onto the post-fixture snapshot and compare with the
+     live state. Skipped for gap cases and action-ERROR cases
+     (both return early above), and when the guard could not be
+     installed (already recorded as a failure). */
+  if (guardInstalled) {
+    try { runCaseGuardCheck(s, fc, fail); } catch (e) { fail('divergence guard (runCase): guard could not run: ' + e.message); }
+  }
 
   if (fc) stopMapTimers(s);
   if (result.failures.length) result.status = 'FAIL';

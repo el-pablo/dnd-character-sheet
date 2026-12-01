@@ -7,8 +7,9 @@
    user acts (js/intents.js — a drag records moveToken, a claim
    records claimToken, a grid change records setGrid) and the flush
    drains the recorded queue, in action order. The diff
-   (js/sync-diff.js) survives only as the merge's fallback and for
-   the bootstrap seed (see adoptMapDoc, mapInit, mapFetchIfMoved).
+   (js/sync-diff.js) survives only as the merge's fallback (see
+   adoptMapDoc); the bootstrap seed records intents
+   (seedMapTokenIntents), it does not diff.
    The server applies the ops to its authoritative copy, bumps
    serverRev, and returns the new document, which the client adopts.
    Polling rides the unified version-check tick in js/cloud.js: each
@@ -255,7 +256,23 @@ function adoptMapDoc(j, rejected, opts) {
   /* Prune intents the adopted document already reflects — the
      lost-200 safety net — then dirty is simply "the queue is
      non-empty". */
-  if (typeof pruneMapIntents === 'function') pruneMapIntents(mapAdopted);
+  var prunedMap = (typeof pruneMapIntents === 'function') ? pruneMapIntents(mapAdopted) : [];
+  /* Refresh a dropped ADD from the adopted doc — the same staleness
+     as the party upsert (see adoptPartyDoc in js/cloud.js): the
+     merge kept the live local token for a pending addToken, and the
+     prune's addToken check is existence-only, so a concurrent edit
+     to that token after our add landed would otherwise leave a
+     stale local copy with an empty queue. */
+  if (prunedMap.length) {
+    var adoptedMapTokens = syncById(mapAdopted.tokens);
+    map.tokens = (map.tokens || []).map(function (lt) {
+      var wasAdd = false;
+      prunedMap.forEach(function (op) { if (op.op === 'addToken' && op.token && op.token.id === lt.id) wasAdd = true; });
+      if (!wasAdd) return lt;
+      var st = adoptedMapTokens[lt.id];
+      return st ? syncClone(st) : lt;
+    });
+  }
   mapDirty = (typeof mapIntents !== 'undefined') ? mapIntents.length > 0 : false;
   /* Divergence guard (see adoptPartyDoc in js/cloud.js): after a
      flush-success adopt with an empty queue, the local map must
@@ -338,11 +355,16 @@ function flushMapOps(chained) {
       return true;
     }
     if (res.status === 409 && j && (j.error === "conflict" || j.error === "stale_client")) {
-      /* The sent ops did NOT land (outcome known): clear the
-         unconfirmed set before the adopt, so the prune in it
-         must not drop them as "already reflected". */
-      if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
+      /* Adopt FIRST, then resolve (review fix, 1 Dec 2026 — see
+         js/cloud.js flushPartyOps): the sent batch may still hold
+         intents from an earlier POST whose response was lost, and
+         only the adopt's prune drops them. Resolving first would
+         empty the unconfirmed set and the retry would re-send
+         every landed intent — for a set op (an addToken, an
+         updateToken) that re-send overwrites a concurrent edit
+         another browser made in between. */
       adoptMapDoc(j);
+      if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
       mapConflictAttempts++;
       if (mapConflictAttempts <= 3) return flushMapOps(true);
       mapConflict = true;
@@ -546,6 +568,11 @@ function mapFlushBeacon() {
   if (ok && typeof mapIntents !== 'undefined') {
     /* Identity drain (see flushMapOps). */
     mapIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(mapIntents, sent) : mapIntents.filter(function (op) { return sent.indexOf(op) === -1; });
+    /* The drained ops leave the unconfirmed set too (see
+       js/cloud.js partyFlushBeacon): an op from an earlier lost
+       batch that the beacon drains would otherwise sit in the
+       set forever. */
+    if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
     mapDirty = mapIntents.length > 0;
   }
   return ok;

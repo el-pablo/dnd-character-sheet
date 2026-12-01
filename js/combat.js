@@ -52,8 +52,28 @@ var _cp=lsGetJSON(COMBAT_KEY);if(_cp&&Array.isArray(_cp.entries))combat=_cp;
    between the snapshot (taken before the action) and now. */
 function recordCombatScalarChanges(before){
   if(typeof recordCombatIntent!=='function')return;
+  /* Compare against the last RECORDED value for each scalar, not
+     just `before`: a mid-action intent may already have moved the
+     scalar, and the final value must be recorded whenever it differs
+     from that. A plain before/after diff is blind to an excursion
+     that returns to the starting value — Re-roll all resets current
+     to 0, which the outer snapshot already had, so the diff recorded
+     nothing for current while a combatSetEntry mid-action had
+     recorded setScalar{current:3}: the server would end at 3 and
+     the sheet at 0 (caught by the runCase divergence guard,
+     dm-reroll-all). The queue's last setScalar for a key is the
+     value the server will hold before this intent, so it is the
+     right baseline; with no queued setScalar the baseline is
+     `before`, as before. */
+  var lastRecorded={};
+  if(typeof combatIntents!=='undefined'){
+    combatIntents.forEach(function(op){
+      if(op&&op.op==='setScalar'&&op.key)lastRecorded[op.key]=op.value;
+    });
+  }
   ['active','started','round','current'].forEach(function(k){
-    if(combat[k]!==before[k])recordCombatIntent({op:'setScalar',key:k,value:combat[k]});
+    var baseline=(k in lastRecorded)?lastRecorded[k]:before[k];
+    if(combat[k]!==baseline)recordCombatIntent({op:'setScalar',key:k,value:combat[k]});
   });
 }
 /* The canonical entry form for an addEntry intent (js/sync-diff.js);

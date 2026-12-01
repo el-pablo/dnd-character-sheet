@@ -78,12 +78,16 @@ var mapIntents = [];
 /* Intents whose batch was sent but whose outcome is unknown: the
    POST timed out, errored, or its response has not arrived yet.
    The flush marks the sent batch when it POSTs and clears it when
-   the outcome is known (200: the drain covers them; 409: they did
-   not land). While a batch is in flight it is unconfirmed too, so
-   a poll that adopts the landed write can prune it — that is the
-   backstop working. An intent that was never sent is never in
-   this list and is never a prune candidate. The lists hold the
-   same op objects as the queues (identity, not copies). */
+   the outcome is known (200: the drain covers them; 409: the
+   ADOPT runs first and prunes the ones that already landed, and
+   only then does the resolve clear the rest — resolving before the
+   adopt would empty the set and the prune would have nothing to
+   work with, so a lost 200 would re-send every landed intent).
+   While a batch is in flight it is unconfirmed too, so a poll that
+   adopts the landed write can prune it — that is the backstop
+   working. An intent that was never sent is never in this list and
+   is never a prune candidate. The lists hold the same op objects
+   as the queues (identity, not copies). */
 var partyUnconfirmed = [];
 var combatUnconfirmed = [];
 var mapUnconfirmed = [];
@@ -270,13 +274,18 @@ function recordCharacterFieldChanges(charId, before, after, includeHp) {
    targets the same entity/field. adjustHp is never pruned.
    Returns the number pruned. */
 function prunePartyIntents(adoptedDoc) {
-  if (!adoptedDoc || !partyIntents.length) return 0;
+  if (!adoptedDoc || !partyIntents.length) return [];
   var chars = syncById(adoptedDoc.characters);
   var tomb = adoptedDoc.deletedCharacters || [];
   var ruleset = adoptedDoc.ruleset || '5e2014';
-  var before = partyIntents.length;
   var queue = partyIntents;
   var targets = queue.map(function (op) { return intentTargetKeys('party', op); });
+  /* Returns the dropped ops: the adopt refreshes a dropped ADD
+     (upsertCharacter) from the adopted doc (see adoptPartyDoc) —
+     the prune's existence check does not guarantee value equality,
+     so a dropped add whose character was edited concurrently would
+     otherwise leave a stale local copy with an empty queue. */
+  var dropped = [];
   partyIntents = queue.filter(function (op, idx) {
     /* Never sent: pending work, never a prune candidate. */
     if (partyUnconfirmed.indexOf(op) === -1) return true;
@@ -288,9 +297,10 @@ function prunePartyIntents(adoptedDoc) {
       if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
     resolveUnconfirmed(partyUnconfirmed, [op]);
+    dropped.push(op);
     return false;
   });
-  return before - partyIntents.length;
+  return dropped;
 }
 /* Is this intent's effect already in the adopted doc? (The value
    comparison only — the unconfirmed and earlier-intent guards live
@@ -374,12 +384,14 @@ function recordCombatIntent(op) {
    intent is kept when an earlier queued intent targets the same
    entity/field. */
 function pruneCombatIntents(adoptedDoc) {
-  if (!adoptedDoc || !combatIntents.length) return 0;
+  if (!adoptedDoc || !combatIntents.length) return [];
   var entries = syncById(adoptedDoc.entries);
   var tomb = adoptedDoc.deletedEntries || [];
-  var before = combatIntents.length;
   var queue = combatIntents;
   var targets = queue.map(function (op) { return intentTargetKeys('combat', op); });
+  /* Returns the dropped ops (see prunePartyIntents): the adopt
+     refreshes a dropped addEntry from the adopted doc. */
+  var dropped = [];
   combatIntents = queue.filter(function (op, idx) {
     if (combatUnconfirmed.indexOf(op) === -1) return true;
     if (!combatIntentReflected(op, adoptedDoc, entries, tomb)) return true;
@@ -387,9 +399,10 @@ function pruneCombatIntents(adoptedDoc) {
       if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
     resolveUnconfirmed(combatUnconfirmed, [op]);
+    dropped.push(op);
     return false;
   });
-  return before - combatIntents.length;
+  return dropped;
 }
 function combatIntentReflected(op, adoptedDoc, entries, tomb) {
   switch (op.op) {
@@ -480,12 +493,14 @@ function recordMapIntent(op) {
    kept when an earlier queued intent targets the same
    entity/field. */
 function pruneMapIntents(adoptedDoc) {
-  if (!adoptedDoc || !mapIntents.length) return 0;
+  if (!adoptedDoc || !mapIntents.length) return [];
   var tokens = syncById(adoptedDoc.tokens);
   var tomb = adoptedDoc.deletedTokens || [];
-  var before = mapIntents.length;
   var queue = mapIntents;
   var targets = queue.map(function (op) { return intentTargetKeys('map', op); });
+  /* Returns the dropped ops (see prunePartyIntents): the adopt
+     refreshes a dropped addToken from the adopted doc. */
+  var dropped = [];
   mapIntents = queue.filter(function (op, idx) {
     if (mapUnconfirmed.indexOf(op) === -1) return true;
     if (!mapIntentReflected(op, adoptedDoc, tokens, tomb)) return true;
@@ -493,9 +508,10 @@ function pruneMapIntents(adoptedDoc) {
       if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
     resolveUnconfirmed(mapUnconfirmed, [op]);
+    dropped.push(op);
     return false;
   });
-  return before - mapIntents.length;
+  return dropped;
 }
 function mapIntentReflected(op, adoptedDoc, tokens, tomb) {
   switch (op.op) {

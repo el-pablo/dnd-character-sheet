@@ -302,17 +302,18 @@ function mergeParty(adopted, server, localChars, pendingDeletes) {
   /* Local-only characters the server has never seen (pending adds).
      Unlike mergeCombat / mergeMap, this loop keeps them
      unconditionally (tombstoned ones aside) rather than only when
-     a pending upsert covers them — deliberately: every local-only
-     character has a pending upsert by construction. A character
-     added this session records one at the action; a stale
+     a pending upsert covers them. That is safe ONLY while every
+     local-only character has a pending upsert: a character added
+     this session records one at the action, and a stale
      localStorage character gets one from the first-adopt seed in
-     adoptPartyDoc / partyInit. So the unconditional keep and the
-     !touched rule are the same set, and threading the pending
-     intents through mergeParty would change its signature for no
-     behavioural difference. If a local-only character ever shows
-     up here with no pending upsert, that is a missed action site
-     — the divergence guard in adoptPartyDoc (flush-success adopt,
-     empty queue) catches it instead. */
+     adoptPartyDoc / partyInit — but the invariant is not airtight.
+     A character whose upsert already landed and whose tombstone
+     was later trimmed past MAX_TOMBSTONES, or a server reset
+     without tombstones, breaks it: such a character would be kept
+     here with no pending upsert, and the unconditional keep would
+     mask a missed action site. The divergence guard in
+     adoptPartyDoc (flush-success adopt, empty queue) is the
+     backstop that catches it instead. */
   Object.keys(lChars).forEach(function (id) {
     if (seen[id]) return;
     if (tomb.indexOf(id) !== -1) return; /* tombstoned: drop */

@@ -400,7 +400,38 @@
        lost-200 safety net (the flush drains on a 200, so this only
        fires when the response was lost after the ops landed). Then
        pending is simply "the queue is non-empty". */
-    if (typeof prunePartyIntents === 'function') prunePartyIntents(partyAdopted);
+    var prunedParty = (typeof prunePartyIntents === 'function') ? prunePartyIntents(partyAdopted) : [];
+    /* Refresh a dropped ADD from the adopted doc. The merge above
+       kept the live local object for a character absent from the
+       baseline ("both sides added it"), and the prune's upsert
+       check is existence-only — so when another browser edited
+       that character after our add landed (the lost-200 / 409
+       interleaving), the local copy is stale: the server holds a
+       newer version, the queue is empty, and the divergence guard
+       rightly flags the difference. The adopted copy is at least
+       as new as the upsert; any LATER local edit to that character
+       is still queued as its own intent, flushes on the retry, and
+       is adopted back on the next poll — so the refresh loses
+       nothing. Only dropped adds are refreshed: every other dropped
+       intent was pruned by value comparison, so the local value
+       already matches the adopted one. */
+    if (prunedParty.length) {
+      var adoptedPartyChars = syncById(partyAdopted.characters);
+      var refreshedParty = false;
+      state.characters = state.characters.map(function (lc) {
+        var wasAdd = false;
+        prunedParty.forEach(function (op) { if (op.op === 'upsertCharacter' && op.character && op.character.id === lc.id) wasAdd = true; });
+        if (!wasAdd) return lc;
+        var sc = adoptedPartyChars[lc.id];
+        if (!sc) return lc;
+        refreshedParty = true;
+        return syncClone(sc);
+      });
+      /* Persist the refresh: the merge branch above already saved
+         localStorage, so without this a tab closed before the next
+         save would reload the stale copy. */
+      if (refreshedParty) { try { origSave(); } catch (e) {} }
+    }
     partyPending = (typeof partyIntents !== 'undefined') ? partyIntents.length > 0 : false;
     /* Divergence guard (roadmap item 2 follow-up): after a
        flush-success adopt with an empty queue, the local state
@@ -523,15 +554,25 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
-        /* Someone else wrote first: the sent ops did NOT land
-           (outcome known), so they leave the unconfirmed set
-           before the adopt — the prune in the adopt must not
-           drop them as "already reflected". Then adopt their
-           document, rebase our pending ops onto it (the diff
-           recomputes against the fresh copy), and retry —
-           bounded, then surface it. */
-        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
+        /* Adopt FIRST, then resolve (review fix, 1 Dec 2026): the
+           sent batch may still hold intents from an earlier POST
+           whose response was lost — those DID land, and the
+           adopt's prune is the only thing that drops them (it
+           only considers intents still in the unconfirmed set).
+           Resolving first empties the set, so the prune has
+           nothing to work with and the retry re-sends every
+           landed intent — for a set op (an upsertCharacter, an
+           updateCharacter) that re-send overwrites a concurrent
+           edit another browser made in between. A set op
+           reflected in the doc with no earlier overlapping intent
+           can be dropped whether or not THIS post landed, because
+           the doc already holds its value. The intents that
+           survive the prune are the ones this post genuinely did
+           not land; resolving them afterwards only clears the
+           marker — they stay queued, and the retry below re-sends
+           them with the fresh baseRev. */
         adoptPartyDoc(j);
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
         partyConflictAttempts++;
         if (partyConflictAttempts <= 3) return flushPartyOps(true);
         partyConflict = true;
@@ -695,6 +736,11 @@
          synchronous here so a count splice could not interleave,
          but the same helper keeps both paths honest. */
       partyIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(partyIntents, sent) : partyIntents.filter(function (op) { return sent.indexOf(op) === -1; });
+      /* The drained ops were sent by this beacon (and are treated
+         as landed), so they leave the unconfirmed set too — an
+         op from an earlier lost batch that the beacon drains
+         would otherwise sit in the set forever, stale. */
+      if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
       partyPending = partyIntents.length > 0;
     }
     return ok;
@@ -854,7 +900,27 @@
        no-op when local == adopted, which is how combat avoids
        double-apply. The {flushed:true} flag is only for the
        divergence guard below.) */
-    if (typeof pruneCombatIntents === 'function') pruneCombatIntents(combatAdopted);
+    var prunedCombat = (typeof pruneCombatIntents === 'function') ? pruneCombatIntents(combatAdopted) : [];
+    /* Refresh a dropped ADD from the adopted doc — the same
+       staleness as the party upsert (see adoptPartyDoc): the merge
+       kept the live local entry for a pending addEntry, and the
+       prune's addEntry check is existence-only, so a concurrent
+       edit to that entry after our add landed would otherwise
+       leave a stale local copy with an empty queue. */
+    if (prunedCombat.length) {
+      var adoptedCombatEntries = syncById(combatAdopted.entries);
+      var refreshedCombat = false;
+      combat.entries = (combat.entries || []).map(function (le) {
+        var wasAdd = false;
+        prunedCombat.forEach(function (op) { if (op.op === 'addEntry' && op.entry && op.entry.id === le.id) wasAdd = true; });
+        if (!wasAdd) return le;
+        var se = adoptedCombatEntries[le.id];
+        if (!se) return le;
+        refreshedCombat = true;
+        return syncClone(se);
+      });
+      if (refreshedCombat) { try { origSaveCombat(); } catch (e) {} }
+    }
     combatPending = (typeof combatIntents !== 'undefined') ? combatIntents.length > 0 : false;
     /* Divergence guard (see adoptPartyDoc): after a flush-success
        adopt with an empty queue, the local combat state must match
@@ -931,11 +997,16 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
-        /* The sent ops did NOT land (outcome known): clear the
-           unconfirmed set before the adopt, so the prune in it
-           must not drop them as "already reflected". */
-        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
+        /* Adopt FIRST, then resolve (review fix, 1 Dec 2026 — see
+           flushPartyOps): the sent batch may still hold intents
+           from an earlier POST whose response was lost, and only
+           the adopt's prune drops them. Resolving first would
+           empty the unconfirmed set and the retry would re-send
+           every landed intent — for a set op (an addEntry, an
+           updateEntry) that re-send overwrites a concurrent edit
+           another browser made in between. */
         adoptCombatDoc(j);
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
         combatConflictAttempts++;
         if (combatConflictAttempts <= 3) return flushCombatOps(true);
         combatConflict = true;
@@ -1082,6 +1153,10 @@
     if (ok && typeof combatIntents !== 'undefined') {
       /* Identity drain (see flushCombatOps). */
       combatIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(combatIntents, sent) : combatIntents.filter(function (op) { return sent.indexOf(op) === -1; });
+      /* The drained ops leave the unconfirmed set too (see
+         partyFlushBeacon): an op from an earlier lost batch that
+         the beacon drains would otherwise sit in the set forever. */
+      if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
       combatPending = combatIntents.length > 0;
     }
     return ok;

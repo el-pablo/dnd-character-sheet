@@ -256,14 +256,23 @@ intents BY IDENTITY on 200 — `drainSentIntents(queue, sent)` keeps
 every op not in the sent batch, so a concurrent prune that already
 removed some sent intents cannot shift the count and delete unsent
 ones; the old `splice(0, sent.length)` had exactly that bug). On
-409 the queue is kept, the 409 doc is adopted and merged, and the
+409 the 409 doc is ADOPTED (and pruned) FIRST and only then are the
+sent intents resolved — resolving first would empty the unconfirmed
+set and the prune would have nothing to work with, so a lost 200
+would re-send every landed intent (a re-sent upsert overwrites a
+concurrent edit another browser made in between; the same for a
+re-sent `updateCharacter` on the same field and a combat `addEntry`).
+The queue is kept for whatever the prune did not drop, and the
 retry is bounded at 3 attempts. `pending` is
 "queue non-empty", derived — `save()` no longer sets it by itself.
 Beacons drain the queue by identity too, after a successful
 `sendBeacon` (assumed to land, matching the old best-effort
 semantics; a beacon 409 losing the intents is a rare edge in the
 exact beforeunload window and was accepted rather than risking a
-double-apply by re-sending).
+double-apply by re-sending), and the drained ops leave the
+unconfirmed set too (`resolve*` in the beacon drain) — an op from
+an earlier lost batch drained by a beacon would otherwise sit in
+the set forever.
 A poll (`partyFetchIfMoved` / `combatFetchIfMoved` /
 `mapFetchIfMoved`) is skipped while that store has a flush in
 flight, so the versions check cannot fire in the gap between our
@@ -288,7 +297,22 @@ value, map `moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName
 by value. **`adjustHp` is NEVER pruned** — a relative delta is
 unrecognisable from an HP value, so a re-send after a lost response
 is the same residual double-apply hazard the diff protocol already
-had.
+had. The prune returns the dropped ops, so the adopt can refresh
+them (below).
+
+**Pruned-add refresh.** The prune's add checks (`upsertCharacter`,
+combat `addEntry`, map `addToken`) are existence-only, and the merge
+kept the live local object for an entity absent from the baseline —
+so when another browser edited that entity after our add landed
+(the lost-200 / 409 interleaving), the local copy is stale: the
+server holds a newer version and the queue is empty, which the
+divergence guard rightly flags. After the prune, the adopt refreshes
+each dropped add from the adopted doc (the adopted copy is at least
+as new as the add; any LATER local edit to that entity is still
+queued as its own intent, flushes on the retry, and is adopted back
+on the next poll — so the refresh loses nothing). Only dropped adds
+are refreshed: every other dropped intent was pruned by value
+comparison, so the local value already matches the adopted one.
 
 **Delete is explicit.** A local absence stands as a delete ONLY
 when a `deleteCharacter` / `removeEntry` / `deleteToken` intent is
@@ -330,6 +354,30 @@ not a divergence). Read-only accessors for the guard:
 `window.DND_CLOUD.debugAdopted()`,
 `window.DND_COMBAT_SYNC.debugAdopted()`,
 `window.DND_MAP_SYNC.debugAdopted()` (cloned).
+
+The harness runs the same check in `runCase`
+(`runCaseGuardCheck` in `tests/independent/run.js`) for the ~230 UI
+cases, where the action sites actually are: it snapshots the state
+after the fixture loads, clears the queues, wraps the record
+functions so every intent the action records is captured even if a
+flush drains the queue mid-action, then folds the recorded intents
+onto the snapshot with the fake cloud's `applyOp` (the server's
+semantics: temp absorption, death-save clear on heal, uid dedupe)
+and compares with the live state over the update fields (party
+`PARTY_UPDATE_FIELDS` minus `diceLog`, combat scalars +
+`COMBAT_UPDATE_FIELDS`, map tokens + grid/image/name/dm/
+deletedTokens). A local change the fold does not reproduce is an
+action site that never recorded its intent — fix the site, never
+weaken the guard. Known differs, all accounted for: a deathSaves
+difference is ignored only when the fold cleared them and the action
+healed that character (the server's `applyHpDelta` clears death
+saves on a heal from 0 — `hp-heal-from-zero`, `ds-nat20`); a
+character token's hp/ac/conditions are display copies refreshed
+from the party on render, never map mutations, so they are not
+compared (the party guard covers the underlying character); a local
+value that matches the adopted doc is adopted state, not a local
+change (e.g. `map-stale-no-overwrite` adopts the live map
+wholesale).
 
 **Post-flush HP reconciliation.** The merge's HP rebase still uses
 the local-vs-adopted delta, which understates a pending intent's
