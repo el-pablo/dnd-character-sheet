@@ -1489,6 +1489,8 @@ async function runTwoBrowserCase(code, c) {
       });
       checkMapState(sheetB, e.mapState, result, fail);
     }
+    // Divergence guard (review fix 5): see runSyncCase.
+    await assertNoUncoveredChanges([sheetA, sheetB].filter(function (s) { return !!s; }), fc, fail);
   } catch (err) {
     result.status = 'ERROR';
     result.failures.push('ERROR performing action: ' + err.message);
@@ -2688,6 +2690,169 @@ async function syncIntentSlotSpendVsDamage(ctx) {
   };
 }
 
+// Prune must never drop a never-sent intent (review fix 1): A
+// toggles the Fighter's Prone condition on then off inside one
+// debounce window, so the queue holds [on, off] and the adopted
+// doc still has conditions []. B's roll moves the party rev, so
+// A's flush 409s and the adopt prunes — on the old code the prune
+// drops the "off" (it matches the doc) and the retry sends only
+// the "on", leaving the server Prone. FAILS on the old code
+// (server conditions ['Prone']); the fix keeps both intents and
+// the server ends [].
+async function syncIntentPruneUnsentAba(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B rolls (bumps the party rev) so A's flush will 409.
+  syncOpenSheet(b, 'Test Fighter');
+  syncRollAbility(b, 'str', 14); // 14 + 3 = 17
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold B\'s roll');
+  var revAfterRoll = fc.store.party.serverRev;
+  // A toggles Prone on then off, synchronously — both intents land
+  // in the queue inside one 800ms debounce window.
+  syncToggleCondition(a, 'Test Fighter', 'Prone');
+  syncToggleCondition(a, 'Test Fighter', 'Prone');
+  // A's flush 409s on the stale baseRev, adopts (prunes), retries.
+  // Wait for the retry to land (rev +1), on either behaviour.
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev === revAfterRoll + 1 ? true : null;
+    }, 10000, 'server party to hold A\'s retry (rev +1)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverConditions: (serverF.conditions || []).join(','),
+    aConditions: (aF.conditions || []).join(','),
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    serverRolls: (serverF.diceLog || []).length,
+  };
+}
+
+// Same shape on the map (review fix 1): A drags the Fighter token
+// to (5,5) then back to (0,0) inside one debounce window, so the
+// queue holds [move (5,5), move (0,0)] and the adopted doc still
+// has the token at (0,0). A remote write lands and A polls it in
+// before its own flush — on the old code the poll's adopt prunes
+// the "back" move (it matches the doc) and the flush sends only
+// (5,5). FAILS on the old code (server Fighter (5,5)); the fix
+// keeps both moves and the server ends (0,0).
+async function syncIntentPruneUnsentMap(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  // A drags the Fighter to (5,5) then back to (0,0), synchronously.
+  mapDragToken(a, 0, 20, 20, 220, 220); // (0,0) -> (5,5)
+  mapDragToken(a, 0, 220, 220, 20, 20); // (5,5) -> (0,0)
+  // A remote write lands on the server (another browser moved the
+  // Warlock to (5,5)); A polls it in before its own flush fires.
+  var m0 = fc.store.map;
+  var remote = JSON.parse(JSON.stringify(m0));
+  remote.tokens[1].x = 5; remote.tokens[1].y = 5;
+  remote.serverRev = m0.serverRev + 1; remote.rev = remote.serverRev;
+  remote.writeId = 'w-remote-prune-map';
+  remote.updatedAt = new Date().toISOString();
+  fc.store.map = remote;
+  await a.runInCtx('mapPollNow()');
+  // A's flush sends the queue (pruned on old code, whole on new).
+  try {
+    await waitFor(function () {
+      var m = fc.store.map;
+      return m && m.serverRev === remote.serverRev + 1 ? true : null;
+    }, 10000, 'server map to hold A\'s flush (rev +1)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var server = fc.store.map;
+  ctx.actual = {
+    serverRev: server.serverRev,
+    fighterX: server.tokens[0].x, fighterY: server.tokens[0].y,
+    warlockX: server.tokens[1].x, warlockY: server.tokens[1].y,
+  };
+}
+
+// Count-based drain after a concurrent prune deletes unsent intents
+// (review fix 2): A's roll + slot spend POST lands on the server
+// but its 200 is delayed; while it is in flight A deals 7 damage
+// and toggles Prone, then polls. On the old code the poll adopts
+// the landed write, prunes the sent head, and the 200's
+// splice(0, 2) deletes the damage and the toggle. FAILS on the old
+// code (server HP 32, conditions []); the fix skips the poll while
+// in flight and drains by identity, so both land (server HP 30,
+// temp 0, conditions ['Prone']).
+async function syncIntentSpliceAfterPrune(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A fight must be running for the party to be polled at all
+  // (partyFetchIfMoved returns early outside a fight).
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  // A's roll + slot spend POST lands at once but the 200 is held
+  // back 1500ms, so the write is on the server while the response
+  // is still in flight.
+  fc.delayNextPostResponse('party', 1500);
+  syncOpenSheet(a, 'Test Warlock');
+  syncRollAbility(a, 'str', 14); // 14 + 0 = 14
+  a.switchTab('spells');
+  var pips = a.doc.querySelectorAll('[data-slot]');
+  var pip = pips.find(function (p) {
+    return p.getAttribute('data-slot') === '3' && p.getAttribute('data-sloti') === '1';
+  });
+  if (!pip) throw new Error('slot pip not found: level 3 index 1');
+  pip.click();
+  // Wait for the POST to land on the server (roll in the log) while
+  // the 200 is still held back.
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.diceLog && w.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold A\'s roll (POST landed, 200 pending)');
+  // While the response is in flight: A deals 7 damage (temp 5
+  // absorbs, 32 -> 30, temp 0) and toggles Prone — both queue
+  // behind the sent batch.
+  syncDmDamage(a, 'Test Warlock', 7);
+  syncToggleCondition(a, 'Test Warlock', 'Prone');
+  // A polls now: the versions check fires (its own write moved the
+  // rev) while the POST response has not arrived.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(300); // let the poll's adopt finish before the 200 lands
+  // The 200 arrives, the drain runs, and the queued damage +
+  // toggle flush chained. Wait for the damage to land (on old
+  // code it never does — fall through to the actuals).
+  try {
+    await waitFor(function () {
+      var w = syncServerChars(ctx, 'Test Warlock');
+      return w && w.hp && w.hp.current === 30 && w.hp.temp === 0 ? true : null;
+    }, 10000, 'server party to hold the damage (Warlock 30 HP, temp 0)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverW = syncServerChars(ctx, 'Test Warlock') || {};
+  var aW = syncCharByName(a, 'Test Warlock') || {};
+  ctx.actual = {
+    serverHp: (serverW.hp || {}).current, serverTemp: (serverW.hp || {}).temp,
+    serverConditions: (serverW.conditions || []).join(','),
+    serverRolls: (serverW.diceLog || []).length,
+    serverSlots3Used: ((serverW.spellSlots || {})['3'] || {}).used,
+    aHp: (aW.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
 // Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
 // browsers make random edits with random timings against the fake
 // cloud, then all must converge with no edit lost. Runs three seeded
@@ -2737,8 +2902,95 @@ var SYNC_SCENARIOS = {
   'sync-intent-heal-full-hp-vs-damage': syncIntentHealFullHpVsDamage,
   'sync-intent-delete-explicit': syncIntentDeleteExplicit,
   'sync-intent-slot-spend-vs-damage': syncIntentSlotSpendVsDamage,
+  'sync-intent-prune-unsent-aba': syncIntentPruneUnsentAba,
+  'sync-intent-prune-unsent-map': syncIntentPruneUnsentMap,
+  'sync-intent-splice-after-prune': syncIntentSpliceAfterPrune,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
+
+// Divergence guard (review fix 5): after every sync case, check
+// that a sheet with an empty intent queue has no uncovered local
+// changes — diff(adopted, local) must be empty for party/combat/
+// map. A local change with no recorded intent survives every merge
+// and is never sent (the old diff would have sent it), so any
+// uncovered op here is a missed action site. The client logs the
+// same check (console.warn) on every flush-success adopt with an
+// empty queue. The adopted doc (not the server doc) is the
+// baseline: a sheet that legitimately has not polled yet (the
+// party is not polled outside a fight) may lag the server, and
+// that lag is not a divergence.
+async function assertNoUncoveredChanges(sheets, fc, fail) {
+  if (!sheets || !sheets.length) return;
+  // Settle first: flush each sheet's queues (a debounced flush may
+  // not have fired yet) and poll once more, so every sheet's
+  // adopted doc is current and its queue is empty. Queues that
+  // stay non-empty are skipped below — the guard only applies
+  // after a flush-success adopt with an empty queue.
+  for (var round = 1; round <= 6; round++) {
+    var quiet = true;
+    for (var i = 0; i < sheets.length; i++) {
+      var s = sheets[i];
+      try { await s.runInCtx('window.DND_CLOUD.saveNow()'); } catch (e) {}
+      try { await s.runInCtx('window.DND_COMBAT_SYNC.saveNow()'); } catch (e) {}
+      try { await s.runInCtx('window.DND_MAP_SYNC.saveNow()'); } catch (e) {}
+      try { await s.runInCtx('window.DND_SYNC.tickNow()'); } catch (e) {}
+      var q = null;
+      try { q = s.runInCtx('JSON.stringify({p: partyIntents.length, c: combatIntents.length, m: mapIntents.length})'); } catch (e) {}
+      if (q) {
+        var ql = JSON.parse(q);
+        if (ql.p || ql.c || ql.m) quiet = false;
+      }
+    }
+    if (quiet) break;
+    await sleep(200);
+  }
+  await sleep(300); // let the last tick's fetches land
+  for (var j = 0; j < sheets.length; j++) {
+    var sh = sheets[j];
+    var q2 = null;
+    try { q2 = sh.runInCtx('JSON.stringify({p: partyIntents.length, c: combatIntents.length, m: mapIntents.length})'); } catch (e) {}
+    if (!q2) continue;
+    var ql2 = JSON.parse(q2);
+    checkOneUncovered(sh, 'party', ql2.p, fail);
+    checkOneUncovered(sh, 'combat', ql2.c, fail);
+    checkOneUncovered(sh, 'map', ql2.m, fail);
+  }
+  function checkOneUncovered(s, store, qLen, failFn) {
+    if (qLen) return; // queue non-empty: the guard does not apply
+    var serverDoc = fc.store[store];
+    if (!serverDoc) return; // no server doc: nothing to compare against
+    // Two steps, both in the sheet context. (1) Uncovered ops: the
+    // local changes beyond the adopted doc. (2) Each uncovered op
+    // is only a divergence when its effect is NOT on the server:
+    // a beaconed op (sync-r7) is on the server but not yet adopted,
+    // because a beacon never adopts its response — that is a stale
+    // adopted doc, not a missed action site. The prune's reflected
+    // helpers answer step (2) (adjustHp is a value, not a delta, so
+    // it is reflected when the server HP equals the local HP).
+    var serverJson = JSON.stringify(serverDoc);
+    var expr;
+    if (store === 'party') {
+      s.runInCtx('globalThis.__guardServer = ' + serverJson + ';');
+      expr = '(function () { var adopted = window.DND_CLOUD.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffParty(adopted, state.characters, state.ruleset).ops; var bad = ops.filter(function (op) { if (op.op === "adjustHp") { var sc = null, lc = null; (server.characters || []).forEach(function (c) { if (c.id === op.id) sc = c; }); state.characters.forEach(function (c) { if (c.id === op.id) lc = c; }); return !(sc && lc && syncSame(sc.hp, lc.hp)); } return !partyIntentReflected(op, syncById(server.characters), server.deletedCharacters || [], server.ruleset || "5e2014"); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.id || (o.character && o.character.id) || ""); })); })()';
+    } else if (store === 'combat') {
+      s.runInCtx('globalThis.__guardServer = ' + serverJson + ';');
+      expr = '(function () { var adopted = window.DND_COMBAT_SYNC.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffCombat(adopted, combat, fightMode).ops; var bad = ops.filter(function (op) { return !combatIntentReflected(op, server, syncById(server.entries), server.deletedEntries || []); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.id || (o.entry && o.entry.id) || o.key || ""); })); })()';
+    } else {
+      s.runInCtx('globalThis.__guardServer = ' + serverJson + ';');
+      expr = '(function () { var adopted = window.DND_MAP_SYNC.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffMap(adopted, map).ops; var bad = ops.filter(function (op) { return !mapIntentReflected(op, server, syncById(server.tokens), server.deletedTokens || []); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.tokenId || (o.token && o.token.id) || ""); })); })()';
+    }
+    var badJson = null;
+    try { badJson = s.runInCtx(expr); } catch (e) {
+      // A guard that cannot run must be loud, not silently skipped.
+      failFn('divergence guard (' + store + '): guard could not run: ' + e.message);
+      return;
+    }
+    var bad = badJson ? JSON.parse(badJson) : [];
+    if (bad.length) {
+      failFn('divergence guard (' + store + '): local state differs from the adopted doc with an empty intent queue, and the change is not on the server — uncovered ops: ' + JSON.stringify(bad));
+    }
+  }
+}
 
 async function runSyncCase(code, c) {
   var result = { id: c.id, group: c.group, name: c.name, status: 'PASS', failures: [], actual: {} };
@@ -2749,6 +3001,11 @@ async function runSyncCase(code, c) {
     var scenario = SYNC_SCENARIOS[c.action.type];
     if (!scenario) throw new Error('unknown sync scenario: ' + c.action.type);
     await scenario(ctx);
+    // Divergence guard (review fix 5): every case asserts its
+    // sheets have no uncovered local changes (see
+    // assertNoUncoveredChanges). It runs after the scenario's own
+    // actuals are captured, so it cannot change them.
+    await assertNoUncoveredChanges(Object.keys(ctx.sheets).map(function (k) { return ctx.sheets[k]; }), fc, fail);
     if (c.expected && c.expected.syncState) {
       result.actual.syncState = {};
       Object.keys(c.expected.syncState).forEach(function (p) {

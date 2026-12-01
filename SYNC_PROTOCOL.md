@@ -251,22 +251,40 @@ locally — after a rebase it can be a real heal on the server.
 regrouped by type, never collapsed. Damage then heal is two ops,
 not zero; a heal that exactly cancels a damage is two ops.
 
-**Flush.** The flush drains the queue (slice, POST, splice the sent
-count on 200). On 409 the queue is kept, the 409 doc is adopted and
-merged, and the retry is bounded at 3 attempts. `pending` is
+**Flush.** The flush drains the queue (slice, POST, drain the sent
+intents BY IDENTITY on 200 — `drainSentIntents(queue, sent)` keeps
+every op not in the sent batch, so a concurrent prune that already
+removed some sent intents cannot shift the count and delete unsent
+ones; the old `splice(0, sent.length)` had exactly that bug). On
+409 the queue is kept, the 409 doc is adopted and merged, and the
+retry is bounded at 3 attempts. `pending` is
 "queue non-empty", derived — `save()` no longer sets it by itself.
-Beacons drain the queue after a successful `sendBeacon` (assumed to
-land, matching the old best-effort semantics; a beacon 409 losing
-the intents is a rare edge in the exact beforeunload window and was
-accepted rather than risking a double-apply by re-sending).
+Beacons drain the queue by identity too, after a successful
+`sendBeacon` (assumed to land, matching the old best-effort
+semantics; a beacon 409 losing the intents is a rare edge in the
+exact beforeunload window and was accepted rather than risking a
+double-apply by re-sending).
+A poll (`partyFetchIfMoved` / `combatFetchIfMoved` /
+`mapFetchIfMoved`) is skipped while that store has a flush in
+flight, so the versions check cannot fire in the gap between our
+own write landing and its 200 arriving and adopt a half-applied
+queue.
 
-**Prune on adopt.** After adopting, pending intents the adopted doc
-already reflects are dropped (the lost-200 safety net):
-`appendRoll` by uid, `updateCharacter` by field equality,
-`upsertCharacter` by id presence, `deleteCharacter` by
-tombstone/absence, `setRuleset` by value, `clearDiceLog` by empty
-log, combat `setScalar`/`updateEntry` by value, map
-`moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName`/`setDm`/`addToken`/`updateToken`
+**Prune on adopt.** After adopting, the lost-200 safety net drops
+only intents that were actually SENT in a batch whose outcome is
+unknown (the timeout/catch path — tracked per store in
+`partyUnconfirmed` / `combatUnconfirmed` / `mapUnconfirmed`, marked
+at POST start, cleared on 200, 409 or `blob_not_configured`). An
+intent that was never sent is NEVER pruned, and an intent is never
+pruned when an EARLIER queued intent targets the same entity/field
+(the A→B→A guard: in `[conditions ['Prone'], conditions []]` the
+later `[]` matches the adopted doc, but the earlier `['Prone']`
+must still be sent first, so the `[]` is kept). Per-intent
+reflection is unchanged: `appendRoll` by uid, `updateCharacter` by
+field equality, `upsertCharacter` by id presence,
+`deleteCharacter` by tombstone/absence, `setRuleset` by value,
+`clearDiceLog` by empty log, combat `setScalar`/`updateEntry` by
+value, map `moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName`/`setDm`/`addToken`/`updateToken`
 by value. **`adjustHp` is NEVER pruned** — a relative delta is
 unrecognisable from an HP value, so a re-send after a lost response
 is the same residual double-apply hazard the diff protocol already
@@ -284,11 +302,34 @@ state is not silently dropped: party `upsertCharacter` per local
 character absent from the adopted doc (merge branch and the
 empty-server init branch), map `addToken` per local token absent
 from the adopted doc (skipping tombstoned charIds). Combat is NEVER
-seeded — stale localStorage combat must never resurrect. After
+seeded — stale localStorage combat must never resurrect. The map
+seed on an EMPTY server runs only when this session already
+mutated the map before the seed (`mapDirty` was true — the same
+gate combat uses): a stale localStorage map must not resurrect
+its tokens onto an empty server from the poll path or init. After
 init, only recorded intents write. Accepted gap: the seed covers
 entities only — a stale localStorage map name/image/grid/dm, or a
 party ruleset, with no recorded intent is not seeded on an empty
-server.
+server. Residual: when the session genuinely mutated the map, the
+seed also uploads the stale tokens alongside the mutation — the
+gate keeps the resurrection from happening on its own, it does not
+separate the mutation from the stale tokens.
+
+**Divergence guard.** After a flush-success adopt with an empty
+queue, the adopted doc diffed against local state must be empty —
+a local field change with no recorded intent would otherwise
+survive every merge and never be sent (the old diff would have
+sent it). The client `console.warn`s (party/combat/map, in the
+adopt functions on the `{flushed:true}` path); the harness
+(`assertNoUncoveredChanges` in `tests/independent/run.js`) asserts
+it after every sync case and every two-browser case, counting an
+uncovered op as a divergence only when its effect is NOT on the
+server doc (a beaconed op is on the server but not yet adopted,
+because a beacon never adopts its response — a stale adopted doc,
+not a divergence). Read-only accessors for the guard:
+`window.DND_CLOUD.debugAdopted()`,
+`window.DND_COMBAT_SYNC.debugAdopted()`,
+`window.DND_MAP_SYNC.debugAdopted()` (cloned).
 
 **Post-flush HP reconciliation.** The merge's HP rebase still uses
 the local-vs-adopted delta, which understates a pending intent's
@@ -299,7 +340,23 @@ as-is) sets each local HP to the adopted HP folded with the
 still-uncovered HP intents. Combat and map need no equivalent —
 their adopts always merge, which reconciles them. The fuzzer
 (`tests/independent/convergence.js`) has the same reconciliation
-for all three stores.
+for all three stores. In the current model the fuzzer drives the
+REAL intent code — each simulated browser loads `js/intents.js`
+into its own VM context (`loadIntents`), records through
+`recordPartyIntent` / `recordCombatIntent` / `recordMapIntent`,
+prunes through `prunePartyIntents` / `pruneCombatIntents` /
+`pruneMapIntents` after a poll adopt, and drains through
+`drainSentIntents` on a 200 — so the prune and drain bugs are
+exercised, not re-modelled. Its race branch also covers the
+delayed-RESPONSE interleaving (the POST lands, a poll adopts and
+prunes, then the 200 arrives and drains) and the edit mix includes
+A→B→A repeated sets on the same field within one flush window
+(party field set and map move). The fuzzer deliberately does NOT
+model the client's inFlight poll guard, so the prune + identity
+drain are exercised under the race; the guard itself is covered by
+the sync scenario `sync-intent-splice-after-prune`. The fake cloud
+also gained `delayNextPostResponse(store, ms)` (POST applies at
+once, the 200 resolves after ms) for that interleaving.
 
 **Party is not polled outside a fight.** `partyFetchIfMoved`
 returns early when neither `combat.active` nor `fightMode`, so a

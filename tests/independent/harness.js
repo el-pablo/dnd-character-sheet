@@ -769,13 +769,22 @@ function createFakeCloud() {
      - delayNextGet(name, ms): the document is READ when the delay
        expires, not when the GET started, so a write that lands while
        the GET is in flight is visible in the response (R4 init-race).
+     - delayNextPostResponse(name, ms): the POST is validated and
+       applied IMMEDIATELY, but the 200 response only resolves
+       after ms — the write landed and the client has not heard
+       back yet, so a poll in the gap adopts it (the lost-200 /
+       slow-response interleaving: prune + identity drain). The
+       response is snapshotted at apply time (jsonResp stringifies
+       at creation), so a later write cannot leak into it.
      - setFailPost(name, on): POSTs to that store answer 500 with
        nothing applied, until cleared — the client's retry loop must
        pick the op up once the store recovers (R6). */
   var postDelays = {};
+  var postResponseDelays = {};
   var getDelays = {};
   var failPosts = {};
   function delayNextPost(name, ms) { postDelays[name] = ms; }
+  function delayNextPostResponse(name, ms) { postResponseDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function emptyFor(name) {
@@ -1057,6 +1066,8 @@ function createFakeCloud() {
         var bodyText = (opts && opts.body) || '{}';
         var pd = postDelays[name];
         if (pd) delete postDelays[name];
+        var prd = postResponseDelays[name];
+        if (prd) delete postResponseDelays[name];
         /* The read happens when the POST ARRIVES, like the real
            server reading at request time: the document and its ETag
            are captured now, and the conditional commit below runs
@@ -1130,6 +1141,16 @@ function createFakeCloud() {
             setTimeout(function () { resolve(processPost()); }, pd);
           });
         }
+        if (prd) {
+          /* Response-only delay: the write lands NOW (processPost
+             applies and commits, and the response is snapshotted),
+             but the client only hears back after the delay — the
+             gap in which a poll adopts the landed write. */
+          var resp = processPost();
+          return new Promise(function (resolve) {
+            setTimeout(function () { resolve(resp); }, prd);
+          });
+        }
         return processPost();
       }
     }
@@ -1141,7 +1162,7 @@ function createFakeCloud() {
       text: function () { return Promise.resolve(''); },
     });
   }
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, setFailPost: setFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

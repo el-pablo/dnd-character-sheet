@@ -299,7 +299,20 @@ function mergeParty(adopted, server, localChars, pendingDeletes) {
     mergePartyChar(a, s, l);
     out.push(l);
   });
-  /* Local-only characters the server has never seen (pending adds). */
+  /* Local-only characters the server has never seen (pending adds).
+     Unlike mergeCombat / mergeMap, this loop keeps them
+     unconditionally (tombstoned ones aside) rather than only when
+     a pending upsert covers them — deliberately: every local-only
+     character has a pending upsert by construction. A character
+     added this session records one at the action; a stale
+     localStorage character gets one from the first-adopt seed in
+     adoptPartyDoc / partyInit. So the unconditional keep and the
+     !touched rule are the same set, and threading the pending
+     intents through mergeParty would change its signature for no
+     behavioural difference. If a local-only character ever shows
+     up here with no pending upsert, that is a missed action site
+     — the divergence guard in adoptPartyDoc (flush-success adopt,
+     empty queue) catches it instead. */
   Object.keys(lChars).forEach(function (id) {
     if (seen[id]) return;
     if (tomb.indexOf(id) !== -1) return; /* tombstoned: drop */

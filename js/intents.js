@@ -15,9 +15,10 @@
    They still exist for the 3-way merge (what did I touch since the
    baseline — the merge needs that to rebase), and for the
    first-adopt bootstrap (local-only entities get upsert/add intents
-   so pre-existing local state is not silently dropped — see
-   js/cloud.js seedPartyBootstrapIntents / js/map-sync.js
-   seedMapBootstrapIntents). Nothing else diffs at flush time.
+   so pre-existing local state is not silently dropped — the party
+   seed is inline in js/cloud.js adoptPartyDoc / partyInit, the map
+   seed is seedMapTokenIntents in js/map-sync.js). Nothing else
+   diffs at flush time.
 
    Ordering: intents are appended in action order and flushed in
    queue order, never regrouped or coalesced. That order matters:
@@ -35,15 +36,25 @@
    are dropped (the lost-200 safety net — a flush whose response
    never arrived: the server applied the ops, the next poll adopts
    them, and the intents must not be sent again). Only sound cases
-   are pruned: appendRoll by uid, updateCharacter by field equality,
-   upsertCharacter by id presence, deleteCharacter by tombstone or
-   absence, setRuleset by value, clearDiceLog by an empty log.
-   adjustHp is NEVER pruned — a relative delta cannot be recognised
-   from an HP value alone, so a re-sent adjustHp after a lost
-   response is the same residual double-apply hazard the diff
-   protocol already had (see SYNC_PROTOCOL.md §3). The drain on a
-   successful flush is what normally covers intents; pruning is the
-   backstop, not the mechanism.
+   are pruned, and only for intents that were actually SENT in a
+   batch whose outcome is unknown (see the unconfirmed lists
+   below): an intent that was never sent is pending work, and
+   dropping it because the adopted doc happens to match its value
+   reorders writes — a mis-click corrected while a POST is in
+   flight (conditions on, then off) would lose the final "off" and
+   re-send the "on". Even a sent intent is kept when an EARLIER
+   queued intent targets the same entity/field: the earlier intent
+   will still be sent and will overwrite the adopted value, so
+   this intent's value is the final one. (The review that asked
+   for this guard said "later"; its own example proves "earlier":
+   in [A: conditions ['Prone'], B: conditions []], B is the one
+   dropped and A is the one later re-sent.) adjustHp is NEVER
+   pruned — a relative delta cannot be recognised from an HP value
+   alone, so a re-sent adjustHp after a lost response is the same
+   residual double-apply hazard the diff protocol already had
+   (see SYNC_PROTOCOL.md §3). The drain on a successful flush is
+   what normally covers intents; pruning is the backstop, not the
+   mechanism.
 
    Field intents: most field edits go through
    recordCharacterFieldChanges(charId, before, after), which diffs
@@ -63,6 +74,103 @@
 var partyIntents = [];
 var combatIntents = [];
 var mapIntents = [];
+
+/* Intents whose batch was sent but whose outcome is unknown: the
+   POST timed out, errored, or its response has not arrived yet.
+   The flush marks the sent batch when it POSTs and clears it when
+   the outcome is known (200: the drain covers them; 409: they did
+   not land). While a batch is in flight it is unconfirmed too, so
+   a poll that adopts the landed write can prune it — that is the
+   backstop working. An intent that was never sent is never in
+   this list and is never a prune candidate. The lists hold the
+   same op objects as the queues (identity, not copies). */
+var partyUnconfirmed = [];
+var combatUnconfirmed = [];
+var mapUnconfirmed = [];
+function markUnconfirmed(list, sent) {
+  if (!sent || !sent.length) return;
+  sent.forEach(function (op) { if (list.indexOf(op) === -1) list.push(op); });
+}
+function resolveUnconfirmed(list, sent) {
+  if (!sent || !sent.length) return;
+  sent.forEach(function (op) {
+    var i = list.indexOf(op);
+    if (i !== -1) list.splice(i, 1);
+  });
+}
+function markPartyIntentsUnconfirmed(sent) { markUnconfirmed(partyUnconfirmed, sent); }
+function resolvePartyIntentsUnconfirmed(sent) { resolveUnconfirmed(partyUnconfirmed, sent); }
+function markCombatIntentsUnconfirmed(sent) { markUnconfirmed(combatUnconfirmed, sent); }
+function resolveCombatIntentsUnconfirmed(sent) { resolveUnconfirmed(combatUnconfirmed, sent); }
+function markMapIntentsUnconfirmed(sent) { markUnconfirmed(mapUnconfirmed, sent); }
+function resolveMapIntentsUnconfirmed(sent) { resolveUnconfirmed(mapUnconfirmed, sent); }
+
+/* Remove the sent intents from a queue BY IDENTITY — never by
+   count. A concurrent prune can shorten the queue while a POST is
+   in flight, so splice(0, sent.length) after the 200 would delete
+   intents that were never sent (the damage and the notes edit in
+   the review's example). Used by the flush 200 handlers and the
+   beacon paths, and by the fuzzer's drain (tests/independent/
+   convergence.js) so both run the same code. */
+function drainSentIntents(queue, sent) {
+  if (!sent || !sent.length) return queue;
+  return queue.filter(function (op) { return sent.indexOf(op) === -1; });
+}
+
+/* What an intent targets, as "store:entity:field" keys. An
+   entity-wide intent (upsert / add / delete / remove) targets
+   "store:entity:*", which overlaps every field of that entity;
+   a scalar (ruleset, grid, name, dm, image, deletedTokens) is
+   "store:scalar:*". Two intents overlap when they share a store
+   and an entity and either side is entity-wide or names the same
+   field. The prune guard (see the header) never drops an intent
+   when an EARLIER queued intent overlaps it. */
+function intentTargetKeys(store, op) {
+  if (!op || typeof op.op !== 'string') return [];
+  if (store === 'party') {
+    switch (op.op) {
+      case 'adjustHp': return ['party:' + op.id + ':hp'];
+      case 'appendRoll': case 'clearDiceLog': return ['party:' + op.id + ':diceLog'];
+      case 'updateCharacter': return Object.keys(op.fields || {}).map(function (f) { return 'party:' + op.id + ':' + f; });
+      case 'upsertCharacter': return ['party:' + (op.character && op.character.id) + ':*'];
+      case 'deleteCharacter': return ['party:' + op.id + ':*'];
+      case 'setRuleset': return ['party:ruleset:*'];
+      default: return [];
+    }
+  }
+  if (store === 'combat') {
+    switch (op.op) {
+      case 'setScalar': return ['combat:scalar:' + op.key];
+      case 'addEntry': return ['combat:' + (op.entry && op.entry.id) + ':*'];
+      case 'updateEntry': return Object.keys(op.fields || {}).map(function (f) { return 'combat:' + op.id + ':' + f; });
+      case 'removeEntry': return ['combat:' + op.id + ':*'];
+      default: return [];
+    }
+  }
+  switch (op.op) {
+    case 'moveToken': return ['map:' + op.tokenId + ':pos'];
+    case 'claimToken': case 'releaseClaim': return ['map:' + op.tokenId + ':owner'];
+    case 'setGrid': return ['map:grid:*'];
+    case 'setImage': return ['map:image:*'];
+    case 'setName': return ['map:name:*'];
+    case 'setDm': return ['map:dm:*'];
+    case 'addToken': return ['map:' + (op.token && op.token.id) + ':*'];
+    case 'deleteToken': return ['map:' + op.tokenId + ':*'];
+    case 'clearDeletedTokens': return ['map:deletedTokens:*'];
+    case 'updateToken': return Object.keys(op.fields || {}).map(function (f) { return 'map:' + op.tokenId + ':' + f; });
+    default: return [];
+  }
+}
+function intentTargetsOverlap(keysA, keysB) {
+  for (var i = 0; i < keysA.length; i++) {
+    for (var j = 0; j < keysB.length; j++) {
+      var a = keysA[i].split(':'), b = keysB[j].split(':');
+      if (a[0] !== b[0] || a[1] !== b[1]) continue;
+      if (a[2] === '*' || b[2] === '*' || a[2] === b[2]) return true;
+    }
+  }
+  return false;
+}
 
 function intentWarn(msg) {
   try { if (typeof console !== 'undefined' && console.warn) console.warn('[intents] ' + msg); } catch (e) {}
@@ -156,50 +264,71 @@ function recordCharacterFieldChanges(charId, before, after, includeHp) {
 }
 
 /* Drop pending party intents the adopted document already reflects
-   (the lost-200 backstop — see the header). adjustHp is never
-   pruned. Returns the number pruned. */
+   (the lost-200 backstop — see the header). Only intents that were
+   actually sent in a batch whose outcome is unknown are
+   candidates, and an intent is kept when an earlier queued intent
+   targets the same entity/field. adjustHp is never pruned.
+   Returns the number pruned. */
 function prunePartyIntents(adoptedDoc) {
   if (!adoptedDoc || !partyIntents.length) return 0;
   var chars = syncById(adoptedDoc.characters);
   var tomb = adoptedDoc.deletedCharacters || [];
   var ruleset = adoptedDoc.ruleset || '5e2014';
   var before = partyIntents.length;
-  partyIntents = partyIntents.filter(function (op) {
-    switch (op.op) {
-      case 'appendRoll': {
-        var ch = chars[op.id];
-        if (!ch) return true; /* character unknown: keep (server may reject not-found, handled on adopt) */
-        var log = Array.isArray(ch.diceLog) ? ch.diceLog : [];
-        for (var i = 0; i < log.length; i++) if (log[i] && log[i].uid === op.entry.uid) return false;
-        return true;
-      }
-      case 'updateCharacter': {
-        var c2 = chars[op.id];
-        if (!c2) return true;
-        return !Object.keys(op.fields).every(function (f) { return syncSame(c2[f], op.fields[f]); });
-      }
-      case 'upsertCharacter':
-        /* The character exists on the server in some version: the
-           add is satisfied (a re-upsert of a stale copy would
-           clobber a newer one). Later field intents carry any
-           subsequent edit. */
-        return !chars[op.character.id];
-      case 'deleteCharacter':
-        /* Tombstoned, or absent from the adopted doc: the delete's
-           effect is already there. */
-        return tomb.indexOf(op.id) === -1 && !!chars[op.id];
-      case 'setRuleset':
-        return ruleset !== op.ruleset;
-      case 'clearDiceLog': {
-        var c3 = chars[op.id];
-        if (!c3) return true;
-        return (Array.isArray(c3.diceLog) ? c3.diceLog.length : 0) > 0;
-      }
-      default:
-        return true; /* adjustHp and anything unknown: never prune */
+  var queue = partyIntents;
+  var targets = queue.map(function (op) { return intentTargetKeys('party', op); });
+  partyIntents = queue.filter(function (op, idx) {
+    /* Never sent: pending work, never a prune candidate. */
+    if (partyUnconfirmed.indexOf(op) === -1) return true;
+    if (!partyIntentReflected(op, chars, tomb, ruleset)) return true;
+    /* Reflected, but an earlier queued intent targets the same
+       thing: it will still be sent and will overwrite the adopted
+       value, so this intent's value is the final one — keep it. */
+    for (var j = 0; j < idx; j++) {
+      if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
+    resolveUnconfirmed(partyUnconfirmed, [op]);
+    return false;
   });
   return before - partyIntents.length;
+}
+/* Is this intent's effect already in the adopted doc? (The value
+   comparison only — the unconfirmed and earlier-intent guards live
+   in prunePartyIntents.) */
+function partyIntentReflected(op, chars, tomb, ruleset) {
+  switch (op.op) {
+    case 'appendRoll': {
+      var ch = chars[op.id];
+      if (!ch) return false; /* character unknown: keep (server may reject not-found, handled on adopt) */
+      var log = Array.isArray(ch.diceLog) ? ch.diceLog : [];
+      for (var i = 0; i < log.length; i++) if (log[i] && log[i].uid === op.entry.uid) return true;
+      return false;
+    }
+    case 'updateCharacter': {
+      var c2 = chars[op.id];
+      if (!c2) return false;
+      return Object.keys(op.fields).every(function (f) { return syncSame(c2[f], op.fields[f]); });
+    }
+    case 'upsertCharacter':
+      /* The character exists on the server in some version: the
+         add is satisfied (a re-upsert of a stale copy would
+         clobber a newer one). Later field intents carry any
+         subsequent edit. */
+      return !!chars[op.character.id];
+    case 'deleteCharacter':
+      /* Tombstoned, or absent from the adopted doc: the delete's
+         effect is already there. */
+      return tomb.indexOf(op.id) !== -1 || !chars[op.id];
+    case 'setRuleset':
+      return ruleset === op.ruleset;
+    case 'clearDiceLog': {
+      var c3 = chars[op.id];
+      if (!c3) return false;
+      return (Array.isArray(c3.diceLog) ? c3.diceLog.length : 0) === 0;
+    }
+    default:
+      return false; /* adjustHp and anything unknown: never prune */
+  }
 }
 
 /* ---- Combat ------------------------------------------------------- */
@@ -240,36 +369,49 @@ function recordCombatIntent(op) {
 }
 
 /* Drop pending combat intents the adopted document already
-   reflects. setScalar and updateEntry are pruned by value equality;
-   addEntry by id presence; removeEntry by tombstone or absence. */
+   reflects. Same guards as the party prune (see the header):
+   only sent-but-unconfirmed intents are candidates, and an
+   intent is kept when an earlier queued intent targets the same
+   entity/field. */
 function pruneCombatIntents(adoptedDoc) {
   if (!adoptedDoc || !combatIntents.length) return 0;
   var entries = syncById(adoptedDoc.entries);
   var tomb = adoptedDoc.deletedEntries || [];
   var before = combatIntents.length;
-  combatIntents = combatIntents.filter(function (op) {
-    switch (op.op) {
-      case 'setScalar': {
-        var cur = op.key === 'fightMode' ? !!adoptedDoc.fightMode : adoptedDoc[op.key];
-        if (op.key === 'round') cur = adoptedDoc.round || 1;
-        if (op.key === 'current') cur = adoptedDoc.current || 0;
-        if (op.key === 'active' || op.key === 'started') cur = !!adoptedDoc[op.key];
-        return cur !== op.value;
-      }
-      case 'addEntry':
-        return !entries[op.entry.id];
-      case 'updateEntry': {
-        var e = entries[op.id];
-        if (!e) return true;
-        return !Object.keys(op.fields).every(function (f) { return syncSame(e[f], op.fields[f]); });
-      }
-      case 'removeEntry':
-        return tomb.indexOf(op.id) === -1 && !!entries[op.id];
-      default:
-        return true;
+  var queue = combatIntents;
+  var targets = queue.map(function (op) { return intentTargetKeys('combat', op); });
+  combatIntents = queue.filter(function (op, idx) {
+    if (combatUnconfirmed.indexOf(op) === -1) return true;
+    if (!combatIntentReflected(op, adoptedDoc, entries, tomb)) return true;
+    for (var j = 0; j < idx; j++) {
+      if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
+    resolveUnconfirmed(combatUnconfirmed, [op]);
+    return false;
   });
   return before - combatIntents.length;
+}
+function combatIntentReflected(op, adoptedDoc, entries, tomb) {
+  switch (op.op) {
+    case 'setScalar': {
+      var cur = op.key === 'fightMode' ? !!adoptedDoc.fightMode : adoptedDoc[op.key];
+      if (op.key === 'round') cur = adoptedDoc.round || 1;
+      if (op.key === 'current') cur = adoptedDoc.current || 0;
+      if (op.key === 'active' || op.key === 'started') cur = !!adoptedDoc[op.key];
+      return cur === op.value;
+    }
+    case 'addEntry':
+      return !!entries[op.entry.id];
+    case 'updateEntry': {
+      var e = entries[op.id];
+      if (!e) return false;
+      return Object.keys(op.fields).every(function (f) { return syncSame(e[f], op.fields[f]); });
+    }
+    case 'removeEntry':
+      return tomb.indexOf(op.id) !== -1 || !entries[op.id];
+    default:
+      return false;
+  }
 }
 
 /* ---- Map ---------------------------------------------------------- */
@@ -332,61 +474,76 @@ function recordMapIntent(op) {
   return true;
 }
 
-/* Drop pending map intents the adopted document already reflects. */
+/* Drop pending map intents the adopted document already reflects.
+   Same guards as the party prune (see the header): only
+   sent-but-unconfirmed intents are candidates, and an intent is
+   kept when an earlier queued intent targets the same
+   entity/field. */
 function pruneMapIntents(adoptedDoc) {
   if (!adoptedDoc || !mapIntents.length) return 0;
   var tokens = syncById(adoptedDoc.tokens);
   var tomb = adoptedDoc.deletedTokens || [];
   var before = mapIntents.length;
-  mapIntents = mapIntents.filter(function (op) {
-    switch (op.op) {
-      case 'moveToken': {
-        var t = tokens[op.tokenId];
-        if (!t) return true;
-        return t.x !== op.x || t.y !== op.y;
-      }
-      case 'claimToken': {
-        var t2 = tokens[op.tokenId];
-        if (!t2) return true;
-        return (t2.ownerVisitorId || null) !== op.ownerVisitorId;
-      }
-      case 'releaseClaim': {
-        var t3 = tokens[op.tokenId];
-        if (!t3) return true;
-        return !!(t3.ownerVisitorId || null);
-      }
-      case 'setGrid': {
-        var g = (adoptedDoc.map && adoptedDoc.map.grid) || {};
-        return !syncSame(g, op.grid);
-      }
-      case 'setImage': {
-        var im = (adoptedDoc.map && adoptedDoc.map.image) || null;
-        return !syncSame(im, op.image);
-      }
-      case 'setName':
-        return (adoptedDoc.name || '') !== op.name;
-      case 'setDm': {
-        var dm = adoptedDoc.dm || { visitorId: null, claimedAt: null };
-        return !syncSame(dm, op.dm);
-      }
-      case 'addToken':
-        return !tokens[op.token.id];
-      case 'deleteToken': {
-        /* Tombstoned by charId, or the token itself gone: the
-           delete's effect is already there. */
-        if (tomb.indexOf(op.tokenId) !== -1) return false;
-        return !!tokens[op.tokenId];
-      }
-      case 'clearDeletedTokens':
-        return (adoptedDoc.deletedTokens || []).length > 0;
-      case 'updateToken': {
-        var t4 = tokens[op.tokenId];
-        if (!t4) return true;
-        return !Object.keys(op.fields).every(function (f) { return syncSame(t4[f], op.fields[f]); });
-      }
-      default:
-        return true;
+  var queue = mapIntents;
+  var targets = queue.map(function (op) { return intentTargetKeys('map', op); });
+  mapIntents = queue.filter(function (op, idx) {
+    if (mapUnconfirmed.indexOf(op) === -1) return true;
+    if (!mapIntentReflected(op, adoptedDoc, tokens, tomb)) return true;
+    for (var j = 0; j < idx; j++) {
+      if (intentTargetsOverlap(targets[idx], targets[j])) return true;
     }
+    resolveUnconfirmed(mapUnconfirmed, [op]);
+    return false;
   });
   return before - mapIntents.length;
+}
+function mapIntentReflected(op, adoptedDoc, tokens, tomb) {
+  switch (op.op) {
+    case 'moveToken': {
+      var t = tokens[op.tokenId];
+      if (!t) return false;
+      return t.x === op.x && t.y === op.y;
+    }
+    case 'claimToken': {
+      var t2 = tokens[op.tokenId];
+      if (!t2) return false;
+      return (t2.ownerVisitorId || null) === op.ownerVisitorId;
+    }
+    case 'releaseClaim': {
+      var t3 = tokens[op.tokenId];
+      if (!t3) return false;
+      return !(t3.ownerVisitorId || null);
+    }
+    case 'setGrid': {
+      var g = (adoptedDoc.map && adoptedDoc.map.grid) || {};
+      return syncSame(g, op.grid);
+    }
+    case 'setImage': {
+      var im = (adoptedDoc.map && adoptedDoc.map.image) || null;
+      return syncSame(im, op.image);
+    }
+    case 'setName':
+      return (adoptedDoc.name || '') === op.name;
+    case 'setDm': {
+      var dm = adoptedDoc.dm || { visitorId: null, claimedAt: null };
+      return syncSame(dm, op.dm);
+    }
+    case 'addToken':
+      return !!tokens[op.token.id];
+    case 'deleteToken': {
+      /* Tombstoned by charId, or the token itself gone: the
+         delete's effect is already there. */
+      if (tomb.indexOf(op.tokenId) !== -1) return true;
+      return !tokens[op.tokenId];
+    }
+    case 'clearDeletedTokens':
+      return (adoptedDoc.deletedTokens || []).length === 0;
+    case 'updateToken': {
+      var t4 = tokens[op.tokenId];
+      if (!t4) return false;
+      return Object.keys(op.fields).every(function (f) { return syncSame(t4[f], op.fields[f]); });
+    }
+    default:
+      return false;
+  }
 }

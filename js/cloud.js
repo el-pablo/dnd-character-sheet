@@ -397,11 +397,26 @@
     partyServerRev = +j.serverRev || 0;
     partyWriteId = j.writeId || null;
     /* Prune intents the adopted document already reflects — the
-       lost-200 safety net (the flush splices on a 200, so this only
+       lost-200 safety net (the flush drains on a 200, so this only
        fires when the response was lost after the ops landed). Then
        pending is simply "the queue is non-empty". */
     if (typeof prunePartyIntents === 'function') prunePartyIntents(partyAdopted);
     partyPending = (typeof partyIntents !== 'undefined') ? partyIntents.length > 0 : false;
+    /* Divergence guard (roadmap item 2 follow-up): after a
+       flush-success adopt with an empty queue, the local state
+       must match the adopted doc exactly — a local field change
+       with no recorded intent would otherwise survive every
+       merge and never be sent (the old diff would have sent
+       it). Warn here; the harness asserts the same after every
+       sync case. */
+    if (opts && opts.flushed && partyIntents.length === 0 && typeof diffParty === 'function') {
+      try {
+        var divergence = diffParty(partyAdopted, state.characters, state.ruleset);
+        if (divergence && divergence.ops && divergence.ops.length) {
+          try { console.warn('[sync] divergence after flush: local party state differs from the adopted doc with an empty intent queue — a local change has no recorded intent: ' + JSON.stringify(divergence.ops.map(function (o) { return o.op; }))); } catch (e) {}
+        }
+      } catch (e) {}
+    }
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as
        this-session rolls — except on the first adopt (see above). */
@@ -464,6 +479,11 @@
     partyPending = true;
     partyInFlight = true;
     setStatus('Saving to cloud…');
+    /* The sent batch's outcome is unknown until the response
+       arrives: mark it unconfirmed (js/intents.js) so a poll that
+       adopts the landed write can prune it — and so the prune
+       never drops an intent that was never sent. */
+    if (typeof markPartyIntentsUnconfirmed === 'function') markPartyIntentsUnconfirmed(sent);
     return postJson('/api/party', { baseRev: partyServerRev, ops: sent }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
@@ -472,11 +492,17 @@
         partyConflict = false;
         partyConflictAttempts = 0;
         partyRetryDelay = 2000;
-        /* The ops just flushed landed: splice exactly the sent
-           count (intents recorded during the flush stay queued).
-           Rejected ops are spliced too — the adopt below reverts
-           the local state for them. */
-        if (typeof partyIntents !== 'undefined') partyIntents.splice(0, sent.length);
+        /* The ops just flushed landed: drain them BY IDENTITY
+           (intents recorded during the flush stay queued — a
+           count splice would delete them if a concurrent prune
+           shortened the queue). The outcome is known, so they
+           leave the unconfirmed set too. Rejected ops are
+           drained too — the adopt below reverts the local state
+           for them. */
+        if (typeof partyIntents !== 'undefined') {
+          partyIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(partyIntents, sent) : partyIntents.filter(function (op) { return sent.indexOf(op) === -1; });
+        }
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
         /* The response document already contains the ops just flushed:
            adopt it as the new baseline WITHOUT merging (see
            adoptPartyDoc) — merging would rebase my own delta onto a
@@ -497,9 +523,14 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
-        /* Someone else wrote first: adopt their document, rebase our
-           pending ops onto it (the diff recomputes against the fresh
-           copy), and retry — bounded, then surface it. */
+        /* Someone else wrote first: the sent ops did NOT land
+           (outcome known), so they leave the unconfirmed set
+           before the adopt — the prune in the adopt must not
+           drop them as "already reflected". Then adopt their
+           document, rebase our pending ops onto it (the diff
+           recomputes against the fresh copy), and retry —
+           bounded, then surface it. */
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
         adoptPartyDoc(j);
         partyConflictAttempts++;
         if (partyConflictAttempts <= 3) return flushPartyOps(true);
@@ -509,6 +540,11 @@
         return false;
       }
       if (j && j.error === 'blob_not_configured') {
+        /* No store: the POST never happened, so the ops did not
+           land — the outcome is known, clear the unconfirmed
+           set (they stay queued; the store being absent is
+           sticky, so no flush will re-send them). */
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
         partyKnownAbsent = true;
         cloudConfigured = false;
         setLocalStatus();
@@ -625,6 +661,11 @@
        shows live HP. Outside a fight the party is not polled. */
     if (!partyInitDone || partyKnownAbsent) return Promise.resolve(false);
     if (!(combat.active || fightMode)) return Promise.resolve(false);
+    /* Never poll while our own POST is in flight: the poll's adopt
+       would prune the landed head of the queue, and the 200
+       handler's drain would then delete intents recorded during
+       the flight. The next tick picks the write up. */
+    if (partyInFlight) return Promise.resolve(false);
     if (revs) {
       var r = revs.party;
       if (r && r.rev === partyServerRev && (r.writeId || null) === (partyWriteId || null)) return Promise.resolve(false);
@@ -650,7 +691,10 @@
        intents are treated as landed (the same best-effort semantics
        as before); if it refused, they stay queued for the retry. */
     if (ok && typeof partyIntents !== 'undefined') {
-      partyIntents.splice(0, sent.length);
+      /* Identity drain (see flushPartyOps): the slice-to-splice is
+         synchronous here so a count splice could not interleave,
+         but the same helper keeps both paths honest. */
+      partyIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(partyIntents, sent) : partyIntents.filter(function (op) { return sent.indexOf(op) === -1; });
       partyPending = partyIntents.length > 0;
     }
     return ok;
@@ -763,7 +807,7 @@
   /* Adopt a server combat document with the 3-way merge (see
      adoptPartyDoc). When this session made no combat edits, the server
      is the truth for a fresh load. */
-  function adoptCombatDoc(j, rejected) {
+  function adoptCombatDoc(j, rejected, opts) {
     var serverDoc = combatDocFrom(j);
     if (rejected && rejected.length) {
       var drop = {};
@@ -805,11 +849,26 @@
     combatWriteId = j.writeId || null;
     /* Prune intents the adopted document already reflects — the
        lost-200 safety net — then pending is simply "the queue is
-       non-empty". (Combat has no flush-success {flushed:true} path:
-       adoptCombatDoc always merges, and the merge is a no-op when
-       local == adopted, which is how combat avoids double-apply.) */
+       non-empty". (Combat always merges — there is no flush-success
+       alreadyMine shortcut as in adoptPartyDoc: the merge is a
+       no-op when local == adopted, which is how combat avoids
+       double-apply. The {flushed:true} flag is only for the
+       divergence guard below.) */
     if (typeof pruneCombatIntents === 'function') pruneCombatIntents(combatAdopted);
     combatPending = (typeof combatIntents !== 'undefined') ? combatIntents.length > 0 : false;
+    /* Divergence guard (see adoptPartyDoc): after a flush-success
+       adopt with an empty queue, the local combat state must match
+       the adopted doc exactly — a local change with no recorded
+       intent would otherwise survive every merge and never be
+       sent. */
+    if (opts && opts.flushed && combatIntents.length === 0 && typeof diffCombat === 'function') {
+      try {
+        var combatDivergence = diffCombat(combatAdopted, combat, fightMode);
+        if (combatDivergence && combatDivergence.ops && combatDivergence.ops.length) {
+          try { console.warn('[sync] divergence after flush: local combat state differs from the adopted doc with an empty intent queue — a local change has no recorded intent: ' + JSON.stringify(combatDivergence.ops.map(function (o) { return o.op; }))); } catch (e) {}
+        }
+      } catch (e) {}
+    }
     requestCombatRender();
   }
   function scheduleCombatRetry() {
@@ -840,6 +899,10 @@
     combatPending = true;
     combatInFlight = true;
     setCombatStatus('Saving combat…');
+    /* Mark the sent batch unconfirmed (see flushPartyOps): a poll
+       that adopts the landed write can prune it, and the prune
+       never drops an intent that was never sent. */
+    if (typeof markCombatIntentsUnconfirmed === 'function') markCombatIntentsUnconfirmed(sent);
     return postJson('/api/combat', { baseRev: combatServerRev, ops: sent }).then(function (res) {
       combatInFlight = false;
       var j = res.j;
@@ -848,10 +911,13 @@
         combatConflict = false;
         combatConflictAttempts = 0;
         combatRetryDelay = 2000;
-        /* The ops just flushed landed: splice exactly the sent
-           count (intents recorded during the flush stay queued). */
-        if (typeof combatIntents !== 'undefined') combatIntents.splice(0, sent.length);
-        adoptCombatDoc(j, j.rejected);
+        /* Drain BY IDENTITY (see flushPartyOps) and clear the
+           unconfirmed set — the outcome is known. */
+        if (typeof combatIntents !== 'undefined') {
+          combatIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(combatIntents, sent) : combatIntents.filter(function (op) { return sent.indexOf(op) === -1; });
+        }
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
+        adoptCombatDoc(j, j.rejected, { flushed: true });
         noteSaved();
         if (combatPending) {
           if (combatFlushStreak < 2) {
@@ -865,6 +931,10 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
+        /* The sent ops did NOT land (outcome known): clear the
+           unconfirmed set before the adopt, so the prune in it
+           must not drop them as "already reflected". */
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
         adoptCombatDoc(j);
         combatConflictAttempts++;
         if (combatConflictAttempts <= 3) return flushCombatOps(true);
@@ -874,6 +944,9 @@
         return false;
       }
       if (j && j.error === 'blob_not_configured') {
+        /* No store: the POST never happened, so the ops did not
+           land — clear the unconfirmed set (see flushPartyOps). */
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
         combatCloudKnownAbsent = true;
         combatCloudConfigured = false;
         setCombatStatus(COMBAT_LOCAL);
@@ -900,6 +973,11 @@
   function combatFetchIfMoved(revs) {
     if (typeof combat === 'undefined' || !origSaveCombat) return Promise.resolve(false);
     if (!combatInitDone || combatCloudKnownAbsent) return Promise.resolve(false);
+    /* Never poll while our own POST is in flight (see
+       partyFetchIfMoved): the poll's adopt would prune the landed
+       head of the queue and the 200 drain would delete intents
+       recorded during the flight. */
+    if (combatInFlight) return Promise.resolve(false);
     if (revs) {
       var r = revs.combat;
       if (r && r.rev === combatServerRev && (r.writeId || null) === (combatWriteId || null)) return Promise.resolve(false);
@@ -1002,7 +1080,8 @@
        intents are treated as landed; if it refused, they stay
        queued for the retry. */
     if (ok && typeof combatIntents !== 'undefined') {
-      combatIntents.splice(0, sent.length);
+      /* Identity drain (see flushCombatOps). */
+      combatIntents = (typeof drainSentIntents === 'function') ? drainSentIntents(combatIntents, sent) : combatIntents.filter(function (op) { return sent.indexOf(op) === -1; });
       combatPending = combatIntents.length > 0;
     }
     return ok;
@@ -1147,11 +1226,18 @@
     isCloud: function () { return combatCloudConfigured; },
     statusText: function () { return window.__combatSyncText; },
     /* Called by js/intents.js when a combat intent is recorded. */
-    markDirty: function () { combatPending = true; combatFlushStreak = 0; queueCombatSave(); startSyncPoller(); }
+    markDirty: function () { combatPending = true; combatFlushStreak = 0; queueCombatSave(); startSyncPoller(); },
+    /* Read-only introspection for the harness divergence guard
+       (review fix 5): the last server doc adopted, cloned so a
+       caller cannot mutate sync state. */
+    debugAdopted: function () { return combatAdopted ? syncClone(combatAdopted) : null; }
   };
   window.DND_CLOUD = {
     saveNow: function () { return flushPartyOps(false); },
     partyReady: function () { return partyInitDone; },
+    /* Read-only introspection for the harness divergence guard
+       (review fix 5): the last server doc adopted, cloned. */
+    debugAdopted: function () { return partyAdopted ? syncClone(partyAdopted) : null; },
     init: function () {
       recordVisit();
       refreshVisitorCount(true);
