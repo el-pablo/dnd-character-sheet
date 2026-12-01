@@ -2903,20 +2903,191 @@ async function syncIntent409Lost200(ctx) {
   /* A's retry fires with the stale baseRev, gets a 409, adopts
      (pruning both landed intents) and resolves; the queue empties. */
   await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'A queue did not drain after the 409 retry');
-  /* Server-side assertions only: A's LOCAL New Hero stays at the
-     pre-adopt HP (the merge keeps the live local object for a
-     character absent from the baseline) until the next rev-moving
-     adopt — a known residual, recorded in STATUS.md. The server
-     must hold B's damage (HP 3, not the re-sent 10) and A's
-     condition, at rev 3 — a re-sent upsert would put rev 4 and
-     New Hero back to 10. */
+  /* The 409 adopt refreshes the dropped ADD from the adopted doc,
+     so A's LOCAL New Hero must match the server (3 HP, not the
+     pre-adopt 10): the refresh is what fixes the stale local copy,
+     and asserting it here covers the refresh. */
   var serverHero = syncServerChars(ctx, 'New Hero') || {};
   var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aHero = syncCharByName(a, 'New Hero') || {};
   ctx.actual = {
     serverHeroHp: (serverHero.hp || {}).current,
     serverHeroTemp: (serverHero.hp || {}).temp,
     serverConditions: (serverF.conditions || []).join(','),
     serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    aHeroHp: (aHero.hp || {}).current,
+  };
+}
+
+/* 409 drops a whole-sheet replace (PR #3 third review, 1 Dec 2026):
+   B rolls (moves the rev), then A replaces the Fighter in place
+   with a Foundry import (same id, name and level changed) and
+   flushes with a stale baseRev, so the POST 409s. The prune must
+   NOT drop the replace as "already reflected" — the id existed
+   before the op was recorded, so existence proves nothing — and
+   the pruned-add refresh must not overwrite the local copy with
+   the server's. FAILS on the unfixed code (the import vanishes
+   from both sides: server "Test Fighter:5", local "Test Fighter:5",
+   queue 0). */
+async function syncIntent409ReplaceSheet(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B rolls on the WARLOCK (bumps the party rev) so A's flush will
+  // 409. Deliberately not on the Fighter: a whole-sheet replace
+  // overwrites the target's dice log, so a roll on the Fighter
+  // would be wiped by the replace and the divergence guard would
+  // (rightly) flag B's local roll as uncovered.
+  syncOpenSheet(b, 'Test Warlock');
+  syncRollAbility(b, 'cha', 14); // 14 + 4 = 18
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.diceLog && w.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold B\'s roll');
+  var revAfterRoll = fc.store.party.serverRev;
+  // A replaces the Fighter in place with a Foundry import: same id,
+  // new name and level. This is what the "Replace sheet" handler
+  // does (bindings.js: replace the object in state.characters,
+  // record the upsert tagged _replace, save, re-render) minus the
+  // file read and confirm modal, which the harness cannot drive.
+  syncOpenSheet(a, 'Test Fighter');
+  a.runInCtx('(function () { var chars = state.characters; var i = -1; for (var k = 0; k < chars.length; k++) if (chars[k].name === "Test Fighter") i = k; if (i === -1) throw new Error("Fighter not found"); var c = JSON.parse(JSON.stringify(chars[i])); c.name = "Imported Fighter"; c.level = 9; chars[i] = c; recordPartyIntent({ op: "upsertCharacter", character: c, _replace: true }); save(); renderSheet(); })()');
+  // A's flush 409s on the stale baseRev, adopts, retries with the
+  // fresh baseRev. Wait for the retry to land (rev +1).
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev === revAfterRoll + 1 ? true : null;
+    }, 10000, 'server party to hold A\'s replace (rev +1)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || syncServerChars(ctx, 'Imported Fighter') || {};
+  var aF = null;
+  try { aF = syncCharByName(a, 'Imported Fighter'); } catch (e) { try { aF = syncCharByName(a, 'Test Fighter'); } catch (e2) { aF = {}; } }
+  ctx.actual = {
+    serverName: serverF.name,
+    serverLevel: serverF.level,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    aName: aF.name,
+    aLevel: aF.level,
+    aQueue: a.runInCtx('partyIntents.length'),
+  };
+}
+
+/* Non-numeric appendRoll blocks the queue (PR #3 third review, 1 Dec
+   2026): A casts a cantrip (total "—") then a levelled spell (total
+   "Cast"). The server rejects both totals with a 400 for the whole
+   batch, and the flush treats a 400 as transient — so on the unfixed
+   code the slot spend never lands and the queue stays blocked until
+   reload. The fix drops the non-numeric appendRoll at record time,
+   so only the slot spend (updateCharacter) is sent and it lands.
+   FAILS on the unfixed code (server slots stay 1, rev stays 1,
+   queue stays non-empty). The cast announcements stay in the LOCAL
+   log on both versions — only the sync intent is dropped. */
+async function syncIntentSpellCastBlocksQueue(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  syncOpenSheet(a, 'Test Warlock');
+  a.switchTab('spells');
+  a.clickData('data-cast', '0'); // Eldritch Blast (cantrip): total "—"
+  a.clickData('data-cast', '2'); // Hunger of Hadar (level 3): total "Cast"
+  // The slot spend lands on the fixed code (one flush, ~800ms
+  // debounce + POST). On the unfixed code the batch 400s and the
+  // retry loop re-400s, so the spend never lands — wait long
+  // enough to tell the two apart, then read the actuals.
+  try {
+    await waitFor(function () {
+      var w = syncServerChars(ctx, 'Test Warlock');
+      return w && w.spellSlots && w.spellSlots['3'] && w.spellSlots['3'].used === 2 ? true : null;
+    }, 6000, 'server Warlock to hold the slot spend');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverW = syncServerChars(ctx, 'Test Warlock') || {};
+  var aW = syncCharByName(a, 'Test Warlock') || {};
+  ctx.actual = {
+    serverSlots3Used: ((serverW.spellSlots || {})['3'] || {}).used,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    aQueue: a.runInCtx('partyIntents.length'),
+    aLocalLog: (aW.diceLog || []).length,
+    serverLog: (serverW.diceLog || []).length,
+  };
+}
+
+// Edit a character's notes through the sheet's own UI: open the
+// sheet, unlock the notes section, type into the textarea, fire
+// change (blur) — the [data-f] handler records the updateCharacter
+// intent and saves.
+function syncEditNotes(s, name, text) {
+  syncOpenSheet(s, name);
+  var lockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+  var lockBtn = lockBtns.find(function (e) { return e.getAttribute('data-locktoggle') === 'notes'; });
+  if (lockBtn && /Edit/.test(lockBtn.textContent || '')) lockBtn.click();
+  var tas = s.doc.querySelectorAll('[data-f]');
+  var ta = tas.find(function (e) { return e.getAttribute('data-f') === 'notes'; });
+  if (!ta) throw new Error('notes textarea not found for ' + name);
+  ta.value = text;
+  ta.dispatch('change');
+}
+
+/* Pruned-add refresh discards a later queued edit (PR #3 third
+   review, 1 Dec 2026): after the lost 200, A edits New Hero's
+   notes, then B writes, and A's flush 409s. The refresh replaces
+   A's local New Hero with the adopted copy — wiping the notes edit
+   from the UI — and the flush-success adopt then keeps the stale
+   local value, so the sheet never converges back. The fix folds the
+   still-queued intents onto the refreshed clone. FAILS on the
+   unfixed code (A's local notes stay "" while the server holds
+   "A typed this"). */
+async function syncIntent409RefreshKeepsLaterEdit(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  /* A fight must be running for the party to be polled at all
+     (partyFetchIfMoved returns early outside a fight). */
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.runInCtx('combat.active') ? true : null; }, 8000, 'B did not adopt the fight');
+  /* Two intents in one flush batch: the toggle's save() queues the
+     flush, the add's save() resets the same 800ms timer. */
+  syncToggleCondition(a, 'Test Fighter', 'Prone');
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop');
+  /* Arm the fault before the 800ms debounce fires: the POST lands
+     but its response is lost. */
+  fc.applyThenFailPost('party', true);
+  await waitFor(function () { var p = fc.store.party; return p && p.serverRev === 2 ? true : null; }, 8000, 'A lost-200 batch did not land (rev 2)');
+  /* A edits New Hero's notes BEFORE the ~2s retry fires: the edit
+     is still queued when the 409 adopt refreshes the dropped add. */
+  syncEditNotes(a, 'New Hero', 'A typed this');
+  /* B adopts the batch, then deals 7 damage to New Hero (10 -> 3). */
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.T.state.characters.length === 3 ? true : null; }, 8000, 'B did not adopt the new character');
+  syncDmDamage(b, 'New Hero', 7);
+  await b.runInCtx('window.DND_CLOUD.saveNow()');
+  await waitFor(function () { var p = fc.store.party; return p && p.serverRev === 3 ? true : null; }, 8000, 'B damage did not land (rev 3)');
+  /* A's retry fires with the stale baseRev, gets a 409, adopts
+     (pruning both landed intents, refreshing the dropped add) and
+     resolves; the chained retry sends the notes edit. */
+  await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'A queue did not drain after the 409 retry');
+  await waitFor(function () { var p = fc.store.party; return p && p.serverRev === 4 ? true : null; }, 10000, 'A notes edit did not land (rev 4)');
+  await sleep(300);
+  var serverHero = syncServerChars(ctx, 'New Hero') || {};
+  var aHero = syncCharByName(a, 'New Hero') || {};
+  ctx.actual = {
+    serverNotes: serverHero.notes || '',
+    aNotes: aHero.notes || '',
+    serverHeroHp: (serverHero.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    aQueue: a.runInCtx('partyIntents.length'),
   };
 }
 
@@ -2973,6 +3144,9 @@ var SYNC_SCENARIOS = {
   'sync-intent-prune-unsent-map': syncIntentPruneUnsentMap,
   'sync-intent-splice-after-prune': syncIntentSpliceAfterPrune,
   'sync-intent-409-lost-200': syncIntent409Lost200,
+  'sync-intent-409-replace-sheet': syncIntent409ReplaceSheet,
+  'sync-intent-spell-cast-blocks-queue': syncIntentSpellCastBlocksQueue,
+  'sync-intent-409-refresh-keeps-later-edit': syncIntent409RefreshKeepsLaterEdit,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 
@@ -3039,7 +3213,7 @@ async function assertNoUncoveredChanges(sheets, fc, fail) {
     var expr;
     if (store === 'party') {
       s.runInCtx('globalThis.__guardServer = ' + serverJson + ';');
-      expr = '(function () { var adopted = window.DND_CLOUD.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffParty(adopted, state.characters, state.ruleset).ops; var bad = ops.filter(function (op) { if (op.op === "adjustHp") { var sc = null, lc = null; (server.characters || []).forEach(function (c) { if (c.id === op.id) sc = c; }); state.characters.forEach(function (c) { if (c.id === op.id) lc = c; }); return !(sc && lc && syncSame(sc.hp, lc.hp)); } return !partyIntentReflected(op, syncById(server.characters), server.deletedCharacters || [], server.ruleset || "5e2014"); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.id || (o.character && o.character.id) || ""); })); })()';
+      expr = '(function () { var adopted = window.DND_CLOUD.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffParty(adopted, state.characters, state.ruleset).ops; var bad = ops.filter(function (op) { if (op.op === "appendRoll" && !isFinite(+((op.entry || {}).total))) return false; if (op.op === "adjustHp") { var sc = null, lc = null; (server.characters || []).forEach(function (c) { if (c.id === op.id) sc = c; }); state.characters.forEach(function (c) { if (c.id === op.id) lc = c; }); return !(sc && lc && syncSame(sc.hp, lc.hp)); } return !partyIntentReflected(op, syncById(server.characters), server.deletedCharacters || [], server.ruleset || "5e2014"); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.id || (o.character && o.character.id) || ""); })); })()';
     } else if (store === 'combat') {
       s.runInCtx('globalThis.__guardServer = ' + serverJson + ';');
       expr = '(function () { var adopted = window.DND_COMBAT_SYNC.debugAdopted(); var server = globalThis.__guardServer; if (!adopted || !server) return "[]"; var ops = diffCombat(adopted, combat, fightMode).ops; var bad = ops.filter(function (op) { return !combatIntentReflected(op, server, syncById(server.entries), server.deletedEntries || []); }); return JSON.stringify(bad.map(function (o) { return o.op + ":" + (o.id || (o.entry && o.entry.id) || o.key || ""); })); })()';
@@ -3251,9 +3425,10 @@ function runCaseGuardCheck(s, fc, fail) {
          still recorded and still flushed; the fold just has nothing
          to predict from them. Skipping also avoids the fold
          throwing on a non-numeric roll total — a cast announcement
-         logs total "—", which the server itself rejects; that is a
-         separate product bug, recorded in STATUS.md, not a guard
-         matter.) */
+         logs total "—", which the client now drops at record time:
+         the entry stays in the local log and never syncs, by
+         design, pending the separate product decision on cast
+         announcements.) */
       if (op.op === 'appendRoll' || op.op === 'clearDiceLog') return;
       var res;
       try { res = foldCloud.applyOp(store, folded, op); } catch (e) { problems.push(store + ': intent ' + (op.op || '?') + ' threw in the fold: ' + e.message); return; }

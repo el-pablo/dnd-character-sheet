@@ -1269,14 +1269,19 @@ function flushBrowser(b, store) {
         conflicts++;
         run.stats.conflicts409++;
         if (conflicts > 3) return { status: 'conflict' };
-        /* The sent ops did NOT land (outcome known): clear the
-           unconfirmed set before the adopt, so the prune in the
-           adopt's merge must not drop them. */
-        if (b.model === 'current' && b.ic) resolveUnconfirmed(b, store, produced.ops);
+        /* The sent ops did NOT land (outcome known). Adopt FIRST,
+           then resolve the unconfirmed set — the order the client
+           uses since the 409 adopt-first fix (PR #3 round 2): the
+           adopt's prune must see the sent ops as still
+           unconfirmed. (This branch never prunes and adoptMerge
+           does not touch the unconfirmed set, so the swap is
+           behaviourally neutral today; the order is kept so the
+           fuzzer stays faithful to the client.) */
         var oldAdopted = b.adopted[store];
         b.adopted[store] = stripResponse(clone(j));
         if (store === 'combat') b.fightMode = !!b.adopted[store].fightMode;
         adoptMerge(b, store, oldAdopted, b.adopted[store]);
+        if (b.model === 'current' && b.ic) resolveUnconfirmed(b, store, produced.ops);
         continue;
       }
       return { status: 'error', statusCode: res.status };
@@ -1820,7 +1825,11 @@ async function runConvergence(opts) {
 
 /* ---- CLI ---- */
 function parseArgs(argv) {
-  var opts = { seed: DEFAULT_SEED, steps: 150, browsers: 3, model: 'current', target: 'staging', demo: false, verbose: false };
+  /* Default target is 'local' (PR #3 third review, 1 Dec 2026):
+     --demo used to default to staging, so it tested whatever was
+     deployed rather than the tree under test. Pass --target staging
+     explicitly to test a deployed build. */
+  var opts = { seed: DEFAULT_SEED, steps: 150, browsers: 3, model: 'current', target: 'local', demo: false, verbose: false };
   for (var i = 0; i < argv.length; i++) {
     var a = argv[i];
     if (a === '--seed') opts.seed = parseInt(argv[++i], 10);

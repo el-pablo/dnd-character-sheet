@@ -262,15 +262,34 @@ function adoptMapDoc(j, rejected, opts) {
      merge kept the live local token for a pending addToken, and the
      prune's addToken check is existence-only, so a concurrent edit
      to that token after our add landed would otherwise leave a
-     stale local copy with an empty queue. */
+     stale local copy with an empty queue. After refreshing, the
+     still-queued intents for that token are folded onto the clone
+     (see adoptPartyDoc): a later local edit is still queued and
+     would otherwise be wiped from the UI by the refresh and never
+     converge back. */
   if (prunedMap.length) {
     var adoptedMapTokens = syncById(mapAdopted.tokens);
+    var remainingMap = (typeof mapIntents !== 'undefined') ? mapIntents : [];
     map.tokens = (map.tokens || []).map(function (lt) {
       var wasAdd = false;
       prunedMap.forEach(function (op) { if (op.op === 'addToken' && op.token && op.token.id === lt.id) wasAdd = true; });
       if (!wasAdd) return lt;
       var st = adoptedMapTokens[lt.id];
-      return st ? syncClone(st) : lt;
+      if (!st) return lt;
+      var clone = syncClone(st);
+      remainingMap.forEach(function (op) {
+        if (!op || typeof op !== 'object') return;
+        if (op.op === 'updateToken' && op.tokenId === lt.id && op.fields) {
+          Object.keys(op.fields).forEach(function (f) { clone[f] = syncClone(op.fields[f]); });
+        } else if (op.op === 'moveToken' && op.tokenId === lt.id) {
+          clone.x = op.x; clone.y = op.y;
+        } else if (op.op === 'claimToken' && op.tokenId === lt.id) {
+          clone.ownerVisitorId = op.ownerVisitorId;
+        } else if (op.op === 'releaseClaim' && op.tokenId === lt.id) {
+          clone.ownerVisitorId = null;
+        }
+      });
+      return clone;
     });
   }
   mapDirty = (typeof mapIntents !== 'undefined') ? mapIntents.length > 0 : false;
@@ -325,9 +344,13 @@ function flushMapOps(chained) {
   setMapStatus("Saving map…");
   /* Mark the sent batch unconfirmed (see js/cloud.js
      flushPartyOps): a poll that adopts the landed write can prune
-     it, and the prune never drops an intent that was never sent. */
+     it, and the prune never drops an intent that was never sent.
+     Capture first which ops THIS post marks unconfirmed for the
+     first time: a 409 proves this post did not land, so those ops
+     are never prune candidates. */
+  var newlyUnconfirmedMap = (typeof mapUnconfirmed !== 'undefined') ? sent.filter(function (op) { return mapUnconfirmed.indexOf(op) === -1; }) : [];
   if (typeof markMapIntentsUnconfirmed === 'function') markMapIntentsUnconfirmed(sent);
-  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: sent }).then(function (res) {
+  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent }).then(function (res) {
     mapSaving = false;
     var j = res.j;
     if (j && j.ok) {
@@ -355,14 +378,12 @@ function flushMapOps(chained) {
       return true;
     }
     if (res.status === 409 && j && (j.error === "conflict" || j.error === "stale_client")) {
-      /* Adopt FIRST, then resolve (review fix, 1 Dec 2026 — see
-         js/cloud.js flushPartyOps): the sent batch may still hold
-         intents from an earlier POST whose response was lost, and
-         only the adopt's prune drops them. Resolving first would
-         empty the unconfirmed set and the retry would re-send
-         every landed intent — for a set op (an addToken, an
-         updateToken) that re-send overwrites a concurrent edit
-         another browser made in between. */
+      /* A 409 proves THIS post did not land: resolve the ops it
+         marked unconfirmed for the first time BEFORE the adopt,
+         so the prune never considers them. Then adopt FIRST,
+         then resolve the rest (review fix, 1 Dec 2026 — see
+         js/cloud.js flushPartyOps). */
+      if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(newlyUnconfirmedMap);
       adoptMapDoc(j);
       if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
       mapConflictAttempts++;
@@ -370,6 +391,16 @@ function flushMapOps(chained) {
       mapConflict = true;
       setMapStatus(MAP_CONFLICT);
       try { showToast("Map sync conflict", "—", "Your last map change could not be merged. Reload to see the latest map.", ""); } catch (e) {}
+      return false;
+    }
+    if (res.status === 400) {
+      /* A malformed batch (see js/cloud.js flushPartyOps): the
+         outcome is known — it did NOT land — so clear the
+         unconfirmed set, but do NOT schedule a retry. Surface it
+         instead; the ops stay queued for a later user edit. */
+      if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
+      setMapStatus("Map sync error — the server rejected the change" + (j && j.error ? " (" + j.error + ")" : ""));
+      try { showToast("Map sync error", "—", "The cloud rejected the last map change" + (j && j.detail ? ": " + j.detail : "") + ". Nothing was saved.", ""); } catch (e) {}
       return false;
     }
     if (j && j.error === "blob_not_configured") {
@@ -561,7 +592,7 @@ function mapFlushBeacon() {
   if (!mapInitDone || mapCloudKnownAbsent || !mapDirty || !mapAdopted) return false;
   var sent = (typeof mapIntents !== 'undefined') ? mapIntents.slice(0) : [];
   if (!sent.length) return false;
-  var ok = mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: sent });
+  var ok = mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent });
   /* A beacon is fire-and-forget: if the browser accepted it, the
      intents are treated as landed; if it refused, they stay queued
      for the retry. */

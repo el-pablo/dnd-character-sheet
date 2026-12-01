@@ -180,6 +180,25 @@ function intentWarn(msg) {
   try { if (typeof console !== 'undefined' && console.warn) console.warn('[intents] ' + msg); } catch (e) {}
 }
 
+/* Strip out-of-band bookkeeping from intents before they go on the
+   wire (record-time tags like _replace, and the fuzzer's __fuzzSeq):
+   the server validates op shape, and these fields are client-only.
+   Returns shallow copies — the originals keep their identity for
+   the drain / unconfirmed bookkeeping, which runs on the sent
+   array, not on the wire copies. */
+function stripIntentMeta(ops) {
+  if (!ops || !ops.length) return ops;
+  return ops.map(function (op) {
+    if (!op || typeof op !== 'object') return op;
+    var needsStrip = false;
+    Object.keys(op).forEach(function (k) { if (k.charAt(0) === '_') needsStrip = true; });
+    if (!needsStrip) return op;
+    var clean = {};
+    Object.keys(op).forEach(function (k) { if (k.charAt(0) !== '_') clean[k] = op[k]; });
+    return clean;
+  });
+}
+
 /* Tell the store's sync module that an intent was recorded: it marks
    the store dirty (so the beacon guard and the retry logic see the
    pending work) and queues the debounced flush. The hook is looked
@@ -213,6 +232,17 @@ function recordPartyIntent(op) {
       break;
     case 'appendRoll':
       if (!op.id || !op.entry || !op.entry.uid) { intentWarn('dropped appendRoll without a uid'); return false; }
+      /* Mirror the server (api/party.js applyOp): a non-numeric
+         total 400s the whole batch. Cast announcements log totals
+         like "Cast", "—", "Pact slots recovered" — those entries
+         never land on the server anyway, so drop them here with a
+         warning instead of letting one poison the queue and block
+         every later intent until reload. The entry stays in the
+         LOCAL dice log (logRoll unshifts it before recording), so
+         the sheet still shows the cast; it just never syncs.
+         Whether cast announcements should reach the party log is
+         a separate product decision. */
+      if (!isFinite(+op.entry.total)) { intentWarn('dropped appendRoll with non-numeric total ' + JSON.stringify(op.entry.total)); return false; }
       op.entry = syncClone(op.entry);
       break;
     case 'updateCharacter': {
@@ -228,6 +258,18 @@ function recordPartyIntent(op) {
     case 'upsertCharacter':
       if (!op.character || !op.character.id) { intentWarn('dropped upsertCharacter without an id'); return false; }
       op.character = syncClone(op.character);
+      /* A whole-sheet replace reuses an id already in the roster
+         (Foundry "Replace sheet", "Replace party" / "Add to party"
+         with an id already in the roster), while a create carries
+         a fresh id. The CALL SITE tags a replace with _replace:
+         true — record time cannot tell them apart, because add /
+         duplicate / example / seed all push the character into
+         state.characters BEFORE recording, so the id is always
+         present here. The tag is out-of-band (stripped before send
+         — see stripIntentMeta) and lets the prune tell a replace
+         from a create: existence in the adopted doc proves a create
+         landed, but says nothing about a replace, which is pruned
+         by value instead. */
       break;
     case 'deleteCharacter':
     case 'clearDiceLog':
@@ -272,7 +314,7 @@ function recordCharacterFieldChanges(charId, before, after, includeHp) {
    actually sent in a batch whose outcome is unknown are
    candidates, and an intent is kept when an earlier queued intent
    targets the same entity/field. adjustHp is never pruned.
-   Returns the number pruned. */
+   Returns the dropped ops. */
 function prunePartyIntents(adoptedDoc) {
   if (!adoptedDoc || !partyIntents.length) return [];
   var chars = syncById(adoptedDoc.characters);
@@ -319,12 +361,28 @@ function partyIntentReflected(op, chars, tomb, ruleset) {
       if (!c2) return false;
       return Object.keys(op.fields).every(function (f) { return syncSame(c2[f], op.fields[f]); });
     }
-    case 'upsertCharacter':
-      /* The character exists on the server in some version: the
-         add is satisfied (a re-upsert of a stale copy would
-         clobber a newer one). Later field intents carry any
-         subsequent edit. */
-      return !!chars[op.character.id];
+    case 'upsertCharacter': {
+      var c4 = chars[op.character.id];
+      if (!c4) return false;
+      /* A CREATE is satisfied by existence: the add landed (a
+         re-upsert of a stale copy would clobber a newer one).
+         Later field intents carry any subsequent edit. A REPLACE
+         (tagged _replace by the call site, when the id already
+         existed) is pruned by VALUE over PARTY_UPDATE_FIELDS
+         minus hp: existence says nothing about a replace — the
+         id was there before the op was recorded — so a replace
+         whose values never landed must stay queued and be
+         re-sent. hp is excluded (it moves through adjustHp /
+         whole-hp sets, not through the replace's value); diceLog
+         is not in PARTY_UPDATE_FIELDS at all. */
+      if (op._replace) {
+        return PARTY_UPDATE_FIELDS.every(function (f) {
+          if (f === 'hp') return true;
+          return syncSame(c4[f], op.character[f]);
+        });
+      }
+      return true;
+    }
     case 'deleteCharacter':
       /* Tombstoned, or absent from the adopted doc: the delete's
          effect is already there. */

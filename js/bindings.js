@@ -372,13 +372,21 @@ function importCharacters(list,sourceLabel){
          tombstoned), and an upsertCharacter for each new character. */
       if(typeof recordPartyIntent==='function'){
         var newIds={}; list.forEach(function(nc){newIds[nc.id]=true;});
+        var oldIds={}; state.characters.forEach(function(oc){oldIds[oc.id]=true;});
         state.characters.forEach(function(oc){if(!newIds[oc.id])recordPartyIntent({op:'deleteCharacter',id:oc.id});});
-        list.forEach(function(nc){recordPartyIntent({op:'upsertCharacter',character:nc});});
+        /* An upsert whose id was already in the roster is a whole-
+           sheet REPLACE (pruned by value, not by existence); a new
+           id is a create. The call site tags it — record time
+           cannot tell them apart (see js/intents.js). */
+        list.forEach(function(nc){recordPartyIntent({op:'upsertCharacter',character:nc,_replace:!!oldIds[nc.id]});});
       }
       state.characters=list;state.activeId=null;save();renderRoster();showToast("Party replaced",list.length+" character(s)","Imported from "+sourceLabel,"");
     }},
     {label:"Add to party",primary:true,fn:function(){
-      if(typeof recordPartyIntent==='function')list.forEach(function(nc){recordPartyIntent({op:'upsertCharacter',character:nc});});
+      /* Tag a replace when the imported id is already in the
+         roster (the push below runs after the record loop, so the
+         check sees the pre-import roster); a new id is a create. */
+      if(typeof recordPartyIntent==='function')list.forEach(function(nc){var exists=false;state.characters.forEach(function(oc){if(oc.id===nc.id)exists=true;});recordPartyIntent({op:'upsertCharacter',character:nc,_replace:exists});});
       list.forEach(function(c){state.characters.push(c);});save();renderRoster();showToast("Imported",list.length+" character(s) added","From "+sourceLabel,"");
     }}
   ]);
@@ -400,9 +408,10 @@ $("fileFoundrySheet").addEventListener("change",function(){
       {label:"Replace sheet",primary:true,fn:function(){
         var c=foundryParse(obj); c.id=target.id;
         for(var i=0;i<state.characters.length;i++)if(state.characters[i].id===target.id)state.characters[i]=c;
-        /* Intent: a whole-sheet replace is the genuine upsert case —
-           the full new character object goes to the server. */
-        if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:c});
+        /* Intent: a whole-sheet replace is the genuine upsert case — the
+           full new character object goes to the server. Tagged as a
+           replace (pruned by value, not by existence). */
+        if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:c,_replace:true});
         save(); renderSheet(); showToast("Foundry import",c.name,"Abilities, skills, spells, inventory and more imported","");
       }}
     ]);

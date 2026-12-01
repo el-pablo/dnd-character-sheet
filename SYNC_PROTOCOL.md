@@ -242,9 +242,16 @@ op at the action site.
 console warning and never poisons a batch: `adjustHp` needs a
 non-zero integer delta (the server 400s a whole batch on a zero
 delta); `updateCharacter` needs non-empty whitelisted fields;
-`appendRoll` needs `entry.uid`; `upsertCharacter` needs
-`character.id`; `updateToken` strips x/y/ownerVisitorId from fields.
-A heal recorded at full HP is a real intent and must NOT be dropped
+`appendRoll` needs `entry.uid` AND a finite numeric total — a cast
+announcement logs total "—" (cantrip), "Cast" (levelled spell),
+"Pact slots recovered" or "Short-rest features recovered", and the
+server rejects any non-numeric total with a 400 for the whole batch,
+so the record-time check drops it (the entry stays in the LOCAL
+dice log and never syncs, by design; whether cast announcements
+should reach the party log is a separate product decision, not
+taken here). `upsertCharacter` needs `character.id`;
+`updateToken` strips x/y/ownerVisitorId from fields. A heal
+recorded at full HP is a real intent and must NOT be dropped
 locally — after a rebase it can be a real heal on the server.
 
 **Ordering.** Intents flush in action order, interleaved — never
@@ -256,14 +263,21 @@ intents BY IDENTITY on 200 — `drainSentIntents(queue, sent)` keeps
 every op not in the sent batch, so a concurrent prune that already
 removed some sent intents cannot shift the count and delete unsent
 ones; the old `splice(0, sent.length)` had exactly that bug). On
-409 the 409 doc is ADOPTED (and pruned) FIRST and only then are the
-sent intents resolved — resolving first would empty the unconfirmed
+409 the ops this POST marked unconfirmed for the FIRST time are
+resolved BEFORE the adopt — a 409 proves those did not land, so
+they are never prune candidates — then the 409 doc is ADOPTED (and
+pruned) and only then are the remaining sent intents resolved.
+Resolving everything before the adopt would empty the unconfirmed
 set and the prune would have nothing to work with, so a lost 200
 would re-send every landed intent (a re-sent upsert overwrites a
 concurrent edit another browser made in between; the same for a
 re-sent `updateCharacter` on the same field and a combat `addEntry`).
 The queue is kept for whatever the prune did not drop, and the
-retry is bounded at 3 attempts. `pending` is
+retry is bounded at 3 attempts. A 400 is NOT retried: the flush
+resolves the unconfirmed set, surfaces the failure (status line +
+toast) and leaves the queue alone — the record-time checks make a
+malformed batch unreachable, and the remaining 400 (e.g. "party is
+full" on an upsert) must surface, not loop. `pending` is
 "queue non-empty", derived — `save()` no longer sets it by itself.
 Beacons drain the queue by identity too, after a successful
 `sendBeacon` (assumed to land, matching the old best-effort
@@ -290,7 +304,12 @@ pruned when an EARLIER queued intent targets the same entity/field
 later `[]` matches the adopted doc, but the earlier `['Prone']`
 must still be sent first, so the `[]` is kept). Per-intent
 reflection is unchanged: `appendRoll` by uid, `updateCharacter` by
-field equality, `upsertCharacter` by id presence,
+field equality, `upsertCharacter` by id presence for a CREATE and
+by value comparison over PARTY_UPDATE_FIELDS minus hp/diceLog for a
+REPLACE (the call site tags a replace with `_replace: true` —
+record time cannot tell them apart, because add / duplicate /
+example / seed push the character into `state.characters` before
+recording, so the id is always present there),
 `deleteCharacter` by tombstone/absence, `setRuleset` by value,
 `clearDiceLog` by empty log, combat `setScalar`/`updateEntry` by
 value, map `moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName`/`setDm`/`addToken`/`updateToken`
@@ -307,10 +326,17 @@ so when another browser edited that entity after our add landed
 (the lost-200 / 409 interleaving), the local copy is stale: the
 server holds a newer version and the queue is empty, which the
 divergence guard rightly flags. After the prune, the adopt refreshes
-each dropped add from the adopted doc (the adopted copy is at least
-as new as the add; any LATER local edit to that entity is still
-queued as its own intent, flushes on the retry, and is adopted back
-on the next poll — so the refresh loses nothing). Only dropped adds
+each dropped CREATE from the adopted doc (the adopted copy is at
+least as new as the add; a dropped REPLACE is NOT refreshed — it
+was pruned by value, so the local copy already matches on the
+compared fields, and refreshing would wipe local-only state such
+as a cast announcement in the dice log). Before the refreshed clone
+is swapped in, the still-queued intents for that entity are folded
+onto it (updateCharacter fields, adjustHp via the HP delta, appendRoll
+by uid; combat updateEntry fields, map updateToken/moveToken/claim/
+release) — otherwise the refresh discards a later queued local
+edit from the UI and the client never converges back, because the
+flush-success adopt keeps the live local state. Only dropped adds
 are refreshed: every other dropped intent was pruned by value
 comparison, so the local value already matches the adopted one.
 

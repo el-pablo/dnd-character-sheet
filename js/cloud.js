@@ -57,6 +57,7 @@
     try { if (window.DND_ROLLS && window.DND_ROLLS.status) texts.push(window.DND_ROLLS.status()); } catch (e) {}
     var joined = texts.join(' | ');
     if (/conflict/i.test(joined)) return 'Sync conflict — reload to see the latest changes';
+    if (/sync error/i.test(joined)) return 'Sync error — the server rejected the last change';
     if (/not saved|retrying/i.test(joined)) return 'Not saved to cloud — retrying';
     if (/saving/i.test(joined)) return 'Saving…';
     if (cloudConfigured) return 'Saved to cloud';
@@ -404,28 +405,50 @@
     /* Refresh a dropped ADD from the adopted doc. The merge above
        kept the live local object for a character absent from the
        baseline ("both sides added it"), and the prune's upsert
-       check is existence-only — so when another browser edited
-       that character after our add landed (the lost-200 / 409
-       interleaving), the local copy is stale: the server holds a
-       newer version, the queue is empty, and the divergence guard
-       rightly flags the difference. The adopted copy is at least
-       as new as the upsert; any LATER local edit to that character
-       is still queued as its own intent, flushes on the retry, and
-       is adopted back on the next poll — so the refresh loses
-       nothing. Only dropped adds are refreshed: every other dropped
-       intent was pruned by value comparison, so the local value
-       already matches the adopted one. */
+       check is existence-only for creates — so when another
+       browser edited that character after our add landed (the
+       lost-200 / 409 interleaving), the local copy is stale: the
+       server holds a newer version, the queue is empty, and the
+       divergence guard rightly flags the difference. Only dropped
+       CREATES are refreshed: a dropped replace (tagged _replace
+       at record time) was pruned by value, so the local copy
+       already matches the adopted one on every compared field,
+       and refreshing it would wipe local-only state the prune
+       cannot see (a cast announcement in the dice log, which has
+       no recorded intent). After refreshing, the still-queued
+       intents for that character are folded onto the clone (the
+       way reconcilePartyHpAfterFlush does for HP): a later local
+       edit (e.g. notes typed after the add landed) is still
+       queued and would otherwise be wiped from the UI by the
+       refresh — and the flush-success adopt keeps live local
+       state, so the stale value would then be treated as a
+       deliberate local change and never converge back. */
     if (prunedParty.length) {
       var adoptedPartyChars = syncById(partyAdopted.characters);
       var refreshedParty = false;
+      var remainingParty = (typeof partyIntents !== 'undefined') ? partyIntents : [];
       state.characters = state.characters.map(function (lc) {
         var wasAdd = false;
-        prunedParty.forEach(function (op) { if (op.op === 'upsertCharacter' && op.character && op.character.id === lc.id) wasAdd = true; });
+        prunedParty.forEach(function (op) { if (op.op === 'upsertCharacter' && !op._replace && op.character && op.character.id === lc.id) wasAdd = true; });
         if (!wasAdd) return lc;
         var sc = adoptedPartyChars[lc.id];
         if (!sc) return lc;
         refreshedParty = true;
-        return syncClone(sc);
+        var clone = syncClone(sc);
+        remainingParty.forEach(function (op) {
+          if (!op || typeof op !== 'object') return;
+          if (op.op === 'updateCharacter' && op.id === lc.id && op.fields) {
+            Object.keys(op.fields).forEach(function (f) { clone[f] = syncClone(op.fields[f]); });
+          } else if (op.op === 'adjustHp' && op.id === lc.id && typeof op.delta === 'number' && typeof partyApplyHpDelta === 'function') {
+            clone.hp = partyApplyHpDelta(syncClone(clone.hp), op.delta);
+          } else if (op.op === 'appendRoll' && op.id === lc.id && op.entry && op.entry.uid) {
+            clone.diceLog = Array.isArray(clone.diceLog) ? clone.diceLog : [];
+            var seen = false;
+            clone.diceLog.forEach(function (e) { if (e && e.uid === op.entry.uid) seen = true; });
+            if (!seen) clone.diceLog.unshift(syncClone(op.entry));
+          }
+        });
+        return clone;
       });
       /* Persist the refresh: the merge branch above already saved
          localStorage, so without this a tab closed before the next
@@ -443,8 +466,16 @@
     if (opts && opts.flushed && partyIntents.length === 0 && typeof diffParty === 'function') {
       try {
         var divergence = diffParty(partyAdopted, state.characters, state.ruleset);
-        if (divergence && divergence.ops && divergence.ops.length) {
-          try { console.warn('[sync] divergence after flush: local party state differs from the adopted doc with an empty intent queue — a local change has no recorded intent: ' + JSON.stringify(divergence.ops.map(function (o) { return o.op; }))); } catch (e) {}
+        /* A non-numeric appendRoll (a cast announcement: total
+           "Cast" / "—") is local-only by design — the server
+           rejects it and recordPartyIntent drops it — so it is
+           not a divergence. Every other op here is a local change
+           with no recorded intent. */
+        var divergenceOps = (divergence && divergence.ops ? divergence.ops : []).filter(function (o) {
+          return !(o.op === 'appendRoll' && o.entry && !isFinite(+o.entry.total));
+        });
+        if (divergenceOps.length) {
+          try { console.warn('[sync] divergence after flush: local party state differs from the adopted doc with an empty intent queue — a local change has no recorded intent: ' + JSON.stringify(divergenceOps.map(function (o) { return o.op; }))); } catch (e) {}
         }
       } catch (e) {}
     }
@@ -513,9 +544,15 @@
     /* The sent batch's outcome is unknown until the response
        arrives: mark it unconfirmed (js/intents.js) so a poll that
        adopts the landed write can prune it — and so the prune
-       never drops an intent that was never sent. */
+       never drops an intent that was never sent. Capture first
+       which ops THIS post marks unconfirmed for the first time: a
+       409 proves this post did not land, so those ops are never
+       prune candidates — only ops from an earlier lost batch
+       (already unconfirmed, whose landing is genuinely uncertain)
+       may be pruned by the adopt. */
+    var newlyUnconfirmedParty = (typeof partyUnconfirmed !== 'undefined') ? sent.filter(function (op) { return partyUnconfirmed.indexOf(op) === -1; }) : [];
     if (typeof markPartyIntentsUnconfirmed === 'function') markPartyIntentsUnconfirmed(sent);
-    return postJson('/api/party', { baseRev: partyServerRev, ops: sent }).then(function (res) {
+    return postJson('/api/party', { baseRev: partyServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
       if (j && j.ok) {
@@ -554,23 +591,16 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
-        /* Adopt FIRST, then resolve (review fix, 1 Dec 2026): the
-           sent batch may still hold intents from an earlier POST
-           whose response was lost — those DID land, and the
-           adopt's prune is the only thing that drops them (it
-           only considers intents still in the unconfirmed set).
-           Resolving first empties the set, so the prune has
-           nothing to work with and the retry re-sends every
-           landed intent — for a set op (an upsertCharacter, an
-           updateCharacter) that re-send overwrites a concurrent
-           edit another browser made in between. A set op
-           reflected in the doc with no earlier overlapping intent
-           can be dropped whether or not THIS post landed, because
-           the doc already holds its value. The intents that
-           survive the prune are the ones this post genuinely did
-           not land; resolving them afterwards only clears the
-           marker — they stay queued, and the retry below re-sends
-           them with the fresh baseRev. */
+        /* A 409 proves THIS post did not land: resolve the ops it
+           marked unconfirmed for the first time BEFORE the adopt,
+           so the prune never considers them. Then adopt (and
+           prune) FIRST — the sent batch may still hold intents
+           from an earlier POST whose response was lost, and only
+           the adopt's prune drops those. Resolving the rest
+           afterwards only clears the marker — they stay queued,
+           and the retry below re-sends them with the fresh
+           baseRev. */
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(newlyUnconfirmedParty);
         adoptPartyDoc(j);
         if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
         partyConflictAttempts++;
@@ -578,6 +608,20 @@
         partyConflict = true;
         setStatus('Sync conflict — reload to see the latest changes');
         try { showToast('Sync conflict', '—', 'Your last change could not be merged. Reload to see the latest party.', ''); } catch (e) {}
+        return false;
+      }
+      if (res.status === 400) {
+        /* A malformed batch: the server rejected it wholesale
+           (e.g. "party is full", or an op that slipped past
+           record-time validation). The outcome is known — it did
+           NOT land — so clear the unconfirmed set, but do NOT
+           schedule a retry: the same batch would 400 again
+           forever. Surface it instead; the ops stay queued, so a
+           later user edit re-attempts the flush (e.g. after the
+           user frees a roster slot). */
+        if (typeof resolvePartyIntentsUnconfirmed === 'function') resolvePartyIntentsUnconfirmed(sent);
+        setStatus('Sync error — the server rejected the change' + (j && j.error ? ' (' + j.error + ')' : ''));
+        try { showToast('Sync error', '—', 'The cloud rejected the last change' + (j && j.detail ? ': ' + j.detail : '') + '. Nothing was saved.', ''); } catch (e) {}
         return false;
       }
       if (j && j.error === 'blob_not_configured') {
@@ -727,7 +771,7 @@
     if (!partyInitDone || partyKnownAbsent || !partyPending || !partyAdopted) return false;
     var sent = (typeof partyIntents !== 'undefined') ? partyIntents.slice(0) : [];
     if (!sent.length) return false;
-    var ok = sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: sent });
+    var ok = sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent });
     /* A beacon is fire-and-forget: if the browser accepted it, the
        intents are treated as landed (the same best-effort semantics
        as before); if it refused, they stay queued for the retry. */
@@ -906,10 +950,15 @@
        kept the live local entry for a pending addEntry, and the
        prune's addEntry check is existence-only, so a concurrent
        edit to that entry after our add landed would otherwise
-       leave a stale local copy with an empty queue. */
+       leave a stale local copy with an empty queue. After
+       refreshing, the still-queued intents for that entry are
+       folded onto the clone (see adoptPartyDoc): a later local
+       edit is still queued and would otherwise be wiped from the
+       UI by the refresh and never converge back. */
     if (prunedCombat.length) {
       var adoptedCombatEntries = syncById(combatAdopted.entries);
       var refreshedCombat = false;
+      var remainingCombat = (typeof combatIntents !== 'undefined') ? combatIntents : [];
       combat.entries = (combat.entries || []).map(function (le) {
         var wasAdd = false;
         prunedCombat.forEach(function (op) { if (op.op === 'addEntry' && op.entry && op.entry.id === le.id) wasAdd = true; });
@@ -917,7 +966,14 @@
         var se = adoptedCombatEntries[le.id];
         if (!se) return le;
         refreshedCombat = true;
-        return syncClone(se);
+        var clone = syncClone(se);
+        remainingCombat.forEach(function (op) {
+          if (!op || typeof op !== 'object') return;
+          if (op.op === 'updateEntry' && op.id === le.id && op.fields) {
+            Object.keys(op.fields).forEach(function (f) { clone[f] = syncClone(op.fields[f]); });
+          }
+        });
+        return clone;
       });
       if (refreshedCombat) { try { origSaveCombat(); } catch (e) {} }
     }
@@ -967,9 +1023,13 @@
     setCombatStatus('Saving combat…');
     /* Mark the sent batch unconfirmed (see flushPartyOps): a poll
        that adopts the landed write can prune it, and the prune
-       never drops an intent that was never sent. */
+       never drops an intent that was never sent. Capture first
+       which ops THIS post marks unconfirmed for the first time: a
+       409 proves this post did not land, so those ops are never
+       prune candidates. */
+    var newlyUnconfirmedCombat = (typeof combatUnconfirmed !== 'undefined') ? sent.filter(function (op) { return combatUnconfirmed.indexOf(op) === -1; }) : [];
     if (typeof markCombatIntentsUnconfirmed === 'function') markCombatIntentsUnconfirmed(sent);
-    return postJson('/api/combat', { baseRev: combatServerRev, ops: sent }).then(function (res) {
+    return postJson('/api/combat', { baseRev: combatServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent }).then(function (res) {
       combatInFlight = false;
       var j = res.j;
       if (j && j.ok) {
@@ -997,14 +1057,12 @@
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
-        /* Adopt FIRST, then resolve (review fix, 1 Dec 2026 — see
-           flushPartyOps): the sent batch may still hold intents
-           from an earlier POST whose response was lost, and only
-           the adopt's prune drops them. Resolving first would
-           empty the unconfirmed set and the retry would re-send
-           every landed intent — for a set op (an addEntry, an
-           updateEntry) that re-send overwrites a concurrent edit
-           another browser made in between. */
+        /* A 409 proves THIS post did not land: resolve the ops it
+           marked unconfirmed for the first time BEFORE the adopt,
+           so the prune never considers them. Then adopt FIRST,
+           then resolve the rest (review fix, 1 Dec 2026 — see
+           flushPartyOps). */
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(newlyUnconfirmedCombat);
         adoptCombatDoc(j);
         if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
         combatConflictAttempts++;
@@ -1012,6 +1070,16 @@
         combatConflict = true;
         setCombatStatus(COMBAT_CONFLICT);
         try { showToast('Combat sync conflict', '—', 'Your last combat change could not be merged. Reload to see the latest turn order.', ''); } catch (e) {}
+        return false;
+      }
+      if (res.status === 400) {
+        /* A malformed batch (see flushPartyOps): the outcome is
+           known — it did NOT land — so clear the unconfirmed
+           set, but do NOT schedule a retry. Surface it instead;
+           the ops stay queued for a later user edit. */
+        if (typeof resolveCombatIntentsUnconfirmed === 'function') resolveCombatIntentsUnconfirmed(sent);
+        setCombatStatus('Combat sync error — the server rejected the change' + (j && j.error ? ' (' + j.error + ')' : ''));
+        try { showToast('Combat sync error', '—', 'The cloud rejected the last combat change' + (j && j.detail ? ': ' + j.detail : '') + '. Nothing was saved.', ''); } catch (e) {}
         return false;
       }
       if (j && j.error === 'blob_not_configured') {
@@ -1146,7 +1214,7 @@
     if (!combatInitDone || combatCloudKnownAbsent || !combatPending || !combatAdopted) return false;
     var sent = (typeof combatIntents !== 'undefined') ? combatIntents.slice(0) : [];
     if (!sent.length) return false;
-    var ok = sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: sent });
+    var ok = sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: (typeof stripIntentMeta === 'function') ? stripIntentMeta(sent) : sent });
     /* A beacon is fire-and-forget: if the browser accepted it, the
        intents are treated as landed; if it refused, they stay
        queued for the retry. */
