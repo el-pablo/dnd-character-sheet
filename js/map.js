@@ -313,7 +313,13 @@ function syncTokensWithParty(map, characters) {
   (characters || []).forEach(function (c, i) {
     if ((map.deletedTokens || []).indexOf(c.id) !== -1) return;
     if (!tokenByCharId(map, c.id)) {
-      map.tokens.push(tokenForCharacter(c, i));
+      var nt = tokenForCharacter(c, i);
+      map.tokens.push(nt);
+      /* Intent (roadmap item 2): a token created for a party
+         character is an explicit addToken, in the canonical
+         mapTokenKey form. The creation check (absent locally)
+         makes the record exactly-once. */
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'addToken', token: (typeof mapTokenKey === 'function') ? mapTokenKey(nt) : nt });
       changed = true;
     }
   });
@@ -331,6 +337,10 @@ function deleteToken(map, tokenId) {
     if (!Array.isArray(map.deletedTokens)) map.deletedTokens = [];
     if (map.deletedTokens.indexOf(t.charId) === -1) map.deletedTokens.push(t.charId);
   }
+  /* Intent: one deleteToken covers both the removal and the
+     tombstone — the server's deleteToken tombstones the charId
+     too. */
+  if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'deleteToken', tokenId: tokenId });
   return true;
 }
 function isTokenUnlinked(map, token, characters) {
@@ -351,7 +361,16 @@ function refreshTokenCopies(map, characters) {
     t.hp = { current: c.hp.current, max: c.hp.max, temp: c.hp.temp || 0 };
     t.ac = c.ac;
     t.conditions = (c.conditions || []).slice();
-    t.name = c.name;
+    /* Intent: the token's hp / ac / conditions are local display
+       copies only (never synced — the diff never sent them either).
+       Only a NAME change is a server write, recorded once per
+       rename (including a rename adopted from another browser on
+       the next render — the first render sets the name, so later
+       renders record nothing). */
+    if (t.name !== c.name) {
+      t.name = c.name;
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'updateToken', tokenId: t.id, fields: { name: c.name } });
+    }
   });
 }
 /* ---- Ownership (no logins — a social contract, enforced in the UI) ---- */
@@ -369,12 +388,21 @@ function claimToken(map, charId, visitorId) {
   if (!t) return { ok: false, reason: "no-token" };
   if (t.ownerVisitorId && t.ownerVisitorId !== visitorId) return { ok: false, reason: "claimed", owner: t.ownerVisitorId };
   t.ownerVisitorId = visitorId;
+  /* Intent: a successful claim is an explicit claimToken. A refused
+     claim (already owned by someone else) records nothing — the
+     Take-over path records a forced claim instead. */
+  if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'claimToken', tokenId: t.id, ownerVisitorId: visitorId });
   return { ok: true };
 }
 function releaseToken(map, tokenId) {
   var t = tokenById(map, tokenId);
   if (!t) return false;
+  var wasOwner = t.ownerVisitorId;
   t.ownerVisitorId = null;
+  /* Intent: a release is an explicit releaseClaim, carrying the
+     owner it is releasing. Releasing an unowned token records
+     nothing (the server requires a non-empty owner). */
+  if (typeof recordMapIntent === 'function' && wasOwner) recordMapIntent({ op: 'releaseClaim', tokenId: tokenId, ownerVisitorId: wasOwner });
   return true;
 }
 /* One character per browser: the tokens this visitor already owns,
@@ -388,7 +416,10 @@ function tokensOwnedBy(map, visitorId) {
 function releaseTokensOwnedBy(map, visitorId, exceptCharId) {
   var released = 0;
   (map.tokens || []).forEach(function (t) {
-    if (t.ownerVisitorId === visitorId && t.charId !== exceptCharId) { t.ownerVisitorId = null; released++; }
+    if (t.ownerVisitorId === visitorId && t.charId !== exceptCharId) {
+      t.ownerVisitorId = null; released++;
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'releaseClaim', tokenId: t.id, ownerVisitorId: visitorId });
+    }
   });
   return released;
 }

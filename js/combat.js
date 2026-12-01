@@ -43,6 +43,28 @@ var FIGHT_KEY="dnd-fight-mode-v1";
    get the prompt too and slot into the live order when they roll. */
 var combat={entries:[],current:0,round:1,active:false,started:false};
 var _cp=lsGetJSON(COMBAT_KEY);if(_cp&&Array.isArray(_cp.entries))combat=_cp;
+/* ---- Intent recording (roadmap item 2) ----
+   Combat writes are recorded at the moment the user acts, as
+   addEntry / updateEntry / removeEntry / setScalar intents
+   (js/intents.js), so the flush sends them instead of inferring
+   them from a diff of adopted -> local state. */
+/* Record a setScalar intent for each combat scalar that changed
+   between the snapshot (taken before the action) and now. */
+function recordCombatScalarChanges(before){
+  if(typeof recordCombatIntent!=='function')return;
+  ['active','started','round','current'].forEach(function(k){
+    if(combat[k]!==before[k])recordCombatIntent({op:'setScalar',key:k,value:combat[k]});
+  });
+}
+/* The canonical entry form for an addEntry intent (js/sync-diff.js);
+   falls back to a clone of the entry if the helper is unavailable. */
+function combatEntryForServer(e){
+  if(typeof combatEntryKey==='function')return combatEntryKey(e);
+  return (typeof syncClone==='function')?syncClone(e):e;
+}
+function combatScalarSnapshot(){
+  return {active:combat.active,started:combat.started,round:combat.round,current:combat.current};
+}
 function saveCombat(){lsSetJSON(COMBAT_KEY,combat);}
 var fightMode=false;
 fightMode=lsGet(FIGHT_KEY)==="1";
@@ -109,14 +131,32 @@ function combatSetEntry(c,total,roll){
      the order is still forming, the turn is nobody's yet (current 0). */
   var currentId=null;
   if(combat.started&&combat.entries.length&&combat.current<combat.entries.length)currentId=combat.entries[combat.current].id;
+  var scalarsBefore=combatScalarSnapshot();
+  var startedBefore=combat.started;
   var ex=null;
   combat.entries.forEach(function(e){if(e.charId===c.id)ex=e;});
+  var wasNew=!ex;
+  var beforeEntry=(ex&&(typeof syncClone==='function'))?syncClone(ex):null;
   if(!ex){ex={id:uid(),charId:c.id,name:c.name,initiative:0,roll:0,dexMod:0,initBonus:0,manual:false};combat.entries.push(ex);}
   ex.name=c.name; ex.initiative=total; ex.roll=roll;
   ex.dexMod=mod(c.abilities.dex); ex.initBonus=initBonusOf(c);
   combatSortEntries();
   if(currentId){combat.entries.forEach(function(e,i){if(e.id===currentId)combat.current=i;});}
   combatCheckStart();
+  /* Intent: a new entry is an addEntry; a re-roll is an updateEntry
+     with exactly the fields that changed. The started flip (the
+     order forming) and a current shift from the re-sort are scalar
+     intents, recorded after the entry intent. */
+  if(typeof recordCombatIntent==='function'){
+    if(wasNew)recordCombatIntent({op:'addEntry',entry:combatEntryForServer(ex)});
+    else if(beforeEntry){
+      var fields={};
+      ['name','initiative','roll','dexMod','initBonus'].forEach(function(k){if(beforeEntry[k]!==ex[k])fields[k]=ex[k];});
+      if(Object.keys(fields).length)recordCombatIntent({op:'updateEntry',id:ex.id,fields:fields});
+    }
+    if(!startedBefore&&combat.started)recordCombatIntent({op:'setScalar',key:'started',value:true});
+    if(combat.current!==scalarsBefore.current)recordCombatIntent({op:'setScalar',key:'current',value:combat.current});
+  }
   saveCombat();
 }
 /* Roll one character's own initiative — the prompt button, the
@@ -159,6 +199,7 @@ function combatRollAll(){
   /* Roll every die first, then create the entries: combatSetEntry calls
      uid(), which draws on Math.random, and a uid() between two rolls
      would eat the next roll's randomness. */
+  var scalarsBefore=combatScalarSnapshot();
   var rolls=[];
   state.characters.forEach(function(ch){rolls.push({ch:ch,roll:rollDie(20)});});
   rolls.forEach(function(r){
@@ -167,6 +208,11 @@ function combatRollAll(){
     logRoll(r.ch,"Initiative",total,d20Detail({rolls:[r.roll],kept:null},parts),r.roll===20?"crit":r.roll===1?"fumble":"");
   });
   combat.current=0; combat.round=1; combat.active=true; combat.started=true;
+  /* Intent: the entry intents were recorded by combatSetEntry; the
+     scalars are recorded here, once, with their final values. (A
+     started:true recorded by the last combatSetEntry and one here is
+     the same value in the same batch — harmless.) */
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); save();
 }
 /* Start combat: the DM opens the encounter — round 1, waiting for
@@ -175,9 +221,18 @@ function combatRollAll(){
    order forms (first turn = highest initiative) the moment the last
    player has rolled. Foes added before the start keep their entries. */
 function combatStart(){
+  var scalarsBefore=combatScalarSnapshot();
+  var removed=combat.entries.filter(function(e){return !e.manual;});
   combat.entries=combat.entries.filter(function(e){return e.manual;});
   combat.current=0; combat.round=1; combat.active=true; combat.started=false;
   combatCheckStart();
+  /* Intent: each removed party entry is an explicit removeEntry;
+     the scalars are recorded with their final values (after
+     combatCheckStart, which may form the order immediately when
+     nobody is left to roll). setFightMode (below) records the
+     fightMode scalar itself. */
+  if(typeof recordCombatIntent==='function')removed.forEach(function(e){recordCombatIntent({op:'removeEntry',id:e.id});});
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat();
   setFightMode(true);
   if(dmView){refreshCombat();return;}
@@ -185,14 +240,23 @@ function combatStart(){
   renderSheet();
 }
 function combatEnd(){
+  var scalarsBefore=combatScalarSnapshot();
+  var removed=combat.entries.slice();
   setFightMode(false);
   combat.entries=[]; combat.current=0; combat.round=1; combat.active=false; combat.started=false;
+  /* Intent: each entry is an explicit removeEntry; the scalars are
+     recorded with their final values. The fightMode scalar was
+     recorded by setFightMode above. */
+  if(typeof recordCombatIntent==='function')removed.forEach(function(e){recordCombatIntent({op:'removeEntry',id:e.id});});
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); refreshCombat();
 }
 function combatNext(){
   if(!combat.entries.length||!combat.started)return;
+  var scalarsBefore=combatScalarSnapshot();
   combat.current++;
   if(combat.current>=combat.entries.length){combat.current=0;combat.round++;}
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); refreshCombat();
 }
 /* DM only: jump straight to any combatant in the order (e.g. to let
@@ -205,13 +269,17 @@ function combatSetCurrent(entryId){
   var idx=-1;
   combat.entries.forEach(function(e,i){if(e.id===entryId)idx=i;});
   if(idx<0)return;
+  var scalarsBefore=combatScalarSnapshot();
   combat.current=idx;
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); refreshCombat();
 }
 function combatReroll(entryId){
   var ex=null;
   combat.entries.forEach(function(e){if(e.id===entryId)ex=e;});
   if(!ex)return;
+  var scalarsBefore=combatScalarSnapshot();
+  var beforeEntry=(typeof syncClone==='function')?syncClone(ex):null;
   var roll=rollDie(20);
   if(ex.manual){ex.roll=roll;ex.initiative=roll;}
   else{
@@ -228,6 +296,17 @@ function combatReroll(entryId){
   combatSortEntries();
   combat.current=0;
   combat.entries.forEach(function(e,i){if(e.id===currentId)combat.current=i;});
+  /* Intent: the re-roll is an updateEntry with exactly the fields
+     that changed (roll / initiative, plus Dex / init bonus for a
+     party member); a current shift from the re-sort is a scalar
+     intent. The roll itself was logged by logRoll (appendRoll, on
+     the party store). */
+  if(typeof recordCombatIntent==='function'&&beforeEntry){
+    var fields={};
+    ['roll','initiative','dexMod','initBonus'].forEach(function(k){if(beforeEntry[k]!==ex[k])fields[k]=ex[k];});
+    if(Object.keys(fields).length)recordCombatIntent({op:'updateEntry',id:ex.id,fields:fields});
+  }
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); save(); refreshCombat();
 }
 /* A foe is an encounter-only tracker entry, not a character: it has
@@ -240,34 +319,61 @@ function combatAddManual(name,init,opts){
   var roll=(init===null||init===undefined||init==="")?rollDie(20):Math.max(0,+init||0);
   var hpMax=(opts.hpMax===null||opts.hpMax===undefined||opts.hpMax==="")?10:Math.max(1,+opts.hpMax||10);
   var hpCur=(opts.hpCur===null||opts.hpCur===undefined||opts.hpCur==="")?hpMax:Math.max(0,Math.min(hpMax,+opts.hpCur||0));
-  combat.entries.push({id:uid(),charId:null,name:name,initiative:roll,roll:roll,dexMod:0,initBonus:0,manual:true,
-    hp:{current:hpCur,max:hpMax},ac:(opts.ac===null||opts.ac===undefined||opts.ac==="")?null:+opts.ac});
-  combatSortEntries(); combatCheckStart(); saveCombat(); refreshCombat();
+  var scalarsBefore=combatScalarSnapshot();
+  var entry={id:uid(),charId:null,name:name,initiative:roll,roll:roll,dexMod:0,initBonus:0,manual:true,
+    hp:{current:hpCur,max:hpMax},ac:(opts.ac===null||opts.ac===undefined||opts.ac==="")?null:+opts.ac};
+  combat.entries.push(entry);
+  combatSortEntries(); combatCheckStart();
+  /* Intent: a foe is an explicit addEntry; the started flip (the
+     order forming) and any current shift from the sort are scalar
+     intents. */
+  if(typeof recordCombatIntent==='function')recordCombatIntent({op:'addEntry',entry:combatEntryForServer(entry)});
+  recordCombatScalarChanges(scalarsBefore);
+  saveCombat(); refreshCombat();
 }
 /* Re-roll initiative for everyone in the encounter — the party AND
    the foes (a foe just rolls a plain d20). The player sheet's
    "Re-roll all" keeps the old behaviour (party only, foes untouched),
    because foes are read-only there. */
 function combatRerollAll(){
+  var scalarsBefore=combatScalarSnapshot();
   var rolls=[];
   state.characters.forEach(function(ch){rolls.push({ch:ch,roll:rollDie(20)});});
   var foeRolls=[];
-  combat.entries.forEach(function(e){if(e.manual)foeRolls.push({e:e,roll:rollDie(20)});});
+  combat.entries.forEach(function(e){if(e.manual)foeRolls.push({e:e,roll:rollDie(20),before:(typeof syncClone==='function')?syncClone(e):null});});
   rolls.forEach(function(r){
     var parts=initParts(r.ch); var total=r.roll+partsSum(parts);
     combatSetEntry(r.ch,total,r.roll);
     logRoll(r.ch,"Initiative",total,d20Detail({rolls:[r.roll],kept:null},parts),r.roll===20?"crit":r.roll===1?"fumble":"");
   });
-  foeRolls.forEach(function(fr){fr.e.roll=fr.roll;fr.e.initiative=fr.roll;});
+  foeRolls.forEach(function(fr){
+    fr.e.roll=fr.roll; fr.e.initiative=fr.roll;
+    /* Intent: a foe's re-roll is an updateEntry with exactly the
+       fields that changed — only when the roll actually changed. */
+    if(typeof recordCombatIntent==='function'&&fr.before){
+      var fields={};
+      ['roll','initiative'].forEach(function(k){if(fr.before[k]!==fr.e[k])fields[k]=fr.e[k];});
+      if(Object.keys(fields).length)recordCombatIntent({op:'updateEntry',id:fr.e.id,fields:fields});
+    }
+  });
   combatSortEntries();
   combat.current=0; combat.round=1; combat.active=true; combat.started=true;
+  /* Intent: the party entry intents were recorded by combatSetEntry
+     and the foe intents above; the scalars are recorded here, once,
+     with their final values. */
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); save(); refreshCombat();
 }
 function combatRemoveEntry(entryId){
+  var scalarsBefore=combatScalarSnapshot();
   var had=false;
   combat.entries=combat.entries.filter(function(e){if(e.id===entryId){had=true;return false;}return true;});
   if(!had)return;
   if(combat.current>=combat.entries.length)combat.current=Math.max(0,combat.entries.length-1);
+  /* Intent: removing an entry is explicit; a current shift from the
+     removal is a scalar intent. */
+  if(typeof recordCombatIntent==='function')recordCombatIntent({op:'removeEntry',id:entryId});
+  recordCombatScalarChanges(scalarsBefore);
   saveCombat(); refreshCombat();
 }
 /* Damage / heal a foe, from the DM view. Foes have no dice log, so
@@ -277,8 +383,14 @@ function combatFoeHp(entryId,amt,heal){
   combat.entries.forEach(function(e){if(e.id===entryId)ex=e;});
   if(!ex||!ex.manual||!ex.hp)return;
   amt=Math.max(0,+amt||0); if(!amt)return;
+  var beforeHp=ex.hp.current;
   if(heal)ex.hp.current=Math.min(ex.hp.max,ex.hp.current+amt);
   else ex.hp.current=Math.max(0,ex.hp.current-amt);
+  /* Intent: a foe's HP is a SET (there is no adjustHp for foes), so
+     record it only when it actually changed — a heal at full HP
+     records nothing, and so cannot clobber a concurrent damage. */
+  if(typeof recordCombatIntent==='function'&&ex.hp.current!==beforeHp)
+    recordCombatIntent({op:'updateEntry',id:ex.id,fields:{hp:{current:ex.hp.current,max:ex.hp.max}}});
   saveCombat(); refreshCombat();
 }
 /* Damage / heal a party member, from the DM view. Same rules as the
@@ -293,6 +405,12 @@ function dmPartyHp(charId,amt,heal){
   if(heal){c.hp.current=Math.min(c.hp.max,c.hp.current+amt);if(c.hp.current>0)c.deathSaves={succ:0,fail:0};}
   else{var temp=c.hp.temp||0;var absorbed=Math.min(temp,amt);c.hp.temp=temp-absorbed;c.hp.current=Math.max(0,c.hp.current-(amt-absorbed));}
   if(!heal&&before>0&&c.hp.current===0)logRoll(c,c.name+" drops to 0 HP",0,"Unconscious — death saves begin","");
+  /* Intent (roadmap item 2): the delta is the ACTION amount, not
+     the local HP change — a heal at full HP still records +amt, so
+     a concurrent damage on another browser does not lose it. The
+     drop entry (logged above) precedes the hp op, which is what
+     the server's drop-entry guard expects. */
+  if(typeof recordPartyIntent==='function')recordPartyIntent({op:'adjustHp',id:c.id,delta:heal?amt:-amt});
   save(); refreshCombat();
 }
 /* Foe combat state, shared by the player tracker and the DM view:

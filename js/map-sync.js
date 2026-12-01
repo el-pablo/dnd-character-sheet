@@ -3,10 +3,13 @@
    See SYNC_PROTOCOL.md. The shared map lives in Blob as map.json — a
    SEPARATE key from party.json and combat.json, so a map save can
    never overwrite a character save or a combat update.
-   Clients never POST a whole map: at flush time the local map is
-   diffed against the last-adopted server state (js/sync-diff.js) and
-   only the resulting ops are sent (moveToken / claimToken / setGrid /
-   ...). The server applies them to its authoritative copy, bumps
+   Clients never POST a whole map: ops are RECORDED at the moment the
+   user acts (js/intents.js — a drag records moveToken, a claim
+   records claimToken, a grid change records setGrid) and the flush
+   drains the recorded queue, in action order. The diff
+   (js/sync-diff.js) survives only as the merge's fallback and for
+   the bootstrap seed (see adoptMapDoc, mapInit, mapFetchIfMoved).
+   The server applies the ops to its authoritative copy, bumps
    serverRev, and returns the new document, which the client adopts.
    Polling rides the unified version-check tick in js/cloud.js: each
    tick reads /api/versions once and fetches map.json only when its
@@ -76,12 +79,29 @@ try { mapLoadBaseline = syncClone(map); } catch (e) {}
    server on every adopt): {charId, name, owner}. Cleared when the
    claim comes back. renderMap shows the Re-claim banner for it. */
 var mapClaimLost = null;
-/* Tokens this browser deliberately took over (the picker confirmed
-   "Take over"): their claimToken ops carry force:true. An ordinary
-   first claim never does — see diffMap. Cleared on a successful
-   flush (the claim either stuck or was reverted by then). */
-var mapForceClaims = {};
-function mapMarkForceClaim(tokenId) { if (tokenId) mapForceClaims[tokenId] = true; }
+/* Bootstrap helper (roadmap item 2): seed an addToken intent for
+   each local token the server document does not have — the tokens
+   this browser holds from a stale local copy, which otherwise have
+   no recorded intent and would never reach the server. Skips tokens
+   already queued and tokens whose character the server tombstoned
+   (the server rejects those). A deliberate Take-over's force:true
+   lives in the claimToken intent itself (js/map-render.js
+   mapTakeover) — there is no separate force-claim flag any more. */
+function seedMapTokenIntents(serverDoc) {
+  if (typeof recordMapIntent !== 'function') return;
+  var serverIds = {};
+  (serverDoc.tokens || []).forEach(function (st) { serverIds[st.id] = true; });
+  var tomb = serverDoc.deletedTokens || [];
+  (map.tokens || []).forEach(function (t) {
+    if (serverIds[t.id]) return;
+    if (t.kind === 'character' && t.charId && tomb.indexOf(t.charId) !== -1) return;
+    var queued = false;
+    if (typeof mapIntents !== 'undefined') {
+      mapIntents.forEach(function (op) { if (op.op === 'addToken' && op.token && op.token.id === t.id) queued = true; });
+    }
+    if (!queued) recordMapIntent({ op: 'addToken', token: (typeof mapTokenKey === 'function') ? mapTokenKey(t) : t });
+  });
+}
 var MAP_SHARED = "Shared map — every browser in the party sees the same map.";
 var MAP_LOCAL = "Map is saved in this browser only — the cloud store is not set up for this link.";
 var MAP_FAILED = "Map cloud sync failed — using this browser’s copy. The map may be out of sync with the group.";
@@ -188,6 +208,7 @@ function mapCheckIdentity() {
    is the truth for a fresh load. */
 function adoptMapDoc(j, rejected) {
   var serverDoc = mapDocFrom(j);
+  var firstAdopt = !mapAdopted;
   if (rejected && rejected.length) {
     /* A rejected op's effect is reverted locally to the server's
        value, so the diff never re-sends it forever: a refused claim
@@ -215,7 +236,15 @@ function adoptMapDoc(j, rejected) {
     map = serverDoc;
   } else {
     var baseline = mapAdopted || mapLoadBaseline || emptyMapState();
-    map = mergeMap(baseline, serverDoc, map);
+    /* Which tokens / scalars this session touched is read from the
+       pending intents (roadmap item 2), not from a diff. */
+    var pendingMapIntents = (typeof mapIntents !== 'undefined') ? mapIntents.slice(0) : [];
+    map = mergeMap(baseline, serverDoc, map, pendingMapIntents);
+    /* Bootstrap: the first adopt of a session that already made
+       edits merges instead of adopting wholesale, so a local-only
+       token (e.g. from a stale cache) would otherwise never reach
+       the server — it has no recorded intent. */
+    if (firstAdopt) seedMapTokenIntents(serverDoc);
   }
   map.rev = serverDoc.serverRev;
   map.serverRev = serverDoc.serverRev;
@@ -223,8 +252,11 @@ function adoptMapDoc(j, rejected) {
   mapAdopted = syncClone(serverDoc);
   mapServerRev = serverDoc.serverRev;
   mapWriteId = serverDoc.writeId;
-  var d = diffMap(mapAdopted, map);
-  mapDirty = d.ops.length > 0;
+  /* Prune intents the adopted document already reflects — the
+     lost-200 safety net — then dirty is simply "the queue is
+     non-empty". */
+  if (typeof pruneMapIntents === 'function') pruneMapIntents(mapAdopted);
+  mapDirty = (typeof mapIntents !== 'undefined') ? mapIntents.length > 0 : false;
   saveMapLocal();
   setMapStatus(MAP_SHARED);
   startMapPoller();
@@ -249,15 +281,11 @@ function flushMapOps(chained) {
   if (!mapAdopted) return Promise.resolve(false);
   if (mapSaving) return Promise.resolve(false);
   if (!chained) mapFlushStreak = 0;
-  var d = diffMap(mapAdopted, map, mapForceClaims);
-  if (d.removals.length) {
-    var rem = {};
-    d.removals.forEach(function (id) { rem[id] = true; });
-    map.tokens = (map.tokens || []).filter(function (t) { return !rem[t.id]; });
-    saveMapLocal();
-    d = diffMap(mapAdopted, map, mapForceClaims);
-  }
-  if (!d.ops.length) {
+  /* Drain the recorded intents (roadmap item 2): slice the queue
+     (intents recorded during the flush survive, appended after the
+     slice) and POST them in action order. */
+  var sent = (typeof mapIntents !== 'undefined') ? mapIntents.slice(0) : [];
+  if (!sent.length) {
     mapDirty = false;
     setMapStatus(MAP_SHARED);
     return Promise.resolve(true);
@@ -265,7 +293,7 @@ function flushMapOps(chained) {
   mapDirty = true;
   mapSaving = true;
   setMapStatus("Saving map…");
-  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: d.ops }).then(function (res) {
+  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: sent }).then(function (res) {
     mapSaving = false;
     var j = res.j;
     if (j && j.ok) {
@@ -273,20 +301,17 @@ function flushMapOps(chained) {
       mapConflict = false;
       mapConflictAttempts = 0;
       mapRetryDelay = 2000;
-      /* The batch landed: a force-claim in it either stuck or was
-         reverted by the adopt below, so the flags are spent. */
-      mapForceClaims = {};
+      /* The ops just flushed landed: splice exactly the sent
+         count (intents recorded during the flush stay queued). */
+      if (typeof mapIntents !== 'undefined') mapIntents.splice(0, sent.length);
       adoptMapDoc(j, j.rejected);
       mapNoteSaved();
       if (mapDirty) {
-        var d2 = diffMap(mapAdopted, map, mapForceClaims);
-        if (d2.ops.length) {
-          if (mapFlushStreak < 2) {
-            mapFlushStreak++;
-            return flushMapOps(true);
-          }
-          scheduleMapRetry();
+        if (mapFlushStreak < 2) {
+          mapFlushStreak++;
+          return flushMapOps(true);
         }
+        scheduleMapRetry();
       }
       if (!mapDirty) setMapStatus(MAP_SHARED);
       startMapPoller();
@@ -325,11 +350,13 @@ function queueMapSave() {
   mapSyncTimer = setTimeout(function () { flushMapOps(false); }, 800);
 }
 /* THE mutation commit: every map change (token drop, claim, grid
-   change, image change) goes through here. It saves locally, marks
-   this session dirty, and queues the cloud save. There is no rev bump
-   any more: serverRev is the only ordering signal. */
+   change, image change) goes through here. It saves locally and
+   queues the cloud save. Intent recording (roadmap item 2): the
+   dirty flag is set by the record itself (markDirty, js/intents.js),
+   not by mutating — a mutate with no recorded intent writes nothing.
+   There is no rev bump any more: serverRev is the only ordering
+   signal. */
 function mapMutate() {
-  mapDirty = true;
   mapFlushStreak = 0;
   saveMapLocal();
   queueMapSave();
@@ -377,6 +404,10 @@ function mapFetchIfMoved(revs) {
         mapServerRev = mapAdopted.serverRev;
         mapWriteId = mapAdopted.writeId;
       }
+      /* Bootstrap: the server is empty — seed addToken intents for
+         the local tokens (a stale local copy's tokens, which have
+         no recorded intent), so they reach the server on the flush. */
+      seedMapTokenIntents(mapAdopted);
       if (((map.tokens || []).length || map.name || (map.map && map.map.image)) && mapDirty) flushMapOps(false);
       else setMapStatus(MAP_SHARED);
       return true;
@@ -440,6 +471,9 @@ function mapInit() {
         mapServerRev = mapAdopted.serverRev;
         mapWriteId = mapAdopted.writeId;
       }
+      /* Bootstrap: the server is empty — seed addToken intents for
+         the local tokens (see mapFetchIfMoved above). */
+      seedMapTokenIntents(mapAdopted);
       if (((map.tokens || []).length || map.name || (map.map && map.map.image)) && mapDirty) flushMapOps(false);
       else { setMapStatus(MAP_SHARED); startMapPoller(); }
       mapSyncTokensIfOpen();
@@ -462,9 +496,17 @@ function mapInit() {
 }
 function mapFlushBeacon() {
   if (!mapInitDone || mapCloudKnownAbsent || !mapDirty || !mapAdopted) return false;
-  var d = diffMap(mapAdopted, map, mapForceClaims);
-  if (!d.ops.length) return false;
-  return mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: d.ops });
+  var sent = (typeof mapIntents !== 'undefined') ? mapIntents.slice(0) : [];
+  if (!sent.length) return false;
+  var ok = mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: sent });
+  /* A beacon is fire-and-forget: if the browser accepted it, the
+     intents are treated as landed; if it refused, they stay queued
+     for the retry. */
+  if (ok && typeof mapIntents !== 'undefined') {
+    mapIntents.splice(0, sent.length);
+    mapDirty = mapIntents.length > 0;
+  }
+  return ok;
 }
 /* After a successful init, if the map view is already open (the user
    opened it while the first read was in flight), create the missing
@@ -502,7 +544,9 @@ window.DND_MAP_SYNC = {
   mutate: mapMutate,
   isCloud: function () { return mapCloudConfigured; },
   statusText: function () { return window.__mapSyncText; },
-  getMap: function () { return map; }
+  getMap: function () { return map; },
+  /* Called by js/intents.js when a map intent is recorded. */
+  markDirty: function () { mapDirty = true; mapFlushStreak = 0; queueMapSave(); startMapPoller(); }
 };
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", function () { mapInit(); });

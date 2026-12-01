@@ -55,15 +55,15 @@
 
    THE SEAM (roadmap item 2 — record intent at the action):
    produceOps() is the ONE place that turns a browser's pending local
-   changes into ops. Today it diffs adopted -> local (the real
-   diffParty / diffCombat / diffMap). When intent recording lands,
-   produceOps() will instead drain the browser's recorded intents
-   (browser.intents[store]) and return them as ops directly — the
+   changes into ops. In the 'current' model it DRAINS the browser's
+   recorded intents (browser.intents[store]) and returns them as ops
+   directly — one op per intent, in record order, no collapsing.
+   The 'diff' model is the pre-item-2 inference (diff adopted ->
+   local, the real diffParty / diffCombat / diffMap), kept so the
+   deterministic scenarios can show what the inference loses. The
    flush / retry / poll machinery and every assertion below stay
    exactly as they are, because they only ever see ops, never how
-   the ops were produced. The intent ledger (browser.intents) is
-   already kept for the assertions, so the switch is a small,
-   localised change to produceOps().
+   the ops were produced.
 
    Determinism: a seeded RNG (mulberry32) drives every choice —
    which browser acts, which store, which intent, every parameter,
@@ -252,12 +252,16 @@ function initialMap() {
 
 /* ---- Intent application: edits mutate ONLY the browser's local ---- */
 /* Every edit records an intent in the browser's ledger (used by the
-   assertions) and returns true when it actually changed local state.
-   Zero-effect edits (heal at full HP, damage a 0 HP character) are
-   skipped without recording: under today's diff mechanism they are
-   invisible to the server, so counting them as "lost" would be
-   wrong. (A heal at full HP producing no op is a documented
-   follow-up for roadmap item 2, not a fuzzer failure.) */
+   assertions) and returns true when it recorded one. The intent
+   carries the ACTION (the damage rolled, the heal rolled, the entry
+   as rolled) — never the local state change: a heal at full HP
+   records adjustHp(+n) even though the local HP does not move, and
+   a damage roll at 0 HP records adjustHp(-n). That is the point of
+   roadmap item 2: the intent is what the server must apply, and
+   the local no-op must not lose it on rebase. A log intent carries
+   a clone of the entry as rolled (the flush must not re-read the
+   log — a later roll would corrupt it). A same-value field set is
+   not an action: it records nothing and returns false. */
 function recordIntent(b, store, intent) {
   intent.seq = b.run.editSeq++;
   intent.browser = b.id;
@@ -303,40 +307,47 @@ function editParty(b, rng) {
   if (r < 0.30 && chars.length) { // damage
     var c = rngPick(rng, chars);
     var amount = rngInt(rng, 1, 10);
-    var before = hpTotal(c.hp), oldCurrent = c.hp.current;
+    var oldCurrent = c.hp.current;
     applyDamageLocal(c.hp, amount);
-    var delta = hpTotal(c.hp) - before;
-    if (delta === 0) return false;
     var dropUid = null;
     if (oldCurrent > 0 && c.hp.current === 0) {
       dropUid = 'u-fuzz-' + (b.run.uidSeq++);
       /* Real entry shape (js/dice.js logRoll / js/combat.js): total is
          a NUMBER (0 for a drop), detail 'Unconscious — death saves
          begin', kind '' — the server normalises and stores exactly
-         this shape, so local and server agree after the flush. */
-      c.diceLog.unshift({ uid: dropUid, t: logTime(b), label: c.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
-      recordIntent(b, 'party', { kind: 'log', charId: c.id, uid: dropUid });
+         this shape, so local and server agree after the flush. The
+         drop entry is recorded BEFORE the hp intent, so the
+         appendRoll precedes the adjustHp in the batch (the server's
+         drop-entry guard needs it newest when the hp op applies). */
+      var dropEntry = { uid: dropUid, t: logTime(b), label: c.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' };
+      c.diceLog.unshift(dropEntry);
+      recordIntent(b, 'party', { kind: 'log', charId: c.id, uid: dropUid, entry: clone(dropEntry) });
     }
-    recordIntent(b, 'party', { kind: 'hp', charId: c.id, delta: delta, dropUid: dropUid });
+    /* The delta is the ACTION amount (-amount), not the local HP
+       change — a damage roll at 0 HP (no local change) still
+       records the intent. */
+    recordIntent(b, 'party', { kind: 'hp', charId: c.id, delta: -amount, dropUid: dropUid });
     return true;
   }
   if (r < 0.45 && chars.length) { // heal
     var c2 = rngPick(rng, chars);
     var amount2 = rngInt(rng, 1, 8);
-    var before2 = hpTotal(c2.hp);
     applyHealLocal(c2.hp, amount2);
     if (c2.hp.current > 0) c2.deathSaves = { succ: 0, fail: 0 };
-    var delta2 = hpTotal(c2.hp) - before2;
-    if (delta2 === 0) return false;
-    recordIntent(b, 'party', { kind: 'hp', charId: c2.id, delta: delta2, dropUid: null });
+    /* The delta is the ACTION amount (+amount2), not the local HP
+       change — a heal at full HP (no local change) still records
+       the intent, so a concurrent damage on another browser does
+       not lose it. */
+    recordIntent(b, 'party', { kind: 'hp', charId: c2.id, delta: amount2, dropUid: null });
     return true;
   }
   if (r < 0.70 && chars.length) { // roll (append to the character dice log)
     var c3 = rngPick(rng, chars);
     var uid = 'u-fuzz-' + (b.run.uidSeq++);
     var labels = ['Strength check', 'Dexterity check', 'Arcana check', 'Longsword attack', 'Perception check'];
-    c3.diceLog.unshift({ uid: uid, t: logTime(b), label: rngPick(rng, labels), total: rngInt(rng, 1, 20) + rngInt(rng, 0, 7), detail: 'd20', kind: rngPick(rng, ['', '', '', 'crit', 'fumble']) });
-    recordIntent(b, 'party', { kind: 'log', charId: c3.id, uid: uid });
+    var entry = { uid: uid, t: logTime(b), label: rngPick(rng, labels), total: rngInt(rng, 1, 20) + rngInt(rng, 0, 7), detail: 'd20', kind: rngPick(rng, ['', '', '', 'crit', 'fumble']) };
+    c3.diceLog.unshift(entry);
+    recordIntent(b, 'party', { kind: 'log', charId: c3.id, uid: uid, entry: clone(entry) });
     return true;
   }
   if (r < 0.85 && chars.length) { // whitelisted field set (last-write-wins)
@@ -354,6 +365,7 @@ function editParty(b, rng) {
     }
     else if (field === 'notes') value = rngPick(rng, ['Met the duke', 'Owes the innkeeper', 'Found a map', '']);
     else value = rngInt(rng, 10, 18);
+    if (same(value, c4[field])) return false;
     c4[field] = clone(value);
     recordIntent(b, 'party', { kind: 'field', charId: c4.id, field: field, value: clone(value) });
     return true;
@@ -434,6 +446,9 @@ function editCombat(b, rng) {
     if (f === 'initiative') fields.initiative = rngInt(rng, 1, 20);
     else if (f === 'roll') fields.roll = rngInt(rng, 1, 20);
     else fields.hp = e.hp ? { current: Math.max(0, (e.hp.current || 0) - rngInt(rng, 1, 5)), max: e.hp.max } : { current: rngInt(rng, 5, 20), max: 20 };
+    var changed = false;
+    Object.keys(fields).forEach(function (k) { if (!same(fields[k], e[k])) changed = true; });
+    if (!changed) return false;
     Object.assign(e, clone(fields));
     recordIntent(b, 'combat', { kind: 'updateEntry', id: e.id, fields: clone(fields) });
     return true;
@@ -459,7 +474,11 @@ function editMap(b, rng) {
     var x = rngInt(rng, 0, 20), y = rngInt(rng, 0, 20);
     if (x === t.x && y === t.y) return false;
     t.x = x; t.y = y;
-    recordIntent(b, 'map', { kind: 'move', tokenId: t.id, x: x, y: y });
+    /* The movedBy is carried in the intent, never re-read from the
+       token at flush time (a later move would corrupt it). */
+    var movedBy = { visitorId: b.visitorId, at: logTime(b) };
+    t.movedBy = movedBy;
+    recordIntent(b, 'map', { kind: 'move', tokenId: t.id, x: x, y: y, movedBy: clone(movedBy) });
     return true;
   }
   if (r < 0.50 && tokens.length) { // claim a token I do not own locally
@@ -475,7 +494,7 @@ function editMap(b, rng) {
     if (!mine.length) return false;
     var t3 = rngPick(rng, mine);
     t3.ownerVisitorId = null;
-    recordIntent(b, 'map', { kind: 'release', tokenId: t3.id });
+    recordIntent(b, 'map', { kind: 'release', tokenId: t3.id, owner: b.visitorId });
     return true;
   }
   if (r < 0.63 && tokens.length) { // deliberate takeover (force claim)
@@ -530,7 +549,9 @@ function editMap(b, rng) {
   if (tokens.length) { // update a token's fields
     var t5 = rngPick(rng, tokens);
     var fields = rng() < 0.5 ? { size: rngInt(rng, 1, 4) } : { color: rngPick(rng, ['#b71c1c', '#2e7d32', '#1565c0', '#6a1b9a']) };
-    if (same(fields, { size: t5.size }) && fields.size !== undefined) return false;
+    var changed5 = false;
+    Object.keys(fields).forEach(function (k) { if (!same(fields[k], t5[k])) changed5 = true; });
+    if (!changed5) return false;
     Object.assign(t5, clone(fields));
     recordIntent(b, 'map', { kind: 'updateToken', tokenId: t5.id, fields: clone(fields) });
     return true;
@@ -683,22 +704,30 @@ function applyRemovalsToLocal(b, store, removals) {
 
 /* ---- Per-flush HP check (the check that catches the original bug) ---- */
 /* For every successful flush, for every character, the HP effect of
-   the ACCEPTED ops must match the intents that flush covered — where
-   "match" depends on the kind of change (partyHpOp, adopted -> local
-   at diff time):
-   - a DELTA (damage/heal): the op must carry the rebased delta —
-     partyApplyHpDelta(server HP, my net intent delta) — never my
-     stale absolute HP. A stale whole-character upsert carrying an
-     old HP fails this, which is exactly how the original
-     DM-damage-vs-roll bug is caught.
-   - a SET (max changed, temp raised, or temp dropped while current
-     rose — a long rest): the set wins wholesale by design
-     (SYNC_PROTOCOL.md §2a), so its implied delta is NOT the intents'
-     net delta — the set overwrites the server's concurrent HP. The
-     check is only that the set carries the local HP exactly, and the
-     overwrite is counted (stats.setOverwrites) as the documented
-     exposure intent recording could remove. The same applies when
-     any covered intent is itself a set (long rest / max change).
+   the ACCEPTED ops must match the intents that flush covered —
+   positionally, per character, in record order:
+   - an 'hp' intent <-> exactly one adjustHp with the same delta
+     (the ACTION amount, not the local HP change). The count must
+     match: no collapsing — a heal that exactly cancels a damage is
+     two ops, not zero.
+   - an 'hpSet' intent <-> exactly one updateCharacter carrying the
+     INTENT's hp (not the merged local HP).
+   - an 'add' intent <-> exactly one upsertCharacter carrying the
+     ADD INTENT's character.hp.
+   - no covered HP intents for a char -> no HP op (phantom =
+     failure). An accepted upsert for a char with no covered add
+     intent is a stale upsert (failure) — this is what catches the
+     old whole-character model: B's roll flush sends an upsert
+     carrying the stale local HP 44, overwriting A's damage.
+   - local HP changed without a covered HP intent (adopted S vs
+     local L) -> failure; a merge rebase of a covered intent is
+     fine because the intent IS covered.
+   A whole-HP set wins wholesale by design (SYNC_PROTOCOL.md §2a),
+   so its implied delta is NOT the intents' net delta — the set
+   overwrites the server's concurrent HP. That overwrite is counted
+   (stats.setOverwrites) as the documented exposure intent
+   recording could remove: the fold of the covered intents from the
+   adopted HP differs from the local HP while a hpSet is covered.
    Rejected HP ops are skipped (the delete-wins rule dropped them). */
 function runHpCheck(b, store, attempt, outcome, run) {
   if (store !== 'party') return;
@@ -707,20 +736,20 @@ function runHpCheck(b, store, attempt, outcome, run) {
   var covered = b.intents.party.slice(prevCovered, attempt.coveredCount);
   var adoptedHp = attempt.adoptedAtDiff.hp;
   var localHp = attempt.adoptedAtDiff.localHp;
-  // Net intent delta per character, and whether a set intent is covered.
+  // Covered HP intents per character, in record order.
   var byChar = {};
   covered.forEach(function (it) {
-    if (it.kind !== 'hp' && it.kind !== 'hpSet') return;
-    var e = byChar[it.charId] = byChar[it.charId] || { delta: 0, hasSetIntent: false };
-    e.delta += it.delta;
+    if (it.kind !== 'hp' && it.kind !== 'hpSet' && it.kind !== 'add') return;
+    var e = byChar[it.charId] = byChar[it.charId] || { intents: [], hasSetIntent: false };
+    e.intents.push(it);
     if (it.kind === 'hpSet') e.hasSetIntent = true;
   });
-  // Accepted HP op per character (at most one per flush per character).
-  var opByChar = {};
+  // Accepted HP ops per character, in sent order.
+  var opsByChar = {};
   outcome.accepted.forEach(function (op) {
-    if (op.op === 'adjustHp') opByChar[op.id] = { kind: 'delta', delta: op.delta };
-    else if (op.op === 'updateCharacter' && op.fields && op.fields.hp) opByChar[op.id] = { kind: 'set', hp: clone(op.fields.hp) };
-    else if (op.op === 'upsertCharacter' && op.character) opByChar[op.character.id] = { kind: 'upsert', hp: clone(op.character.hp) };
+    if (op.op === 'adjustHp') (opsByChar[op.id] = opsByChar[op.id] || []).push({ kind: 'delta', delta: op.delta });
+    else if (op.op === 'updateCharacter' && op.fields && op.fields.hp) (opsByChar[op.id] = opsByChar[op.id] || []).push({ kind: 'set', hp: clone(op.fields.hp) });
+    else if (op.op === 'upsertCharacter' && op.character) (opsByChar[op.character.id] = opsByChar[op.character.id] || []).push({ kind: 'upsert', hp: clone(op.character.hp) });
   });
   var rejectedChars = {};
   outcome.rejected.forEach(function (r) {
@@ -728,87 +757,135 @@ function runHpCheck(b, store, attempt, outcome, run) {
   });
   var charIds = {};
   Object.keys(byChar).forEach(function (id) { charIds[id] = true; });
-  Object.keys(opByChar).forEach(function (id) { charIds[id] = true; });
+  Object.keys(opsByChar).forEach(function (id) { charIds[id] = true; });
   Object.keys(charIds).forEach(function (charId) {
     if (rejectedChars[charId]) return; // delete-wins: the intent was legitimately dropped
-    var e = byChar[charId] || { delta: 0, hasSetIntent: false };
-    var op = opByChar[charId];
+    var e = byChar[charId] || { intents: [], hasSetIntent: false };
+    var ops = opsByChar[charId] || [];
     var S = adoptedHp[charId];
     var L = localHp[charId];
     if (!S) {
-      // New character: the upsert must carry exactly the local HP.
-      if (op && op.kind === 'upsert' && !same(op.hp, L)) {
-        run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'new-character upsert HP does not match local HP', opHp: op.hp, localHp: L });
+      // New character: there must be a covered add intent; the ops
+      // must then match the covered intents positionally (upsert
+      // first, then any hp/hpSet ops that followed the add).
+      var addIntents = e.intents.filter(function (it) { return it.kind === 'add'; });
+      if (!addIntents.length) {
+        if (ops.length) run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP op for a character with no covered add intent (stale upsert)', op: ops[0] });
+        return;
       }
-      return;
-    }
-    if (!L) {
+    } else if (!L) {
       // Character not in local at diff time (deleted locally): no HP op.
-      if (op) run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP op for a locally-deleted character', op: op });
+      if (ops.length) run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP op for a locally-deleted character', op: ops[0] });
+      return;
+    } else if (!same(L, S) && !e.intents.length) {
+      // Local HP changed without a covered HP intent.
+      run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP changed locally but no HP intent covers it', adoptedHp: S, localHp: L });
       return;
     }
-    // The authoritative HP change kind (adopted -> local at diff time).
-    var hpOp = F.partyHpOp({ hp: S }, { hp: L });
-    if (!hpOp) {
-      // No HP change: the flush must send no HP op.
-      if (op) run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'phantom HP op with no local HP change', op: op });
+    // Expected HP op sequence from the covered intents, in order.
+    var expected = e.intents.map(function (it) {
+      if (it.kind === 'hp') return { kind: 'delta', delta: it.delta };
+      if (it.kind === 'hpSet') return { kind: 'set', hp: clone(it.hp) };
+      return { kind: 'upsert', hp: clone(it.character.hp) };
+    });
+    if (ops.length !== expected.length) {
+      run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'accepted HP op count ' + ops.length + ' does not match covered HP intent count ' + expected.length + ' (no collapsing)', ops: ops, expected: expected });
       return;
     }
-    if (!op) {
-      run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP changed locally (hpOp ' + hpOp.kind + ') but the flush sent no HP op' });
-      return;
-    }
-    var isSet = e.hasSetIntent || hpOp.kind === 'set';
-    if (isSet) {
-      // A whole-HP set wins wholesale: check only that the op carries
-      // the local HP exactly. Count it when the set overwrote a
-      // concurrent change (implied delta != rebased intent delta).
-      if (op.kind === 'set' || op.kind === 'upsert') {
-        if (!same(op.hp, L)) {
-          run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP set/upsert does not match local HP', opHp: op.hp, localHp: L });
-        }
-      } else if (op.delta !== hpTotal(L) - hpTotal(S)) {
-        run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP delta does not match the local HP change for a set-origin change', opDelta: op.delta, localDelta: hpTotal(L) - hpTotal(S) });
+    for (var i = 0; i < expected.length; i++) {
+      var ex = expected[i], op = ops[i];
+      if (ex.kind !== op.kind) {
+        run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP op kind ' + op.kind + ' does not match intent kind ' + ex.kind + ' at position ' + i, op: op, expected: ex });
+        return;
       }
-      var implied = hpTotal(L) - hpTotal(S);
-      var expectedSet = hpTotal(F.partyApplyHpDelta(clone(S), e.delta)) - hpTotal(S);
-      if (implied !== expectedSet) run.stats.setOverwrites = (run.stats.setOverwrites || 0) + 1;
-      return;
+      if (ex.kind === 'delta' && op.delta !== ex.delta) {
+        run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'adjustHp delta ' + op.delta + ' does not equal the intent delta ' + ex.delta + ' at position ' + i, op: op, expected: ex });
+        return;
+      }
+      if ((ex.kind === 'set' || ex.kind === 'upsert') && !same(op.hp, ex.hp)) {
+        run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP set/upsert does not match the intent HP at position ' + i, opHp: op.hp, intentHp: ex.hp });
+        return;
+      }
     }
-    // Pure delta: the op must carry the rebased intent delta.
-    var expectedDelta = hpTotal(F.partyApplyHpDelta(clone(S), e.delta)) - hpTotal(S);
-    var actualDelta = op.kind === 'delta' ? op.delta : hpTotal(op.hp) - hpTotal(S);
-    if (actualDelta !== expectedDelta) {
-      run.failures.push({
-        type: 'hp-check', browser: b.id, charId: charId,
-        detail: 'HP op delta ' + actualDelta + ' does not equal the covered intents\' net delta ' + e.delta + ' (expected ' + expectedDelta + ' against adopted total ' + hpTotal(S) + ')',
-        opKind: op.kind, intentDelta: e.delta, expectedDelta: expectedDelta, actualDelta: actualDelta,
+    // A whole-HP set wins wholesale by design: when the fold of the
+    // covered intents from the adopted HP differs from the local HP
+    // while a hpSet is covered, the set overwrote a concurrent
+    // change — counted as the documented exposure.
+    if (S && e.hasSetIntent) {
+      var folded = clone(S);
+      e.intents.forEach(function (it) {
+        if (it.kind === 'hp') folded = F.partyApplyHpDelta(clone(folded), it.delta);
+        else if (it.kind === 'hpSet') folded = clone(it.hp);
       });
-    }
-    if ((op.kind === 'set' || op.kind === 'upsert') && !same(op.hp, L)) {
-      run.failures.push({ type: 'hp-check', browser: b.id, charId: charId, detail: 'HP set/upsert does not match local HP', opHp: op.hp, localHp: L });
+      if (!same(folded, L)) run.stats.setOverwrites = (run.stats.setOverwrites || 0) + 1;
     }
   });
 }
 
 /* ---- produceOps — THE SEAM (roadmap item 2) ---- */
-/* Today the ops are DIFF-INFERRED: the client compares its adopted
-   baseline with its local state and sends only the difference
-   (diffParty / diffCombat / diffMap — the real functions from
-   js/sync-diff.js, or the old whole-character model in old mode).
-   When intent recording lands, this function will instead drain the
-   browser's recorded intents (browser.intents[store]) and return
-   them as ops directly — the flush / retry / poll machinery and
-   every assertion below stay exactly as they are, because they only
-   ever see ops, never how the ops were produced. */
+/* Translate recorded intents into ops. The browser's intent ledger
+   (b.intents[store]) is the source of ops in the 'current' model —
+   each intent becomes exactly one op, in record order, with no
+   collapsing (a heal that exactly cancels a damage is two ops, not
+   zero). The 'diff' model below is the pre-item-2 inference (diff
+   adopted -> local, the real diffParty / diffCombat / diffMap),
+   kept so the deterministic scenarios can show what the inference
+   loses. */
+function translateIntents(b, store) {
+  var F = b.F;
+  var from = b.coveredUpTo[store];
+  var intents = b.intents[store].slice(from);
+  var ops = [];
+  intents.forEach(function (it) {
+    if (store === 'party') {
+      if (it.kind === 'hp') ops.push({ op: 'adjustHp', id: it.charId, delta: it.delta });
+      else if (it.kind === 'hpSet') ops.push({ op: 'updateCharacter', id: it.charId, fields: { hp: clone(it.hp) } });
+      else if (it.kind === 'log') ops.push({ op: 'appendRoll', id: it.charId, entry: clone(it.entry) });
+      else if (it.kind === 'field') { var f = {}; f[it.field] = clone(it.value); ops.push({ op: 'updateCharacter', id: it.charId, fields: f }); }
+      else if (it.kind === 'add') ops.push({ op: 'upsertCharacter', character: clone(it.character) });
+      else if (it.kind === 'delete') ops.push({ op: 'deleteCharacter', id: it.charId });
+      else if (it.kind === 'ruleset') ops.push({ op: 'setRuleset', ruleset: it.value });
+    } else if (store === 'combat') {
+      if (it.kind === 'scalar') ops.push({ op: 'setScalar', key: it.key, value: clone(it.value) });
+      else if (it.kind === 'addEntry') ops.push({ op: 'addEntry', entry: F.combatEntryKey(it.entry) });
+      else if (it.kind === 'updateEntry') ops.push({ op: 'updateEntry', id: it.id, fields: clone(it.fields) });
+      else if (it.kind === 'removeEntry') ops.push({ op: 'removeEntry', id: it.id });
+    } else {
+      if (it.kind === 'move') ops.push({ op: 'moveToken', tokenId: it.tokenId, x: it.x, y: it.y, movedBy: clone(it.movedBy) });
+      else if (it.kind === 'claim') ops.push({ op: 'claimToken', tokenId: it.tokenId, ownerVisitorId: it.owner });
+      else if (it.kind === 'release') ops.push({ op: 'releaseClaim', tokenId: it.tokenId, ownerVisitorId: it.owner });
+      else if (it.kind === 'forceClaim') ops.push({ op: 'claimToken', tokenId: it.tokenId, ownerVisitorId: it.owner, force: true });
+      else if (it.kind === 'grid') ops.push({ op: 'setGrid', grid: clone(it.grid) });
+      else if (it.kind === 'name') ops.push({ op: 'setName', name: it.name });
+      else if (it.kind === 'dm') ops.push({ op: 'setDm', dm: clone(it.dm) });
+      else if (it.kind === 'image') ops.push({ op: 'setImage', image: clone(it.image) });
+      else if (it.kind === 'addToken') ops.push({ op: 'addToken', token: F.mapTokenKey(it.token) });
+      else if (it.kind === 'deleteToken') ops.push({ op: 'deleteToken', tokenId: it.tokenId });
+      else if (it.kind === 'updateToken') ops.push({ op: 'updateToken', tokenId: it.tokenId, fields: clone(it.fields) });
+    }
+  });
+  return ops;
+}
+
 function produceOps(b, store) {
   var F = b.F;
   var adopted = b.adopted[store], local = b.local[store];
   var coveredCount = b.intents[store].length;
+  /* Adopted and local HP per character, captured at diff time for
+     runHpCheck. In the intent model the covered intents are the
+     record of what changed; in the diff models the diff is. */
   var adoptedAtDiff = { hp: {}, localHp: {} };
   if (store === 'party') {
     (adopted.characters || []).forEach(function (c) { adoptedAtDiff.hp[c.id] = clone(c.hp); });
     (local.characters || []).forEach(function (c) { adoptedAtDiff.localHp[c.id] = clone(c.hp); });
+  }
+  if (b.model === 'current') {
+    /* Intent model (roadmap item 2): drain the recorded intents.
+       No removals are returned — tombstone handling relies on the
+       merge (adoptMerge), and settle polls before checking
+       quiescence, so a tombstoned character is dropped from local
+       state by the adopt, not by a removal op. */
+    return { ops: translateIntents(b, store), adoptedAtDiff: adoptedAtDiff, coveredCount: coveredCount, removals: [] };
   }
   var out;
   if (store === 'party') {
@@ -837,6 +914,14 @@ function produceOps(b, store) {
    rebasing, and fails this check. Current model only. */
 function checkPartyMerge(b, adopted, server, localBefore, merged, run) {
   var F = b.F;
+  /* Pending delete intents (not yet covered by a successful flush):
+     only these make a local absence stand as a delete. An absence
+     with no pending delete intent is a RESTORE — the merge must
+     bring the server's copy back. */
+  var pendingDeletes = {};
+  b.intents.party.slice(b.coveredUpTo.party).forEach(function (it) {
+    if (it.kind === 'delete') pendingDeletes[it.charId] = true;
+  });
   var aById = {}, sById = {}, lById = {}, mById = {};
   (adopted.characters || []).forEach(function (c) { aById[c.id] = c; });
   (server.characters || []).forEach(function (c) { sById[c.id] = c; });
@@ -848,9 +933,10 @@ function checkPartyMerge(b, adopted, server, localBefore, merged, run) {
     var s = sById[id], a = aById[id], l = lById[id], m = mById[id];
     if (!m) {
       // The one case where the merge may drop a live server character:
-      // I deleted it locally (in the baseline, gone from local) — the
-      // local delete stands, do not resurrect. Anything else is a drop.
-      if (!l && a) return;
+      // I deleted it locally AND a delete intent is pending — the
+      // local delete stands, do not resurrect. An absence with no
+      // pending delete intent is a restore, so dropping it is a bug.
+      if (!l && a && pendingDeletes[id]) return;
       run.failures.push({ type: 'merge-hp-check', browser: b.id, charId: id, detail: 'merge dropped a live server character' });
       return;
     }
@@ -860,8 +946,15 @@ function checkPartyMerge(b, adopted, server, localBefore, merged, run) {
       expectedHp = l ? clone(l.hp) : clone(s.hp);
       expectedDs = l ? clone(l.deathSaves) : clone(s.deathSaves);
     } else if (!l) {
-      run.failures.push({ type: 'merge-hp-check', browser: b.id, charId: id, detail: 'merge resurrected a locally-deleted character' });
-      return;
+      // No local copy: with a pending delete intent the merge must
+      // NOT resurrect; without one it is a RESTORE — the merged HP
+      // and death saves are the server's.
+      if (pendingDeletes[id]) {
+        run.failures.push({ type: 'merge-hp-check', browser: b.id, charId: id, detail: 'merge resurrected a locally-deleted character' });
+        return;
+      }
+      expectedHp = clone(s.hp);
+      expectedDs = clone(s.deathSaves);
     } else {
       var d = F.partyCharFieldDiff(a, l);
       if (!d.hpOp) expectedHp = clone(s.hp);
@@ -891,22 +984,37 @@ function checkPartyMerge(b, adopted, server, localBefore, merged, run) {
    map per-entity; old model: whole-character). */
 function adoptMerge(b, store, oldAdopted, newAdopted) {
   var F = b.F;
+  /* In the 'current' model the merge is told which intents are still
+     pending, so a local absence stands as a delete ONLY when a
+     delete/remove intent is pending for that id (sync-diff.js
+     mergeParty / mergeCombat / mergeMap). In the diff and old models
+     the merges keep their diff-derived behaviour (no extra param). */
   if (store === 'party') {
     var localBefore = clone(b.local.party.characters);
+    var pendingDeletes = {};
+    if (b.model === 'current') b.intents.party.slice(b.coveredUpTo.party).forEach(function (it) {
+      if (it.kind === 'delete') pendingDeletes[it.charId] = true;
+    });
     var merged = b.model === 'old'
       ? oldMergeParty(oldAdopted, newAdopted, b.local.party.characters)
-      : F.mergeParty(oldAdopted, newAdopted, b.local.party.characters);
+      : F.mergeParty(oldAdopted, newAdopted, b.local.party.characters, b.model === 'current' ? pendingDeletes : undefined);
     if (b.model === 'current') checkPartyMerge(b, oldAdopted, newAdopted, localBefore, merged, b.run);
     b.local.party.characters = merged;
     // Ruleset: adopt the server's unless this session changed it.
     if (b.local.party.ruleset === oldAdopted.ruleset) b.local.party.ruleset = newAdopted.ruleset;
   } else if (store === 'combat') {
-    var m = F.mergeCombat(oldAdopted, newAdopted, b.local.combat, b.fightMode);
+    /* The merges read OP-shaped pending intents (op.op / op.id /
+       op.entry.id / op.key) — the shape the real client's
+       js/intents.js records. The fuzzer's ledger is kind-based, so
+       translate it (the pending ops) before passing it in. */
+    var pendingCombat = b.model === 'current' ? translateIntents(b, 'combat') : undefined;
+    var m = F.mergeCombat(oldAdopted, newAdopted, b.local.combat, b.fightMode, pendingCombat);
     b.local.combat = m.combat;
     b.fightMode = m.fightMode;
     b.local.combat.fightMode = m.fightMode;
   } else {
-    b.local.map = F.mergeMap(oldAdopted, newAdopted, b.local.map);
+    var pendingMap = b.model === 'current' ? translateIntents(b, 'map') : undefined;
+    b.local.map = F.mergeMap(oldAdopted, newAdopted, b.local.map, pendingMap);
   }
 }
 
@@ -938,6 +1046,53 @@ async function initBrowser(b) {
    on 409 adopt + merge + retry (bounded at 3 conflicts). One flush
    at a time per store per browser, like the real client's inFlight
    guard. Returns a promise resolving to {status}. */
+/* Post-flush HP reconciliation (roadmap item 2). A flushed intent's
+   server effect can differ from its local effect — a heal at full
+   HP is a local no-op but a real +n on the server after a rebase —
+   so after a 200 the local HP is stale until the flushed intents
+   are folded in. For every character in both the adopted doc and
+   the local state, the local HP becomes the adopted HP folded with
+   the still-uncovered HP intents for that character (none, in the
+   common case, so the local simply takes the server's HP). Without
+   this the next merge misreads the gap as a deliberate local change
+   and rebases it back, leaving the local HP stuck. Only HP needs
+   this: every other field is set to the intent's value, which the
+   server applies verbatim. */
+function reconcileLocalHp(b, coveredCount) {
+  var F = b.F;
+  var remaining = b.intents.party.slice(coveredCount);
+  (b.local.party.characters || []).forEach(function (lc) {
+    var ac = (b.adopted.party.characters || []).find(function (c) { return c.id === lc.id; });
+    if (!ac) return;
+    var hp = clone(ac.hp);
+    remaining.forEach(function (it) {
+      if (it.charId !== lc.id) return;
+      if (it.kind === 'hp') hp = F.partyApplyHpDelta(clone(hp), it.delta);
+      else if (it.kind === 'hpSet') hp = clone(it.hp);
+    });
+    lc.hp = hp;
+  });
+}
+
+/* Post-flush local reconciliation (roadmap item 2). The flush
+   updated the adopted doc but not the local state, so a local value
+   the merge kept wholesale while an intent was pending (an entry's
+   initiative, the map DM, a token) is stale until the adopted doc
+   is merged back in — and the poll skips fetching when the adopted
+   doc is current, so the stale value would stick forever. Merge the
+   adopted doc against itself, folding the still-uncovered intents:
+   covered intents take the adopted (server) value, uncovered ones
+   keep the local value. HP is reconciled first (reconcileLocalHp),
+   because the merge's HP rebase would otherwise resurrect the
+   pre-flush local HP as a phantom delta. Current model only: the
+   diff/old baselines keep their own behaviour. */
+function reconcileLocalAfterFlush(b, store) {
+  if (b.model !== 'current') return;
+  if (store === 'party') reconcileLocalHp(b, b.coveredUpTo.party);
+  var adopted = b.adopted[store];
+  adoptMerge(b, store, adopted, adopted);
+}
+
 function flushBrowser(b, store) {
   if (b.inFlight[store]) return b.inFlight[store];
   var run = b.run, F = b.F, fc = b.fc;
@@ -969,6 +1124,7 @@ function flushBrowser(b, store) {
         if (store === 'combat') b.fightMode = !!b.adopted[store].fightMode;
         if (store === 'map') b.forceClaims = {};
         b.coveredUpTo[store] = produced.coveredCount;
+        reconcileLocalAfterFlush(b, store);
         run.stats.flushes++;
         continue; // chained flush: pick up edits made during flight
       }
@@ -1259,14 +1415,15 @@ async function runMiniScenario(F, model) {
   var B = makeBrowser('B', 'v-mini-b', F, fc, run, model);
   await initBrowser(A); await initBrowser(B);
   var fighterA = findChar(A, 'ch-fighter');
-  var before = hpTotal(fighterA.hp);
   applyDamageLocal(fighterA.hp, 7);
-  recordIntent(A, 'party', { kind: 'hp', charId: 'ch-fighter', delta: hpTotal(fighterA.hp) - before, dropUid: null });
+  /* The delta is the ACTION amount (-7), not the local HP change. */
+  recordIntent(A, 'party', { kind: 'hp', charId: 'ch-fighter', delta: -7, dropUid: null });
   await flushBrowser(A, 'party');
   var fighterB = findChar(B, 'ch-fighter');
   var uid = 'u-fuzz-mini-roll';
-  fighterB.diceLog.unshift({ uid: uid, t: '12:00', label: 'Strength check', total: 12, detail: 'd20', kind: '' });
-  recordIntent(B, 'party', { kind: 'log', charId: 'ch-fighter', uid: uid });
+  var miniEntry = { uid: uid, t: '12:00', label: 'Strength check', total: 12, detail: 'd20', kind: '' };
+  fighterB.diceLog.unshift(miniEntry);
+  recordIntent(B, 'party', { kind: 'log', charId: 'ch-fighter', uid: uid, entry: clone(miniEntry) });
   fc.delayNextPost('party', 25);
   await flushBrowser(B, 'party');
   var browsers = [A, B];
@@ -1278,6 +1435,133 @@ async function runMiniScenario(F, model) {
   var finalHp = serverFighter ? hpTotal(serverFighter.hp) : null;
   var rollPresent = !!(serverFighter && (serverFighter.diceLog || []).some(function (e) { return e.uid === uid; }));
   return { model: model, pass: run.failures.length === 0, failures: run.failures, finalHp: finalHp, expectedHp: 37, rollPresent: rollPresent };
+}
+
+/* ---- Shared setup for the deterministic scenarios ---- */
+function newScenario(F, model, seed) {
+  var fc = harness.createFakeCloud();
+  fc.store.party = initialParty();
+  fc.store.combat = initialCombat();
+  fc.store.map = initialMap();
+  var run = {
+    seed: seed, model: model, browsers: 2, steps: 0,
+    F: F, editSeq: 0, uidSeq: 1, acceptSeq: 0, clock: 0,
+    flushLog: [], failures: [],
+    stats: { edits: 0, flushes: 0, conflicts409: 0, polls: 0, races: 0, claimContests: 0, droppedByDelete: 0, rejections: {} },
+  };
+  var A = makeBrowser('A', 'v-' + seed + '-a', F, fc, run, model);
+  var B = makeBrowser('B', 'v-' + seed + '-b', F, fc, run, model);
+  return { fc: fc, run: run, A: A, B: B };
+}
+
+/* ---- Deterministic scenario: heal at full HP vs concurrent damage ---- */
+/* A heals the Fighter +5 at full HP (44/44): the local HP does not
+   move, so the diff inference produces no op and the heal is lost
+   when B's damage lands first. The intent model records
+   adjustHp(+5) and the heal survives the rebase: current ends 42,
+   diff and old end 37. Final-state assertions only — the diff/old
+   runHpCheck failures are secondary (the check is doing its job). */
+async function runHealFullHpScenario(F, model) {
+  var sc = newScenario(F, model, 'heal-full-hp');
+  var fc = sc.fc, run = sc.run, A = sc.A, B = sc.B;
+  await initBrowser(A); await initBrowser(B);
+  var fighterA = findChar(A, 'ch-fighter');
+  applyHealLocal(fighterA.hp, 5);
+  recordIntent(A, 'party', { kind: 'hp', charId: 'ch-fighter', delta: 5, dropUid: null });
+  fc.delayNextPost('party', 50);
+  var pA = flushBrowser(A, 'party');
+  var fighterB = findChar(B, 'ch-fighter');
+  applyDamageLocal(fighterB.hp, 7);
+  recordIntent(B, 'party', { kind: 'hp', charId: 'ch-fighter', delta: -7, dropUid: null });
+  await flushBrowser(B, 'party');
+  await pA;
+  var browsers = [A, B];
+  var settleRes = await settle(browsers, fc, F, run);
+  if (!settleRes.settled) run.failures.push({ type: 'settle', detail: 'heal-full-hp scenario did not settle' });
+  checkConvergence(browsers, fc, F, run);
+  checkLogLedger(fc, run);
+  var serverFighter = (fc.store.party.characters || []).find(function (c) { return c.id === 'ch-fighter'; });
+  var finalHp = serverFighter ? hpTotal(serverFighter.hp) : null;
+  return { model: model, pass: run.failures.length === 0, failures: run.failures, finalHp: finalHp, expectedHp: model === 'current' ? 42 : 37 };
+}
+
+/* ---- Deterministic scenario: delete is explicit ---- */
+/* A removes the Warlock from local state directly — NO delete
+   intent. The flush must not delete it on the server. B rolls (so
+   the party rev moves), then A rolls, so A's flush 409s and the
+   merge restores the Warlock locally (no pending delete intent).
+   Current ends with 2 characters on the server and on A; diff and
+   old end with 1 (the Warlock deleted by the inferred delete). */
+async function runExplicitDeleteScenario(F, model) {
+  var sc = newScenario(F, model, 'explicit-delete');
+  var fc = sc.fc, run = sc.run, A = sc.A, B = sc.B;
+  await initBrowser(A); await initBrowser(B);
+  A.local.party.characters = A.local.party.characters.filter(function (c) { return c.id !== 'ch-warlock'; });
+  await flushBrowser(A, 'party');
+  var fighterB = findChar(B, 'ch-fighter');
+  var uidB = 'u-fuzz-del-b-roll';
+  var entryB = { uid: uidB, t: '12:00', label: 'Strength check', total: 12, detail: 'd20', kind: '' };
+  fighterB.diceLog.unshift(entryB);
+  recordIntent(B, 'party', { kind: 'log', charId: 'ch-fighter', uid: uidB, entry: clone(entryB) });
+  await flushBrowser(B, 'party');
+  var fighterA = findChar(A, 'ch-fighter');
+  var uidA = 'u-fuzz-del-a-roll';
+  var entryA = { uid: uidA, t: '12:01', label: 'Perception check', total: 15, detail: 'd20', kind: '' };
+  fighterA.diceLog.unshift(entryA);
+  recordIntent(A, 'party', { kind: 'log', charId: 'ch-fighter', uid: uidA, entry: clone(entryA) });
+  await flushBrowser(A, 'party');
+  var browsers = [A, B];
+  var settleRes = await settle(browsers, fc, F, run);
+  if (!settleRes.settled) run.failures.push({ type: 'settle', detail: 'explicit-delete scenario did not settle' });
+  checkConvergence(browsers, fc, F, run);
+  checkLogLedger(fc, run);
+  var serverChars = fc.store.party.characters || [];
+  var serverHasWarlock = serverChars.some(function (c) { return c.id === 'ch-warlock'; });
+  var aHasWarlock = (A.local.party.characters || []).some(function (c) { return c.id === 'ch-warlock'; });
+  return {
+    model: model, pass: run.failures.length === 0, failures: run.failures,
+    serverCharCount: serverChars.length, serverHasWarlock: serverHasWarlock,
+    aCharCount: (A.local.party.characters || []).length, aHasWarlock: aHasWarlock,
+  };
+}
+
+/* ---- Deterministic scenario: slot spend vs concurrent damage ---- */
+/* A spends the Warlock's level-3 slot (used 1 -> 2) while B damages
+   the Warlock -7 (temp 5 absorbs, current 32 -> 30, temp 0). The
+   slot spend is a field intent, the damage an hp intent: both must
+   survive. Current and diff end (slots 2, HP 30, temp 0) — this
+   passes on the old inference too, it is a regression guard. Old
+   ends (slots 2, HP 32, temp 5): B's whole-character upsert is
+   overwritten by A's stale whole-character upsert, losing the
+   damage. */
+async function runSlotDamageScenario(F, model) {
+  var sc = newScenario(F, model, 'slot-damage');
+  var fc = sc.fc, run = sc.run, A = sc.A, B = sc.B;
+  await initBrowser(A); await initBrowser(B);
+  var warlockA = findChar(A, 'ch-warlock');
+  var slots = clone(warlockA.spellSlots);
+  slots['3'] = clone(slots['3']); slots['3'].used = 2;
+  warlockA.spellSlots = slots;
+  recordIntent(A, 'party', { kind: 'field', charId: 'ch-warlock', field: 'spellSlots', value: clone(slots) });
+  fc.delayNextPost('party', 50);
+  var pA = flushBrowser(A, 'party');
+  var warlockB = findChar(B, 'ch-warlock');
+  applyDamageLocal(warlockB.hp, 7);
+  recordIntent(B, 'party', { kind: 'hp', charId: 'ch-warlock', delta: -7, dropUid: null });
+  await flushBrowser(B, 'party');
+  await pA;
+  var browsers = [A, B];
+  var settleRes = await settle(browsers, fc, F, run);
+  if (!settleRes.settled) run.failures.push({ type: 'settle', detail: 'slot-damage scenario did not settle' });
+  checkConvergence(browsers, fc, F, run);
+  checkLogLedger(fc, run);
+  var serverWarlock = (fc.store.party.characters || []).find(function (c) { return c.id === 'ch-warlock'; });
+  return {
+    model: model, pass: run.failures.length === 0, failures: run.failures,
+    slots3Used: serverWarlock ? (serverWarlock.spellSlots['3'] || {}).used : null,
+    hpCurrent: serverWarlock ? serverWarlock.hp.current : null,
+    hpTemp: serverWarlock ? serverWarlock.hp.temp : null,
+  };
 }
 
 /* ---- The suite entry point ---- */
@@ -1297,6 +1581,15 @@ async function runConvergence(opts) {
   }
   var miniNew = await runMiniScenario(F, 'current');
   var miniOld = await runMiniScenario(F, 'old');
+  var healCurrent = await runHealFullHpScenario(F, 'current');
+  var healDiff = await runHealFullHpScenario(F, 'diff');
+  var healOld = await runHealFullHpScenario(F, 'old');
+  var delCurrent = await runExplicitDeleteScenario(F, 'current');
+  var delDiff = await runExplicitDeleteScenario(F, 'diff');
+  var delOld = await runExplicitDeleteScenario(F, 'old');
+  var slotCurrent = await runSlotDamageScenario(F, 'current');
+  var slotDiff = await runSlotDamageScenario(F, 'diff');
+  var slotOld = await runSlotDamageScenario(F, 'old');
   var failures = [];
   results.forEach(function (res, idx) {
     if (!res.pass) failures.push({ run: idx, seed: res.run.seed, failures: res.run.failures });
@@ -1309,6 +1602,21 @@ async function runConvergence(opts) {
   if (!oldLostDamage) {
     failures.push({ run: 'mini-old', detail: 'old model did not lose the damage as expected (finalHp ' + miniOld.finalHp + ', pass ' + miniOld.pass + ')' });
   }
+  if (healCurrent.finalHp !== 42 || !healCurrent.pass) {
+    failures.push({ run: 'heal-full-hp-current', detail: 'intent model heal-at-full-HP failed', failures: healCurrent.failures, finalHp: healCurrent.finalHp });
+  }
+  if (healDiff.finalHp !== 37) failures.push({ run: 'heal-full-hp-diff', detail: 'diff model did not lose the heal as expected', finalHp: healDiff.finalHp });
+  if (healOld.finalHp !== 37) failures.push({ run: 'heal-full-hp-old', detail: 'old model did not lose the heal as expected', finalHp: healOld.finalHp });
+  if (!delCurrent.serverHasWarlock || delCurrent.serverCharCount !== 2 || !delCurrent.aHasWarlock || !delCurrent.pass) {
+    failures.push({ run: 'explicit-delete-current', detail: 'intent model explicit-delete failed', failures: delCurrent.failures, serverCharCount: delCurrent.serverCharCount, aCharCount: delCurrent.aCharCount });
+  }
+  if (delDiff.serverHasWarlock || delDiff.serverCharCount !== 1) failures.push({ run: 'explicit-delete-diff', detail: 'diff model did not delete the character as expected', serverCharCount: delDiff.serverCharCount });
+  if (delOld.serverHasWarlock || delOld.serverCharCount !== 1) failures.push({ run: 'explicit-delete-old', detail: 'old model did not delete the character as expected', serverCharCount: delOld.serverCharCount });
+  if (slotCurrent.slots3Used !== 2 || slotCurrent.hpCurrent !== 30 || slotCurrent.hpTemp !== 0 || !slotCurrent.pass) {
+    failures.push({ run: 'slot-damage-current', detail: 'intent model slot-spend-vs-damage failed', failures: slotCurrent.failures, slots3Used: slotCurrent.slots3Used, hpCurrent: slotCurrent.hpCurrent, hpTemp: slotCurrent.hpTemp });
+  }
+  if (slotDiff.slots3Used !== 2 || slotDiff.hpCurrent !== 30 || slotDiff.hpTemp !== 0) failures.push({ run: 'slot-damage-diff', detail: 'diff model slot-spend-vs-damage diverged', slots3Used: slotDiff.slots3Used, hpCurrent: slotDiff.hpCurrent, hpTemp: slotDiff.hpTemp });
+  if (slotOld.slots3Used !== 2 || slotOld.hpCurrent !== 32 || slotOld.hpTemp !== 5) failures.push({ run: 'slot-damage-old', detail: 'old model did not lose the damage as expected', slots3Used: slotOld.slots3Used, hpCurrent: slotOld.hpCurrent, hpTemp: slotOld.hpTemp });
   var stats = { runs: results.length, stepsPerRun: steps, browsers: browsers, seeds: seeds };
   ['flushes', 'conflicts409', 'polls', 'races', 'claimContests', 'droppedByDelete', 'setOverwrites'].forEach(function (k) {
     stats[k] = results.reduce(function (sum, res) { return sum + (res.run.stats[k] || 0); }, 0);
@@ -1324,6 +1632,15 @@ async function runConvergence(opts) {
     miniNew: { pass: miniNew.pass, finalHp: miniNew.finalHp, rollPresent: miniNew.rollPresent },
     miniOld: { pass: miniOld.pass, finalHp: miniOld.finalHp, rollPresent: miniOld.rollPresent },
     oldModelLostDamage: oldLostDamage, seed: seeds[0],
+    scenarios: {
+      heal: { current: healCurrent.finalHp, diff: healDiff.finalHp, old: healOld.finalHp },
+      del: { current: delCurrent.serverCharCount, diff: delDiff.serverCharCount, old: delOld.serverCharCount },
+      slot: {
+        current: { slots3Used: slotCurrent.slots3Used, hpCurrent: slotCurrent.hpCurrent, hpTemp: slotCurrent.hpTemp },
+        diff: { slots3Used: slotDiff.slots3Used, hpCurrent: slotDiff.hpCurrent, hpTemp: slotDiff.hpTemp },
+        old: { slots3Used: slotOld.slots3Used, hpCurrent: slotOld.hpCurrent, hpTemp: slotOld.hpTemp },
+      },
+    },
   };
 }
 
@@ -1362,9 +1679,38 @@ async function main() {
     if (!miniNew.pass) printFailures(miniNew.failures);
     console.log('  old model: ' + (miniOld.pass ? 'PASS (BAD — the demo is broken)' : 'FAIL (expected — damage lost)') + ' — final HP ' + miniOld.finalHp + ' (expected 44, damage lost), roll present: ' + miniOld.rollPresent);
     if (!miniOld.pass) printFailures(miniOld.failures);
+    var healCurrent = await runHealFullHpScenario(F, 'current');
+    var healDiff = await runHealFullHpScenario(F, 'diff');
+    var healOld = await runHealFullHpScenario(F, 'old');
+    console.log('Heal-at-full-HP vs concurrent damage (deterministic):');
+    console.log('  new model: ' + (healCurrent.pass ? 'PASS' : 'FAIL') + ' — final HP ' + healCurrent.finalHp + ' (expected 42)');
+    if (!healCurrent.pass) printFailures(healCurrent.failures);
+    console.log('  diff model: final HP ' + healDiff.finalHp + ' (expected 37, heal lost)');
+    console.log('  old model: final HP ' + healOld.finalHp + ' (expected 37, heal lost)');
+    var delCurrent = await runExplicitDeleteScenario(F, 'current');
+    var delDiff = await runExplicitDeleteScenario(F, 'diff');
+    var delOld = await runExplicitDeleteScenario(F, 'old');
+    console.log('Explicit delete (deterministic):');
+    console.log('  new model: ' + (delCurrent.pass ? 'PASS' : 'FAIL') + ' — server chars ' + delCurrent.serverCharCount + ' (expected 2), A chars ' + delCurrent.aCharCount + ' (expected 2)');
+    if (!delCurrent.pass) printFailures(delCurrent.failures);
+    console.log('  diff model: server chars ' + delDiff.serverCharCount + ' (expected 1, Warlock deleted)');
+    console.log('  old model: server chars ' + delOld.serverCharCount + ' (expected 1, Warlock deleted)');
+    var slotCurrent = await runSlotDamageScenario(F, 'current');
+    var slotDiff = await runSlotDamageScenario(F, 'diff');
+    var slotOld = await runSlotDamageScenario(F, 'old');
+    console.log('Slot spend vs concurrent damage (deterministic):');
+    console.log('  new model: ' + (slotCurrent.pass ? 'PASS' : 'FAIL') + ' — slots used ' + slotCurrent.slots3Used + ' (expected 2), HP ' + slotCurrent.hpCurrent + ' (expected 30), temp ' + slotCurrent.hpTemp + ' (expected 0)');
+    if (!slotCurrent.pass) printFailures(slotCurrent.failures);
+    console.log('  diff model: slots used ' + slotDiff.slots3Used + ', HP ' + slotDiff.hpCurrent + ', temp ' + slotDiff.hpTemp + ' (expected 2, 30, 0)');
+    console.log('  old model: slots used ' + slotOld.slots3Used + ', HP ' + slotOld.hpCurrent + ', temp ' + slotOld.hpTemp + ' (expected 2, 32, 5 — damage lost)');
     var demoOk = miniNew.pass && miniNew.finalHp === 37 && miniNew.rollPresent &&
-      miniOld.finalHp === 44 && !miniOld.pass;
-    console.log(demoOk ? 'DEMO OK: the new model preserves the damage, the old model loses it.' : 'DEMO BROKEN');
+      miniOld.finalHp === 44 && !miniOld.pass &&
+      healCurrent.pass && healCurrent.finalHp === 42 && healDiff.finalHp === 37 && healOld.finalHp === 37 &&
+      delCurrent.pass && delCurrent.serverCharCount === 2 && delCurrent.aCharCount === 2 && delDiff.serverCharCount === 1 && delOld.serverCharCount === 1 &&
+      slotCurrent.pass && slotCurrent.slots3Used === 2 && slotCurrent.hpCurrent === 30 && slotCurrent.hpTemp === 0 &&
+      slotDiff.slots3Used === 2 && slotDiff.hpCurrent === 30 && slotDiff.hpTemp === 0 &&
+      slotOld.slots3Used === 2 && slotOld.hpCurrent === 32 && slotOld.hpTemp === 5;
+    console.log(demoOk ? 'DEMO OK: the new model preserves every intent, the diff/old models lose them as expected.' : 'DEMO BROKEN');
     process.exitCode = demoOk ? 0 : 1;
     return;
   }
@@ -1384,10 +1730,13 @@ async function main() {
   console.log('  stats: ' + JSON.stringify(result.stats));
   console.log('  mini-scenario new model: final HP ' + result.miniNew.finalHp + ' (expected 37), roll present: ' + result.miniNew.rollPresent);
   console.log('  mini-scenario old model: final HP ' + result.miniOld.finalHp + ' (expected 44, damage lost), lost-damage demo: ' + result.oldModelLostDamage);
+  console.log('  heal-at-full-HP: current ' + result.scenarios.heal.current + ' (expected 42), diff ' + result.scenarios.heal.diff + ', old ' + result.scenarios.heal.old + ' (expected 37)');
+  console.log('  explicit delete: current ' + result.scenarios.del.current + ' chars (expected 2), diff ' + result.scenarios.del.diff + ', old ' + result.scenarios.del.old + ' (expected 1)');
+  console.log('  slot-vs-damage: current ' + JSON.stringify(result.scenarios.slot.current) + ' (expected {slots3Used:2,hpCurrent:30,hpTemp:0}), diff ' + JSON.stringify(result.scenarios.slot.diff) + ', old ' + JSON.stringify(result.scenarios.slot.old) + ' (expected {slots3Used:2,hpCurrent:32,hpTemp:5})');
   if (!result.pass) { printFailures(result.failures); console.log('Reproduce with: node tests/independent/convergence.js --seed ' + opts.seed + ' --steps ' + opts.steps + ' --browsers ' + opts.browsers); }
   process.exitCode = result.pass ? 0 : 1;
 }
 if (require.main === module) {
   main().catch(function (e) { console.error(e && e.stack || e); process.exitCode = 1; });
 }
-module.exports = { runConvergence: runConvergence, runFuzzRun: runFuzzRun, runMiniScenario: runMiniScenario, loadSyncDiff: loadSyncDiff };
+module.exports = { runConvergence: runConvergence, runFuzzRun: runFuzzRun, runMiniScenario: runMiniScenario, runHealFullHpScenario: runHealFullHpScenario, runExplicitDeleteScenario: runExplicitDeleteScenario, runSlotDamageScenario: runSlotDamageScenario, loadSyncDiff: loadSyncDiff };

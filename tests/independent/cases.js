@@ -1491,7 +1491,15 @@ var CASES = [
   { id: 'map-two-browser', group: 'map', name: 'Two browsers: A moves a token, B sees it after a poll; B cannot drag A\'s token',
     fixture: fighter(), party: [warlock()], twoBrowser: true,
     action: { type: 'map-two-browser' },
-    expected: { mapState: { 'tokens.0.x': 4, 'tokens.0.y': 2, cloudX: 4, cloudY: 2, cloudRev: 3 } } },
+    /* cloudRev 2, not 3: under intent recording B's fixture loads
+       record no intent, so B's first adopt is wholesale from the
+       server and B's party IS A's party — B creates no duplicate
+       tokens and pushes nothing (the old rev 3 counted B's duplicate
+       addToken batch, sent because the old save() marked the party
+       pending and forced a merge that kept B's different-id fixture
+       characters). Batch 1 is A's open + first drag, batch 2 is the
+       second drag. */
+    expected: { mapState: { 'tokens.0.x': 4, 'tokens.0.y': 2, cloudX: 4, cloudY: 2, cloudRev: 2 } } },
   { id: 'map-image-too-big', group: 'map', name: 'Image upload: a 20 MB file is refused by the client pre-check before anything uploads',
     fixture: fighter(), party: [warlock()],
     action: { type: 'map-image-check', file: { name: 'big.jpg', type: 'image/jpeg', size: 20 * 1024 * 1024 } },
@@ -1686,6 +1694,18 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-field-first-write-race' },
     expected: { syncState: { statuses: '200,409', serverRev: 1, characters: 1 } } },
+  { id: 'sync-intent-heal-full-hp-vs-damage', group: 'sync', name: 'INTENT (roadmap item 2): heal at full HP vs concurrent DM damage — A heals +5 at full HP (44/44) while B deals 7 damage first; the heal is a recorded adjustHp(+5), not a diffed zero, so both survive (server 42). FAILS on the old inference code (server stays 37)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-heal-full-hp-vs-damage' },
+    expected: { syncState: { serverHp: 42, serverTemp: 0, aHp: 42, bHp: 37, serverRev: 3 } } },
+  { id: 'sync-intent-delete-explicit', group: 'sync', name: 'INTENT (roadmap item 2): delete is explicit — A removes the Warlock from local state with NO delete action; the flush must not delete it on the server, and the merge restores it locally on the next 409. FAILS on the old inference code (the diff deletes the Warlock)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-delete-explicit' },
+    expected: { syncState: { serverCharCount: 2, serverHasWarlock: true, aCharCount: 2, aHasWarlock: true, serverRev: 3, serverRolls: 2 } } },
+  { id: 'sync-intent-slot-spend-vs-damage', group: 'sync', name: 'INTENT (roadmap item 2): slot spend vs concurrent damage — A spends the Warlock level-3 slot (used 1 -> 2) while B deals 7 damage (temp absorbs, 32 -> 30); both the field intent and the hp intent survive. Regression guard: passes on the old inference too',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-slot-spend-vs-damage' },
+    expected: { syncState: { serverSlots3Used: 2, serverHp: 30, serverTemp: 0, aHp: 30, aSlots3Used: 2, bHp: 30, serverRev: 3 } } },
   { id: 'sync-convergence-fuzz', group: 'sync', name: 'Convergence fuzz (roadmap item 1): three simulated browsers make random edits with random timings (150 steps each, seeds 20261130/7/99) — all must converge with no edit lost; the DM-damage-vs-roll mini-scenario must pass in the new model and lose the damage in the old whole-character model',
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-convergence-fuzz' },

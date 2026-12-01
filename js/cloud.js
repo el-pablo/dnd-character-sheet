@@ -3,11 +3,15 @@
    localStorage (offline cache). This wrapper also POSTs small typed
    ops to /api/party (Vercel Blob), debounced, and on load pulls the
    server copy first so every browser opening this link sees the same
-   party. Clients never POST a whole document: at flush time the local
-   state is diffed against the last-adopted server state
-   (js/sync-diff.js) and only the resulting ops are sent. The server
-   applies them to its authoritative copy, bumps serverRev, and
-   returns the new document, which the client adopts.
+   party. Clients never POST a whole document: ops are RECORDED at
+   the moment the user acts (js/intents.js — a damage roll records
+   adjustHp, a slot spend records updateCharacter, a delete records
+   deleteCharacter) and the flush drains the recorded queue, in
+   action order. The diff (js/sync-diff.js) survives only as the
+   merge's fallback and for the bootstrap seed (see adoptPartyDoc
+   and partyInit). The server applies the ops to its authoritative
+   copy, bumps serverRev, and returns the new document, which the
+   client adopts.
    A client that has not successfully read the server in this session
    may not write at all (init gate): this kills the 29 Nov 2026
    party-wipe vector, where a stale browser pushed its old copy over
@@ -205,6 +209,10 @@
       noteDocFetch: noteDocFetch,
       noteSaved: noteSaved,
       renderSyncStatus: renderSyncStatus,
+      /* Called by js/intents.js when an intent is recorded: the store
+         is dirty (so the beacon guard and the retry logic see the
+         pending work) and the debounced flush is queued. */
+      markPartyDirty: function () { partyPending = true; partyFlushStreak = 0; queueCloudSave(); },
       stats: function () {
         return {
           versionsPolls: syncStats.versionsPolls,
@@ -264,6 +272,37 @@
      — detected by serverRev + writeId matching what is already
      adopted. In both cases server tombstones still drop the character
      locally: a delete always wins. */
+  /* Reconcile the local HP with the adopted document after a flush
+     success (roadmap item 2). A flushed intent's server effect can
+     differ from its local effect — a heal at full HP is a local
+     no-op but a real +n on the server after a rebase — so the local
+     HP is stale until the flushed intents are folded in. For every
+     character in both the adopted doc and the local state, the local
+     HP becomes the adopted HP folded with the still-uncovered HP
+     intents for that character (none, in the common case, so the
+     local simply takes the server's HP). Without this the next merge
+     misreads the gap as a deliberate local change and rebases it
+     back, leaving the local HP stuck. Only HP needs this: every
+     other field is set to the intent's value, which the server
+     applies verbatim. Combat and map do not need it — their adopts
+     always merge, which reconciles them. */
+  function reconcilePartyHpAfterFlush(serverDoc) {
+    if (typeof partyApplyHpDelta !== 'function') return;
+    var adoptedById = {};
+    (serverDoc.characters || []).forEach(function (c) { adoptedById[c.id] = c; });
+    var remaining = (typeof partyIntents !== 'undefined') ? partyIntents : [];
+    state.characters.forEach(function (lc) {
+      var ac = adoptedById[lc.id];
+      if (!ac || !ac.hp) return;
+      var hp = syncClone(ac.hp);
+      remaining.forEach(function (op) {
+        if (!op || typeof op !== 'object') return;
+        if (op.op === 'adjustHp' && op.id === lc.id && typeof op.delta === 'number') hp = partyApplyHpDelta(syncClone(hp), op.delta);
+        else if (op.op === 'updateCharacter' && op.id === lc.id && op.fields && op.fields.hp) hp = syncClone(op.fields.hp);
+      });
+      lc.hp = hp;
+    });
+  }
   function adoptPartyDoc(j, rejected, opts) {
     var serverDoc = partyDocFrom(j);
     var activeBefore = state.activeId ? activeChar() : null;
@@ -307,13 +346,47 @@
         /* This document already contains my edits (see the header
            comment): no merge — keep the live local state, dropping
            only characters the server tombstoned. The re-diff below
-           then holds only edits made since this document. */
+           then holds only edits made since this document. The local
+           HP is reconciled with the adopted doc (see
+           reconcilePartyHpAfterFlush): a flushed intent's server
+           effect can differ from its local effect, and without the
+           reconciliation the next merge would misread the gap as a
+           deliberate local change. */
         var tombMine = serverDoc.deletedCharacters || [];
         if (tombMine.length) {
           state.characters = state.characters.filter(function (c) { return tombMine.indexOf(c.id) === -1; });
         }
+        reconcilePartyHpAfterFlush(serverDoc);
       } else {
-        state.characters = mergeParty(baseline, serverDoc, state.characters);
+        /* A local absence stands as a delete ONLY when a
+           deleteCharacter intent is pending for that id (roadmap
+           item 2): a character disappearing from local state any
+           other way must never delete on the server, and the merge
+           restores it instead. */
+        var pendingDeletes = {};
+        if (typeof partyIntents !== 'undefined') {
+          partyIntents.forEach(function (op) { if (op.op === 'deleteCharacter' && op.id) pendingDeletes[op.id] = true; });
+        }
+        state.characters = mergeParty(baseline, serverDoc, state.characters, pendingDeletes);
+        /* Bootstrap (roadmap item 2): the first adopt of a session
+           that already made edits merges instead of adopting
+           wholesale, so a local-only character (e.g. from a stale
+           cache, or added while init was in flight) would otherwise
+           never reach the server — it has no recorded intent. Seed
+           an upsert for each local character absent from the server
+           doc, skipping any already queued. */
+        if (firstAdopt && typeof recordPartyIntent === 'function') {
+          var serverIds = {};
+          serverDoc.characters.forEach(function (sc) { serverIds[sc.id] = true; });
+          state.characters.forEach(function (lc) {
+            if (serverIds[lc.id]) return;
+            var queued = false;
+            if (typeof partyIntents !== 'undefined') {
+              partyIntents.forEach(function (op) { if (op.op === 'upsertCharacter' && op.character && op.character.id === lc.id) queued = true; });
+            }
+            if (!queued) recordPartyIntent({ op: 'upsertCharacter', character: lc });
+          });
+        }
       }
       /* Ruleset: adopt the server's unless this session changed it. */
       if ((state.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
@@ -323,8 +396,12 @@
     partyAdopted = syncClone(serverDoc);
     partyServerRev = +j.serverRev || 0;
     partyWriteId = j.writeId || null;
-    var d = diffParty(partyAdopted, state.characters, state.ruleset);
-    partyPending = d.ops.length > 0;
+    /* Prune intents the adopted document already reflects — the
+       lost-200 safety net (the flush splices on a 200, so this only
+       fires when the response was lost after the ops landed). Then
+       pending is simply "the queue is non-empty". */
+    if (typeof prunePartyIntents === 'function') prunePartyIntents(partyAdopted);
+    partyPending = (typeof partyIntents !== 'undefined') ? partyIntents.length > 0 : false;
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as
        this-session rolls — except on the first adopt (see above). */
@@ -372,19 +449,13 @@
     if (!partyAdopted) return Promise.resolve(false);
     if (partyInFlight) return Promise.resolve(false);
     if (!chained) partyFlushStreak = 0;
-    var d = diffParty(partyAdopted, state.characters, state.ruleset);
-    /* Characters the server tombstoned: drop them locally now (the
-       merge normally does this on adopt; this covers a tombstone the
-       client already knew about but still holds). */
-    if (d.removals.length) {
-      var rem = {};
-      d.removals.forEach(function (id) { rem[id] = true; });
-      state.characters = state.characters.filter(function (c) { return !rem[c.id]; });
-      if (state.activeId && !activeChar()) state.activeId = null;
-      origSave();
-      d = diffParty(partyAdopted, state.characters, state.ruleset);
-    }
-    if (!d.ops.length) {
+    /* Drain the recorded intents (roadmap item 2): slice the queue
+       (intents recorded during the flush survive, appended after
+       the slice) and POST them in action order. The diff is gone
+       from this path — a local change with no recorded intent
+       writes nothing. */
+    var sent = (typeof partyIntents !== 'undefined') ? partyIntents.slice(0) : [];
+    if (!sent.length) {
       partyPending = false;
       setStatus('Saved to cloud • ' + timeNow());
       setExplainer();
@@ -393,7 +464,7 @@
     partyPending = true;
     partyInFlight = true;
     setStatus('Saving to cloud…');
-    return postJson('/api/party', { baseRev: partyServerRev, ops: d.ops }).then(function (res) {
+    return postJson('/api/party', { baseRev: partyServerRev, ops: sent }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
       if (j && j.ok) {
@@ -401,6 +472,11 @@
         partyConflict = false;
         partyConflictAttempts = 0;
         partyRetryDelay = 2000;
+        /* The ops just flushed landed: splice exactly the sent
+           count (intents recorded during the flush stay queued).
+           Rejected ops are spliced too — the adopt below reverts
+           the local state for them. */
+        if (typeof partyIntents !== 'undefined') partyIntents.splice(0, sent.length);
         /* The response document already contains the ops just flushed:
            adopt it as the new baseline WITHOUT merging (see
            adoptPartyDoc) — merging would rebase my own delta onto a
@@ -408,16 +484,13 @@
         adoptPartyDoc(j, j.rejected, { flushed: true });
         noteSaved();
         if (partyPending) {
-          var d2 = diffParty(partyAdopted, state.characters, state.ruleset);
-          if (d2.ops.length) {
-            if (partyFlushStreak < 2) {
-              partyFlushStreak++;
-              return flushPartyOps(true);
-            }
-            /* Still dirty after chained flushes with no new user edit:
-               stop hammering and let the retry timer pick it up. */
-            schedulePartyRetry();
+          if (partyFlushStreak < 2) {
+            partyFlushStreak++;
+            return flushPartyOps(true);
           }
+          /* Still dirty after chained flushes with no new user edit:
+             stop hammering and let the retry timer pick it up. */
+          schedulePartyRetry();
         }
         if (!partyPending) setStatus('Saved to cloud • ' + timeNow());
         setExplainer();
@@ -457,10 +530,13 @@
   }
 
   // Wrap the sheet's own save() so every edit syncs to the cloud too.
+  // Intent recording (roadmap item 2): the pending flag is set by the
+  // record itself (markPartyDirty, js/intents.js), not by saving — a
+  // save with no recorded intent writes nothing. This wrapper only
+  // queues the flush, which drains whatever the queue holds.
   var origSave = save;
   save = function () {
     origSave();
-    partyPending = true;
     partyFlushStreak = 0;
     queueCloudSave();
   };
@@ -499,11 +575,22 @@
       if (serverEmpty && state.characters.length > 0) {
         /* Server is empty but this browser has characters: adopt the
            empty doc as the baseline, then flush the local party up
-           as ops. */
+           as explicit upsert intents — one per character (skip any
+           already queued, e.g. a character added while init was in
+           flight). */
         partyAdopted = { characters: [], deletedCharacters: [], ruleset: j.ruleset || '5e2014' };
         partyServerRev = +j.serverRev || 0;
         partyWriteId = j.writeId || null;
-        partyPending = true;
+        if (typeof recordPartyIntent === 'function') {
+          state.characters.forEach(function (c) {
+            var queued = false;
+            if (typeof partyIntents !== 'undefined') {
+              partyIntents.forEach(function (op) { if (op.op === 'upsertCharacter' && op.character && op.character.id === c.id) queued = true; });
+            }
+            if (!queued) recordPartyIntent({ op: 'upsertCharacter', character: c });
+          });
+        }
+        partyPending = (typeof partyIntents !== 'undefined') ? partyIntents.length > 0 : false;
         setStatus('Uploading this browser’s party to the cloud…');
         flushPartyOps(false);
         if (state.activeId && activeChar()) renderSheet(); else renderRoster();
@@ -556,9 +643,17 @@
   }
   function partyFlushBeacon() {
     if (!partyInitDone || partyKnownAbsent || !partyPending || !partyAdopted) return false;
-    var d = diffParty(partyAdopted, state.characters, state.ruleset);
-    if (!d.ops.length) return false;
-    return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: d.ops });
+    var sent = (typeof partyIntents !== 'undefined') ? partyIntents.slice(0) : [];
+    if (!sent.length) return false;
+    var ok = sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: sent });
+    /* A beacon is fire-and-forget: if the browser accepted it, the
+       intents are treated as landed (the same best-effort semantics
+       as before); if it refused, they stay queued for the retry. */
+    if (ok && typeof partyIntents !== 'undefined') {
+      partyIntents.splice(0, sent.length);
+      partyPending = partyIntents.length > 0;
+    }
+    return ok;
   }
   registerSyncStore({
     name: 'party', initDone: function () { return partyInitDone; }, init: partyInit,
@@ -690,7 +785,12 @@
       var baseline = combatAdopted || (combatLoadBaseline ? combatLoadBaseline.combat : { active: false, started: false, round: 1, current: 0, entries: [] });
       var baselineFm = combatAdopted ? combatAdopted.fightMode : (combatLoadBaseline ? combatLoadBaseline.fightMode : false);
       var adoptedForMerge = Object.assign({}, baseline, { fightMode: baselineFm });
-      var merged = mergeCombat(adoptedForMerge, serverDoc, combat, fightMode);
+      /* Which entries / scalars this session touched is read from the
+         pending intents (roadmap item 2), not from a diff — a local
+         change with no recorded intent never stands against the
+         server. */
+      var pendingCombatIntents = (typeof combatIntents !== 'undefined') ? combatIntents.slice(0) : [];
+      var merged = mergeCombat(adoptedForMerge, serverDoc, combat, fightMode, pendingCombatIntents);
       combat.entries = merged.combat.entries;
       combat.current = merged.combat.current;
       combat.round = merged.combat.round;
@@ -703,8 +803,13 @@
     combatAdopted = syncClone(serverDoc);
     combatServerRev = +j.serverRev || 0;
     combatWriteId = j.writeId || null;
-    var d = diffCombat(combatAdopted, combat, fightMode);
-    combatPending = d.ops.length > 0;
+    /* Prune intents the adopted document already reflects — the
+       lost-200 safety net — then pending is simply "the queue is
+       non-empty". (Combat has no flush-success {flushed:true} path:
+       adoptCombatDoc always merges, and the merge is a no-op when
+       local == adopted, which is how combat avoids double-apply.) */
+    if (typeof pruneCombatIntents === 'function') pruneCombatIntents(combatAdopted);
+    combatPending = (typeof combatIntents !== 'undefined') ? combatIntents.length > 0 : false;
     requestCombatRender();
   }
   function scheduleCombatRetry() {
@@ -723,15 +828,11 @@
     if (!combatAdopted) return Promise.resolve(false);
     if (combatInFlight) return Promise.resolve(false);
     if (!chained) combatFlushStreak = 0;
-    var d = diffCombat(combatAdopted, combat, fightMode);
-    if (d.removals.length) {
-      var rem = {};
-      d.removals.forEach(function (id) { rem[id] = true; });
-      combat.entries = combat.entries.filter(function (e) { return !rem[e.id]; });
-      origSaveCombat();
-      d = diffCombat(combatAdopted, combat, fightMode);
-    }
-    if (!d.ops.length) {
+    /* Drain the recorded intents (roadmap item 2): slice the queue
+       (intents recorded during the flush survive, appended after
+       the slice) and POST them in action order. */
+    var sent = (typeof combatIntents !== 'undefined') ? combatIntents.slice(0) : [];
+    if (!sent.length) {
       combatPending = false;
       setCombatStatus(COMBAT_SHARED);
       return Promise.resolve(true);
@@ -739,7 +840,7 @@
     combatPending = true;
     combatInFlight = true;
     setCombatStatus('Saving combat…');
-    return postJson('/api/combat', { baseRev: combatServerRev, ops: d.ops }).then(function (res) {
+    return postJson('/api/combat', { baseRev: combatServerRev, ops: sent }).then(function (res) {
       combatInFlight = false;
       var j = res.j;
       if (j && j.ok) {
@@ -747,17 +848,17 @@
         combatConflict = false;
         combatConflictAttempts = 0;
         combatRetryDelay = 2000;
+        /* The ops just flushed landed: splice exactly the sent
+           count (intents recorded during the flush stay queued). */
+        if (typeof combatIntents !== 'undefined') combatIntents.splice(0, sent.length);
         adoptCombatDoc(j, j.rejected);
         noteSaved();
         if (combatPending) {
-          var d2 = diffCombat(combatAdopted, combat, fightMode);
-          if (d2.ops.length) {
-            if (combatFlushStreak < 2) {
-              combatFlushStreak++;
-              return flushCombatOps(true);
-            }
-            scheduleCombatRetry();
+          if (combatFlushStreak < 2) {
+            combatFlushStreak++;
+            return flushCombatOps(true);
           }
+          scheduleCombatRetry();
         }
         if (!combatPending) setCombatStatus(COMBAT_SHARED);
         startSyncPoller();
@@ -894,9 +995,17 @@
   function combatFlushBeacon() {
     if (typeof combat === 'undefined' || !origSaveCombat) return false;
     if (!combatInitDone || combatCloudKnownAbsent || !combatPending || !combatAdopted) return false;
-    var d = diffCombat(combatAdopted, combat, fightMode);
-    if (!d.ops.length) return false;
-    return sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: d.ops });
+    var sent = (typeof combatIntents !== 'undefined') ? combatIntents.slice(0) : [];
+    if (!sent.length) return false;
+    var ok = sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: sent });
+    /* A beacon is fire-and-forget: if the browser accepted it, the
+       intents are treated as landed; if it refused, they stay
+       queued for the retry. */
+    if (ok && typeof combatIntents !== 'undefined') {
+      combatIntents.splice(0, sent.length);
+      combatPending = combatIntents.length > 0;
+    }
+    return ok;
   }
   registerSyncStore({
     name: 'combat', initDone: function () { return combatInitDone; }, init: combatInit,
@@ -926,8 +1035,10 @@
       // A combat mutation in this session: this browser's copy is
       // genuinely newer than the server's, so it may push over it.
       // adoptCombatDoc uses origSaveCombat directly, so a remotely
-      // applied state never marks itself dirty.
-      combatPending = true;
+      // applied state never marks itself dirty. Intent recording
+      // (roadmap item 2): the pending flag is set by the record
+      // itself (markDirty, js/intents.js), not by saving — a save
+      // with no recorded intent writes nothing.
       combatFlushStreak = 0;
       origSaveCombat();
       queueCombatSave();
@@ -940,6 +1051,11 @@
       origSetFightMode = setFightMode;
       setFightMode = function (v) {
         origSetFightMode(v);
+        /* Intent (roadmap item 2): a lone fight-mode flip is a combat
+           mutation — record the setScalar at the moment the user
+           flips it. (Adopts use origSetFightModeSafe, the unwrapped
+           original, so a remotely applied fight mode never records.) */
+        if (typeof recordCombatIntent === 'function') recordCombatIntent({ op: 'setScalar', key: 'fightMode', value: !!v });
         combatPending = true;
         combatFlushStreak = 0;
         queueCombatSave();
@@ -1029,7 +1145,9 @@
     init: combatInit,
     stopPoller: stopSyncPoller,
     isCloud: function () { return combatCloudConfigured; },
-    statusText: function () { return window.__combatSyncText; }
+    statusText: function () { return window.__combatSyncText; },
+    /* Called by js/intents.js when a combat intent is recorded. */
+    markDirty: function () { combatPending = true; combatFlushStreak = 0; queueCombatSave(); startSyncPoller(); }
   };
   window.DND_CLOUD = {
     saveNow: function () { return flushPartyOps(false); },

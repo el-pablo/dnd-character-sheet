@@ -1,14 +1,24 @@
 "use strict";
 /* ============ Sync diff + merge (ops protocol) ============
    Pure functions, no DOM, no network. See SYNC_PROTOCOL.md.
-   The client never POSTs a whole document: at flush time it diffs its
-   local state against the last-adopted server state and sends only the
-   resulting ops. On a poll it merges a newer server document into
-   local state with a 3-way merge: the local edit set is
-   diff(adopted, local); for each entity the server changed, a
+   The client never POSTs a whole document. Ops are RECORDED at the
+   moment the user acts (js/intents.js) and the flush drains the
+   recorded queue — the diff* functions below are NOT the flush path
+   any more (roadmap item 2). They survive for two purposes: (a) the
+   merges' fallback, when no pending-intent set is passed — the local
+   edit set is diff(adopted, local); (b) the test fuzzer's old/diff
+   models (tests/independent/convergence.js).
+   On a poll the client merges a newer server document into local
+   state with a 3-way merge: for each entity the server changed, a
    locally-touched entity keeps its local value (it will win on the
    next flush), everything else adopts the server value; server
-   tombstones drop the entity locally, never resurrect it.
+   tombstones drop the entity locally, never resurrect it. Which
+   entities are "locally touched" is read from the pending intents
+   when the caller passes them (mergeParty's pendingDeletes,
+   mergeCombat's / mergeMap's pendingIntents); otherwise it falls
+   back to the diff. A local absence stands as a delete ONLY when a
+   delete/remove intent is pending for that id — without it, the
+   merge restores the server's copy.
 
    Merge granularity: per entity id for characters / entries / tokens;
    per field-group where fields are independent (token x/y is one
@@ -235,7 +245,7 @@ function mergePartyChar(a, s, l) {
 /* Merge a newer server party doc into local characters. Returns the
    new local character list (the caller assigns it to state.characters
    and saves locally). */
-function mergeParty(adopted, server, localChars) {
+function mergeParty(adopted, server, localChars, pendingDeletes) {
   var aChars = syncById(adopted && adopted.characters);
   var sChars = syncById(server && server.characters);
   var lChars = syncById(localChars);
@@ -249,9 +259,20 @@ function mergeParty(adopted, server, localChars) {
     var s = sChars[id], l = lChars[id], a = aChars[id];
     if (!l) {
       /* Local does not hold it: adopt it when local never had it
-         (new from the server); when local HAD it and no longer does,
-         local deleted it — the delete stands, do not resurrect. */
-      if (!a) out.push(syncClone(s));
+         (new from the server). When local HAD it and no longer
+         does, the delete stands ONLY when a deleteCharacter intent
+         is pending for it (pendingDeletes, roadmap item 2) —
+         otherwise the server's copy is restored: a character
+         disappearing from local state without the delete action
+         must never delete on the server. Without pendingDeletes
+         (the diff model) the old behaviour stands: the delete
+         stands. */
+      if (!a) { out.push(syncClone(s)); return; }
+      if (pendingDeletes) {
+        if (pendingDeletes[id]) return; /* the delete stands */
+        out.push(syncClone(s)); /* restore */
+        return;
+      }
       return;
     }
     if (!a) {
@@ -364,15 +385,28 @@ function diffCombat(adopted, localCombat, localFightMode) {
   return { ops: ops, removals: removals };
 }
 
-function mergeCombat(adopted, server, localCombat, localFightMode) {
-  var localOps = diffCombat(adopted, localCombat, localFightMode).ops;
+function mergeCombat(adopted, server, localCombat, localFightMode, pendingIntents) {
   var touched = {};
-  localOps.forEach(function (op) {
-    if (op.id) touched[op.id] = true;
-    if (op.entry) touched[op.entry.id] = true;
-  });
   var touchedScalar = {};
-  localOps.forEach(function (op) { if (op.op === 'setScalar') touchedScalar[op.key] = true; });
+  if (pendingIntents) {
+    /* Intent model (roadmap item 2): which entries / scalars this
+       session touched is read from the pending intents, not from a
+       diff — a local change with no recorded intent never stands
+       against the server. */
+    pendingIntents.forEach(function (op) {
+      if (!op || typeof op !== 'object') return;
+      if (op.op === 'addEntry' && op.entry && op.entry.id) touched[op.entry.id] = true;
+      else if ((op.op === 'updateEntry' || op.op === 'removeEntry') && op.id) touched[op.id] = true;
+      else if (op.op === 'setScalar' && op.key) touchedScalar[op.key] = true;
+    });
+  } else {
+    var localOps = diffCombat(adopted, localCombat, localFightMode).ops;
+    localOps.forEach(function (op) {
+      if (op.id) touched[op.id] = true;
+      if (op.entry) touched[op.entry.id] = true;
+    });
+    localOps.forEach(function (op) { if (op.op === 'setScalar') touchedScalar[op.key] = true; });
+  }
   var aEntries = syncById((adopted || {}).entries);
   var sEntries = syncById(server.entries);
   var lEntries = syncById(localCombat.entries);
@@ -389,6 +423,10 @@ function mergeCombat(adopted, server, localCombat, localFightMode) {
   Object.keys(lEntries).forEach(function (id) {
     if (sEntries[id]) return;
     if (tomb.indexOf(id) !== -1) return;
+    /* No pending add for it (not touched): the server removed it, so
+       drop it locally instead of resurrecting it. A pending addEntry
+       intent is touched, so a genuinely pending add is kept. */
+    if (!touched[id]) return;
     entries.push(syncClone(lEntries[id]));
   });
   /* Preserve the server's entry order for entries the server knows
@@ -491,21 +529,38 @@ function diffMap(adopted, local, forceClaims) {
   return { ops: ops, removals: removals };
 }
 
-function mergeMap(adopted, server, local) {
-  var localOps = diffMap(adopted, local).ops;
+function mergeMap(adopted, server, local, pendingIntents) {
   var touched = {};
-  localOps.forEach(function (op) {
-    if (op.tokenId) touched[op.tokenId] = true;
-    if (op.token) touched[op.token.id] = true;
-  });
   var touchedScalar = {};
-  localOps.forEach(function (op) {
-    if (op.op === 'setGrid') touchedScalar.grid = true;
-    if (op.op === 'setImage') touchedScalar.image = true;
-    if (op.op === 'setName') touchedScalar.name = true;
-    if (op.op === 'setDm') touchedScalar.dm = true;
-    if (op.op === 'clearDeletedTokens') touchedScalar.deletedTokens = true;
-  });
+  if (pendingIntents) {
+    /* Intent model (roadmap item 2): which tokens / scalars this
+       session touched is read from the pending intents, not from a
+       diff — a local change with no recorded intent never stands
+       against the server. */
+    pendingIntents.forEach(function (op) {
+      if (!op || typeof op !== 'object') return;
+      if (op.op === 'addToken' && op.token && op.token.id) touched[op.token.id] = true;
+      else if (op.tokenId) touched[op.tokenId] = true;
+      if (op.op === 'setGrid') touchedScalar.grid = true;
+      if (op.op === 'setImage') touchedScalar.image = true;
+      if (op.op === 'setName') touchedScalar.name = true;
+      if (op.op === 'setDm') touchedScalar.dm = true;
+      if (op.op === 'clearDeletedTokens') touchedScalar.deletedTokens = true;
+    });
+  } else {
+    var localOps = diffMap(adopted, local).ops;
+    localOps.forEach(function (op) {
+      if (op.tokenId) touched[op.tokenId] = true;
+      if (op.token) touched[op.token.id] = true;
+    });
+    localOps.forEach(function (op) {
+      if (op.op === 'setGrid') touchedScalar.grid = true;
+      if (op.op === 'setImage') touchedScalar.image = true;
+      if (op.op === 'setName') touchedScalar.name = true;
+      if (op.op === 'setDm') touchedScalar.dm = true;
+      if (op.op === 'clearDeletedTokens') touchedScalar.deletedTokens = true;
+    });
+  }
   var sTokens = syncById(server.tokens);
   var lTokens = syncById(local.tokens);
   var tomb = server.deletedTokens || [];
@@ -523,6 +578,10 @@ function mergeMap(adopted, server, local) {
     if (sTokens[id]) return;
     var lt = lTokens[id];
     if (lt.kind === 'character' && lt.charId && tomb.indexOf(lt.charId) !== -1) return;
+    /* No pending add for it (not touched): the server deleted it, so
+       drop it locally instead of resurrecting it. A pending addToken
+       intent is touched, so a genuinely pending add is kept. */
+    if (!touched[id]) return;
     tokens.push(syncClone(lt));
   });
   var out = syncClone(server);

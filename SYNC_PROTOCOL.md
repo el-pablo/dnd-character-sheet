@@ -133,11 +133,13 @@ the changed fields. Log ops are emitted BEFORE the hp op in the same
 batch, so the server's drop-entry guard (above) sees the dealing
 browser's own drop entry first.
 
-One known imprecision, documented not hidden: a typed-in current-HP
-value while temp HP is present is sent as a total-HP delta (current
-+ temp), applied temp-first — so the temp/current split can move
-while the total stays exact. Damage and healing (the paths that
-matter in combat) are exact.
+One known imprecision, documented not hidden — CLOSED 1 Dec 2026
+(roadmap item 2): a typed-in current-HP value while temp HP is
+present used to be sent as a total-HP delta (current + temp),
+applied temp-first, so the temp/current split could move while the
+total stayed exact. It is now a whole-hp SET via `updateCharacter`,
+recorded at the action (§2b), so the split is exact. Damage and
+healing (the paths that matter in combat) were already exact.
 
 `mergeParty` is a field-level 3-way merge per character: an hp delta
 is rebased onto the server's HP (server HP + my delta), a whole-hp
@@ -190,16 +192,142 @@ edits to DIFFERENT characters merge cleanly; concurrent edits to the
 same character merge field by field, so only a same-field clash
 loses — and then only that field.
 
-## 3. Client: diff at commit time
+### 2b. Recorded intents are the primary source of ops (roadmap item 2, 1 Dec 2026)
+
+The diff path above is no longer the flush path. Every user action
+records its op at the moment it happens (`js/intents.js`:
+`recordPartyIntent` / `recordCombatIntent` / `recordMapIntent`,
+queues `partyIntents` / `combatIntents` / `mapIntents`, in record
+order, never coalesced), and the flush drains the queue. The diff
+survives ONLY as the merges' fallback (when no pending-intent set is
+passed to `mergeParty` / `mergeCombat` / `mergeMap`) and as the
+fuzzer's old/diff models — the flush paths in `js/cloud.js` and
+`js/map-sync.js` no longer call `diffParty` / `diffCombat` /
+`diffMap` at all. `partyCharFieldDiff` is still used inside
+`mergePartyChar` for the 3-way field merge (a state comparison
+inside the merge, not a flush inference).
+
+**What each action records.** Damage/healing send `adjustHp` with
+the ACTION amount (-damage, +heal), never the local HP change — a
+heal at full HP still records `adjustHp(+n)`, so a concurrent DM
+damage no longer loses the heal (the bug §2a's diff inference had).
+A short-rest heal records the ROLLED amount (the server caps it).
+Every roll appends `appendRoll` at roll time (`logRoll` in
+`js/dice.js` is the funnel, and the drop entry is recorded BEFORE
+the hp op in the same action, so the server's drop-entry guard sees
+it first). Spell-slot spend/restore, limited-use features, and every
+other field edit go through `recordCharacterFieldChanges(charId,
+before, after, includeHp)`: two snapshots of ONE character taken
+synchronously around the action, recording `updateCharacter` with
+exactly the changed whitelisted fields. `hp` and `diceLog` are
+excluded from that diff — `includeHp` is true only for a whole-hp
+SET action (long rest, max change, typed-in HP), never for
+damage/healing. A long rest is one `updateCharacter` with all
+changed fields (hp as a set, slots, hit dice, death saves,
+features); a short rest is `adjustHp(+rolled)` +
+`updateCharacter {hitDice, spellSlots, limitedFeatures}` +
+`appendRoll`. Character add is `upsertCharacter` (new / Foundry
+import); character delete is `deleteCharacter`, explicit only.
+Combat entry add/update/remove and scalar changes (start/end,
+round advance, current) record their ops at the action site; a foe
+HP change records `updateEntry {hp}` only when HP actually changed
+(a heal at full HP records nothing, so it cannot clobber a
+concurrent damage — foe HP is a SET, no delta op exists). Map:
+drag end records `moveToken` with the final snapped position and
+`movedBy` carried in the intent; claim / release / grid / image /
+name / DM toggle / token delete / refresh-tokens each record their
+op at the action site.
+
+**Validation at record time.** A malformed intent is dropped with a
+console warning and never poisons a batch: `adjustHp` needs a
+non-zero integer delta (the server 400s a whole batch on a zero
+delta); `updateCharacter` needs non-empty whitelisted fields;
+`appendRoll` needs `entry.uid`; `upsertCharacter` needs
+`character.id`; `updateToken` strips x/y/ownerVisitorId from fields.
+A heal recorded at full HP is a real intent and must NOT be dropped
+locally — after a rebase it can be a real heal on the server.
+
+**Ordering.** Intents flush in action order, interleaved — never
+regrouped by type, never collapsed. Damage then heal is two ops,
+not zero; a heal that exactly cancels a damage is two ops.
+
+**Flush.** The flush drains the queue (slice, POST, splice the sent
+count on 200). On 409 the queue is kept, the 409 doc is adopted and
+merged, and the retry is bounded at 3 attempts. `pending` is
+"queue non-empty", derived — `save()` no longer sets it by itself.
+Beacons drain the queue after a successful `sendBeacon` (assumed to
+land, matching the old best-effort semantics; a beacon 409 losing
+the intents is a rare edge in the exact beforeunload window and was
+accepted rather than risking a double-apply by re-sending).
+
+**Prune on adopt.** After adopting, pending intents the adopted doc
+already reflects are dropped (the lost-200 safety net):
+`appendRoll` by uid, `updateCharacter` by field equality,
+`upsertCharacter` by id presence, `deleteCharacter` by
+tombstone/absence, `setRuleset` by value, `clearDiceLog` by empty
+log, combat `setScalar`/`updateEntry` by value, map
+`moveToken`/`claimToken`/`releaseClaim`/`setGrid`/`setImage`/`setName`/`setDm`/`addToken`/`updateToken`
+by value. **`adjustHp` is NEVER pruned** — a relative delta is
+unrecognisable from an HP value, so a re-send after a lost response
+is the same residual double-apply hazard the diff protocol already
+had.
+
+**Delete is explicit.** A local absence stands as a delete ONLY
+when a `deleteCharacter` / `removeEntry` / `deleteToken` intent is
+pending for that id; otherwise the merge restores the server's copy
+locally, and the flush never sends a delete for it. This closes the
+"deletes inferred from absence" follow-up in §7.
+
+**Bootstrap seeding (the documented fallback).** At first adopt,
+local-only entities get upsert/add intents so pre-existing local
+state is not silently dropped: party `upsertCharacter` per local
+character absent from the adopted doc (merge branch and the
+empty-server init branch), map `addToken` per local token absent
+from the adopted doc (skipping tombstoned charIds). Combat is NEVER
+seeded — stale localStorage combat must never resurrect. After
+init, only recorded intents write. Accepted gap: the seed covers
+entities only — a stale localStorage map name/image/grid/dm, or a
+party ruleset, with no recorded intent is not seeded on an empty
+server.
+
+**Post-flush HP reconciliation.** The merge's HP rebase still uses
+the local-vs-adopted delta, which understates a pending intent's
+effect when the intent was a local no-op (heal at full HP). After a
+flush succeeds, `reconcilePartyHpAfterFlush` (in `adoptPartyDoc`'s
+alreadyMine branch, the flush-success path that keeps local state
+as-is) sets each local HP to the adopted HP folded with the
+still-uncovered HP intents. Combat and map need no equivalent —
+their adopts always merge, which reconciles them. The fuzzer
+(`tests/independent/convergence.js`) has the same reconciliation
+for all three stores.
+
+**Party is not polled outside a fight.** `partyFetchIfMoved`
+returns early when neither `combat.active` nor `fightMode`, so a
+second browser's local HP can lag the server outside a fight — by
+design; the server is truth on the next fetch. Suite case
+`sync-intent-heal-full-hp-vs-damage` asserts this (B's local HP
+stays 37 while the server is 42).
+
+**Map-two-browser rev.** The case now expects `cloudRev` 2, not 3:
+under intent recording B's fixture loads record no intent, so B's
+first adopt is wholesale from the server, B's party IS A's party,
+B creates no duplicate tokens and pushes nothing (the test's own
+comment). The old rev 3 counted B's duplicate `addToken` batch,
+sent because the old `save()` marked the party pending and forced a
+merge that kept B's different-id fixture characters.
+
+## 3. Client: recorded intents at commit time
 
 The ~44 `save()` / `saveCombat()` / `mapMutate()` call sites are
-unchanged: a mutation commits locally (localStorage) and marks the
-store pending. At flush time (debounced 800 ms, same as before) the
-client diffs its local state against the last-adopted server state
-(`js/sync-diff.js`: `diffParty`, `diffCombat`, `diffMap`) and sends
-only the resulting ops. On success it adopts the returned document,
-then re-diffs against current local state and re-flushes if edits
-landed during the POST flight.
+unchanged in shape: a mutation commits locally (localStorage) and
+records its intent (js/intents.js, §2b), which marks the store
+pending. At flush time (debounced 800 ms, same as before) the
+client drains the recorded-intent queue and sends those ops, in
+record order — it no longer diffs local state against the
+last-adopted server state to infer what changed. On success it
+adopts the returned document, prunes the intents the adoption
+already reflects (§2b), and re-flushes if intents landed during the
+POST flight.
 
 Per store the client keeps: `adopted` (last server doc adopted),
 `serverRev`, `writeId`, `initDone`, `pending`, `inFlight`,
@@ -212,14 +340,17 @@ vector (a stale browser pushing its old copy over the live party)
 and the map init-race. Init adopts the server wholesale when this
 session has made no mutations (the localStorage copy has no baseline
 to diff against, so server is truth on load); if the server is empty
-and the local copy has content, the diff flushes it up as ops.
+and the local copy has content, the bootstrap seed (§2b) records
+upsert/add intents for the local entities and the flush sends them
+as ops. A first adopt that merges (this session already recorded
+intents) seeds the same way for local-only entities.
 
 **Conflicts / rebase.** On 409 the client adopts the 409 document,
-recomputes the diff against it (the rebase — ops whose target
-vanished are dropped; a locally-held character the server
+merges its pending intents against it (the rebase — intents whose
+target vanished are dropped; a locally-held character the server
 tombstoned is dropped locally, never re-upserted; a pending HP delta
-is rebased onto the server's HP, §2a), and retries with the new
-baseRev, bounded at 3 attempts. After 3 failures it stops
+is rebased onto the server's HP, §2a), and retries the QUEUE with
+the new baseRev, bounded at 3 attempts. After 3 failures it stops
 auto-retrying and surfaces the conflict in the UI ("Sync conflict —
 reload to see the latest changes"); the next successful poll
 adoption clears the flag and retries once.
@@ -230,8 +361,9 @@ sent, so adopting it through the field-level merge would rebase my
 own HP delta onto a server HP that already includes it (-7 becomes
 -14). `adoptPartyDoc` therefore takes `{ flushed: true }` on the
 flush-success path and keeps the live local state as-is — the
-returned document only becomes the new baseline, and the re-diff
-afterwards holds only edits made during the POST flight. The same
+returned document only becomes the new baseline, and the
+post-flush HP reconciliation (§2b) plus the prune of already-landed
+intents hold only edits made during the POST flight. The same
 skip applies to a redundant re-adopt of a document this browser
 already holds (serverRev + writeId already adopted — reachable when
 a stale versions poll fetches my own last write). Server tombstones
@@ -416,17 +548,15 @@ features beyond what sync needs.
 
 Open follow-ups (PR #1 review, 30 Nov 2026 — explicitly not
 blockers, not built here):
-- Recording HP-delta intent at the action: a heal issued at full HP
-  (e.g. a player typing their max into the HP box while temp HP is
-  present) is sent as a total-HP delta, so the temp/current split
-  can move while the total stays exact (§2a). Fixing it means the
-  client records whether the edit was damage, healing, or a direct
-  set at the point of the action, instead of deriving it from the
-  numbers at flush time.
 - No auth on the API: anyone with the staging/production URL can
   POST ops. A shared secret or per-browser token has not been
   designed or approved.
-- Deletes inferred from a character's absence in local state: the
-  client only deletes via an explicit `deleteCharacter` op; a
-  character that merely vanishes from a browser's local copy is
-  never treated as a delete.
+
+Closed by roadmap item 2 (1 Dec 2026):
+- Recording HP-delta intent at the action: DONE — see §2b. A heal
+  at full HP is now a recorded `adjustHp(+n)`, and a typed-in HP is
+  a recorded whole-hp SET.
+- Deletes inferred from a character's absence in local state:
+  DONE — see §2b. A delete is explicit only; a character that
+  merely vanishes from a browser's local copy is restored by the
+  merge, never deleted on the server.

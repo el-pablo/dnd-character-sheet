@@ -2547,6 +2547,147 @@ async function syncFieldFirstWriteRace(ctx) {
   };
 }
 
+
+// Intent recording (roadmap item 2): heal at full HP vs concurrent
+// DM damage. A heals the Fighter +5 at full HP (44/44): the local HP
+// does not move, so the old diff inference produces no op and the
+// heal is lost when B's damage lands first. The intent model records
+// adjustHp(+5) and the heal survives the rebase: server ends at 42.
+// FAILS on the old inference code (server stays 37).
+async function syncIntentHealFullHpVsDamage(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A heals +5 at full HP. Hold A's party POST in flight so B's
+  // damage lands first and A's save 409s, rebases and retries.
+  fc.delayNextPost('party', 1500);
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('combat');
+  a.setInputValue('hpAmtC', 5);
+  a.clickById('hpHealC');
+  // B (DM) deals 7 damage to the Fighter and saves first.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold the DM damage (Fighter 37 HP)');
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 42 ? true : null;
+    }, 10000, 'server party to hold the damage AND the heal (Fighter 42 HP)');
+  } catch (e) { /* fall through to the actuals below */ }
+  // B does not adopt the healed HP: the party is only polled during
+  // a fight (partyFetchIfMoved returns early otherwise), so B's local
+  // HP stays 37 by design. The heal surviving is a server fact (42)
+  // and A's local fact (aHp 42, via the post-flush reconciliation).
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current, serverTemp: (serverF.hp || {}).temp,
+    aHp: (aF.hp || {}).current, bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Intent recording (roadmap item 2): delete is explicit. A removes
+// the Warlock from local state directly — NO delete action, so no
+// deleteCharacter intent is recorded. The flush must not delete it
+// on the server. B rolls (bumps the party rev), then A rolls, so A's
+// flush 409s and the merge restores the Warlock locally (no pending
+// delete intent) before the retry lands. FAILS on the old inference
+// code (the diff deletes the Warlock from the server).
+async function syncIntentDeleteExplicit(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A removes the Warlock from local state with NO delete action.
+  var warlockId = syncCharByName(a, 'Test Warlock').id;
+  a.runInCtx('state.characters = state.characters.filter(function (c) { return c.id !== "' + warlockId + '"; }); save(); window.DND_CLOUD.saveNow();');
+  await sleep(1200);
+  // B rolls on the Fighter (bumps the party rev).
+  syncOpenSheet(b, 'Test Fighter');
+  syncRollAbility(b, 'str', 14); // 14 + 3 = 17
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.diceLog && f.diceLog.length === 1 ? true : null;
+  }, 8000, 'server party to hold B\'s roll');
+  // A rolls on the Fighter: A's flush 409s, the merge restores the
+  // Warlock locally (no pending delete intent), the retry lands.
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 12); // 12 + 3 = 15
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.diceLog && f.diceLog.length === 2 ? true : null;
+    }, 10000, 'server party to hold both rolls');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverChars = (fc.store.party && fc.store.party.characters) || [];
+  ctx.actual = {
+    serverCharCount: serverChars.length,
+    serverHasWarlock: serverChars.some(function (ch) { return ch.id === warlockId; }),
+    aCharCount: a.T.state.characters.length,
+    aHasWarlock: a.T.state.characters.some(function (ch) { return ch.id === warlockId; }),
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    serverRolls: ((syncServerChars(ctx, 'Test Fighter') || {}).diceLog || []).length,
+  };
+}
+
+// Intent recording (roadmap item 2): rest / slot spend vs concurrent
+// damage. A spends the Warlock's level-3 slot (used 1 -> 2) while B
+// damages the Warlock -7 (temp 5 absorbs, current 32 -> 30, temp 0).
+// The slot spend is a field intent, the damage an hp intent: both
+// must survive. Passes on the old inference too — a regression guard
+// for the intent change, not a case that fails on old code.
+async function syncIntentSlotSpendVsDamage(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A spends the Warlock's level-3 slot (pip index 1: used 1 -> 2).
+  // Hold A's party POST in flight so B's damage lands first.
+  fc.delayNextPost('party', 1500);
+  syncOpenSheet(a, 'Test Warlock');
+  a.switchTab('spells');
+  var pips = a.doc.querySelectorAll('[data-slot]');
+  var pip = pips.find(function (p) {
+    return p.getAttribute('data-slot') === '3' && p.getAttribute('data-sloti') === '1';
+  });
+  if (!pip) throw new Error('slot pip not found: level 3 index 1');
+  pip.click();
+  // B (DM) deals 7 damage to the Warlock (temp absorbs 5, 32 -> 30).
+  syncDmDamage(b, 'Test Warlock', 7);
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.hp && w.hp.current === 30 && w.hp.temp === 0 ? true : null;
+  }, 8000, 'server party to hold the DM damage (Warlock 30 HP, temp 0)');
+  try {
+    await waitFor(function () {
+      var w = syncServerChars(ctx, 'Test Warlock');
+      return w && w.spellSlots && w.spellSlots['3'] && w.spellSlots['3'].used === 2 ? true : null;
+    }, 10000, 'server party to hold the slot spend (level 3 used 2)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverW = syncServerChars(ctx, 'Test Warlock') || {};
+  var aW = syncCharByName(a, 'Test Warlock') || {};
+  var bW = syncCharByName(b, 'Test Warlock') || {};
+  ctx.actual = {
+    serverSlots3Used: ((serverW.spellSlots || {})['3'] || {}).used,
+    serverHp: (serverW.hp || {}).current, serverTemp: (serverW.hp || {}).temp,
+    aHp: (aW.hp || {}).current, aSlots3Used: ((aW.spellSlots || {})['3'] || {}).used,
+    bHp: (bW.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
 // Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
 // browsers make random edits with random timings against the fake
 // cloud, then all must converge with no edit lost. Runs three seeded
@@ -2593,6 +2734,9 @@ var SYNC_SCENARIOS = {
   'sync-field-updatecharacter-clash': syncFieldUpdateCharacterClash,
   'sync-field-ifmatch-cas': syncFieldIfmatchCas,
   'sync-field-first-write-race': syncFieldFirstWriteRace,
+  'sync-intent-heal-full-hp-vs-damage': syncIntentHealFullHpVsDamage,
+  'sync-intent-delete-explicit': syncIntentDeleteExplicit,
+  'sync-intent-slot-spend-vs-damage': syncIntentSlotSpendVsDamage,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 

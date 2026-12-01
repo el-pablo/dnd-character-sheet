@@ -32,7 +32,10 @@ function loadExampleCharacter(){
   if(existing){state.activeId=existing.id;save();renderSheet();window.scrollTo(0,0);showToast("Corvum is already in your party","--","Opening his sheet","");return;}
   var c=ensureShape(JSON.parse(JSON.stringify(EXAMPLE_CHARACTER)));
   c.id=uid();
-  state.characters.push(c); state.activeId=c.id; save(); renderSheet(); window.scrollTo(0,0);
+  state.characters.push(c); state.activeId=c.id;
+  /* Intent: loading the example character is an explicit upsert. */
+  if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:c});
+  save(); renderSheet(); window.scrollTo(0,0);
   showToast("Example character loaded","Corvum","Tiefling Warlock 5 -- HP 32/38, AC 12","");
 }
 
