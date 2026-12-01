@@ -312,6 +312,40 @@
         if (tombMine.length) {
           state.characters = state.characters.filter(function (c) { return tombMine.indexOf(c.id) === -1; });
         }
+        if (opts && opts.flushed) {
+          /* The server can add dice-log entries of its own while
+             applying my ops — adjustHp's "drops to 0 HP" entry, which
+             the client cannot know the outcome of from stale HP.
+             Keeping local state as-is left those entries out of the
+             local log, and the next diff then saw "local empty,
+             adopted non-empty" and emitted a clearDiceLog that
+             deleted the very entry the server just wrote. Pull in
+             server entries whose uid is in NEITHER the adopted doc
+             (the baseline) NOR the local log: that is exactly the
+             server-generated set. Entries in the adopted doc but
+             missing locally are a clear this session made (possibly
+             during the POST flight) — those are NOT pulled back, so
+             a genuine clear still lands on the next flush. Uid'd
+             entries only: legacy entries without a uid are never
+             pulled in, for the same reason. */
+          var adoptedLogUids = {};
+          (partyAdopted && partyAdopted.characters || []).forEach(function (ac) {
+            (ac.diceLog || []).forEach(function (e) { if (e && e.uid) adoptedLogUids[e.uid] = true; });
+          });
+          var serverById = syncById(serverDoc.characters);
+          state.characters.forEach(function (ch) {
+            var s = serverById[ch.id];
+            if (!s) return;
+            var lLog = Array.isArray(ch.diceLog) ? ch.diceLog : [];
+            var seen = {};
+            lLog.forEach(function (e) { if (e && e.uid) seen[e.uid] = true; });
+            var missing = [];
+            (Array.isArray(s.diceLog) ? s.diceLog : []).forEach(function (e) {
+              if (e && e.uid && !seen[e.uid] && !adoptedLogUids[e.uid]) missing.push(syncClone(e));
+            });
+            if (missing.length) ch.diceLog = lLog.concat(missing).slice(0, 60);
+          });
+        }
       } else {
         state.characters = mergeParty(baseline, serverDoc, state.characters);
       }

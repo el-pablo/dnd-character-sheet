@@ -1686,6 +1686,14 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-field-first-write-race' },
     expected: { syncState: { statuses: '200,409', serverRev: 1, characters: 1 } } },
+  { id: 'sync-field-drop-entry-survives-flushed-adopt', group: 'sync', name: 'REGRESSION (review 6131907752 fix 1): a server-generated "drops to 0 HP" entry must survive the browser that caused it — B deals 41 (44 -> 3), A deals 5 from the stale 44, 409s, rebases and retries; the server adds the drop entry and the flushed adopt must pull it into A\'s local log instead of emitting clearDiceLog',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-field-drop-entry-survives-flushed-adopt' },
+    expected: { syncState: { serverHp: 0, serverRolls: 1, serverRollLabel: 'Test Fighter drops to 0 HP', aHp: 0, aRolls: 1, aRollLabel: 'Test Fighter drops to 0 HP', serverRev: 3 } } },
+  { id: 'sync-whitelist-newcharacter', group: 'sync', name: 'Review 6131907752 minor (c): every key newCharacter() produces is in the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so no sheet field can silently never sync',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-whitelist-newcharacter' },
+    expected: { syncState: { extraKeys: '', extraCount: 0 } } },
 
   // Session-only "Last roll" and shared-log rendering (30 Nov 2026
   // fixes). The local cases run against the stub fetch; the shared-log

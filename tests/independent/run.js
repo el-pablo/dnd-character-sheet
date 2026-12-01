@@ -2546,6 +2546,72 @@ async function syncFieldFirstWriteRace(ctx) {
   };
 }
 
+// Review 6131907752 fix 1a — a server-generated "drops to 0 HP"
+// entry must survive the browser that caused it. A deals lethal
+// damage from a stale baseline: its flush 409s, A rebases, retries,
+// and the server adds the drop entry to the response. The flushed
+// adopt must pull that entry into the local log, or the next diff
+// emits clearDiceLog and deletes it from the server.
+async function syncFieldDropEntrySurvivesFlushedAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B deals 41 non-lethal damage (44 -> 3). No drop entry: the
+  // Fighter's log stays empty on both sides.
+  syncDmDamage(b, 'Test Fighter', 41);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 3 ? true : null;
+  }, 8000, 'server party to hold the first damage (Fighter 3 HP)');
+  // A deals 5 from the stale 44 baseline (local 39): A's POST
+  // 409s, A rebases -5 onto the server's 3, retries with
+  // adjustHp -3, and the server takes the Fighter to 0 and adds
+  // the drop entry. On the old code A's flushed adopt dropped the
+  // entry, and the chained flush then sent clearDiceLog and deleted
+  // it from the server (rev 4, log empty).
+  fc.delayNextPost('party', 1500);
+  syncDmDamage(a, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 0 && f.diceLog && f.diceLog.length === 1 ? true : null;
+    }, 10000, 'server party to hold the drop entry (Fighter 0 HP, 1 log entry)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    serverRolls: ((serverF.diceLog) || []).length,
+    serverRollLabel: (((serverF.diceLog) || [])[0] || {}).label,
+    aHp: (aF.hp || {}).current,
+    aRolls: ((aF.diceLog) || []).length,
+    aRollLabel: (((aF.diceLog) || [])[0] || {}).label,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Review 6131907752 minor (c) — newCharacter() keys must be a subset
+// of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
+// field the sheet carries but the sync whitelist omits cannot
+// silently never sync.
+async function syncWhitelistNewcharacter(ctx) {
+  var s = syncSheet(ctx, 'whitelist');
+  // The sheet's store inits fetch the (empty) fake cloud and, on
+  // completion, call startSyncPoller — so the poller must be stopped
+  // AFTER init settles, not synchronously after createSheet: an
+  // immediate stop is re-armed by the init .then() and the 15s poll
+  // timer then keeps the runner's process alive forever (vm timers
+  // do not show up in the host's active-handles list, which made
+  // this look like a hang with no handles at all).
+  await sleep(500);
+  s.runInCtx('window.DND_SYNC.stopPoller()');
+  var extra = s.runInCtx("(function () { var allowed = PARTY_UPDATE_FIELDS.concat(['id', 'diceLog']); return Object.keys(newCharacter('Whitelist Probe')).filter(function (k) { return allowed.indexOf(k) === -1; }); })()");
+  ctx.actual = { extraKeys: extra.join(','), extraCount: extra.length };
+}
+
 var SYNC_SCENARIOS = {
   'sync-r1': syncR1,
   'sync-r2': syncR2,
@@ -2573,6 +2639,8 @@ var SYNC_SCENARIOS = {
   'sync-field-updatecharacter-clash': syncFieldUpdateCharacterClash,
   'sync-field-ifmatch-cas': syncFieldIfmatchCas,
   'sync-field-first-write-race': syncFieldFirstWriteRace,
+  'sync-field-drop-entry-survives-flushed-adopt': syncFieldDropEntrySurvivesFlushedAdopt,
+  'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 
 async function runSyncCase(code, c) {

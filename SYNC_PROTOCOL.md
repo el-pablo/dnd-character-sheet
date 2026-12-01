@@ -113,9 +113,21 @@ id to `deletedCharacters`), `setRuleset {ruleset}` (`5e2014` |
   field, and other fields are unaffected. Same-field clashes are
   rare (two browsers rarely toggle the same condition in the same
   poll window); that rarity is why last-write-wins is acceptable.
-- `clearDiceLog {id}` — empties that character's personal dice log
-  (the sheet's Clear log button, which can no longer go through
-  updateCharacter now that `diceLog` is excluded from it).
+- `clearDiceLog {id, uids, legacy}` — clears ONLY the dice-log
+  entries the client had seen (the adopted log at diff time): the
+  entries whose uid is in `uids`, plus uid-less (legacy) entries
+  matching one in `legacy` by label/total/time/detail/kind. A
+  server-generated entry the client had not seen — the "drops to 0
+  HP" entry `adjustHp` adds during the client's own flush — is in
+  neither list and survives, so a clear can never delete an entry
+  the client did not know about (review 6131907752 fix 1b, 1 Dec
+  2026; suite case `sync-field-drop-entry-survives-flushed-adopt`
+  plus the API-level scoped-clear tests). An op with neither `uids`
+  nor `legacy` is an old client and clears the whole log, as
+  before. "Seen" means: in the adopted doc at diff time — after a
+  409 rebase, entries another browser added are in the new adopted
+  doc, so a subsequent clear names them (the protocol's existing
+  stance: a clear empties the log as last seen).
 
 ### 2a. Field-level party diff and merge (30 Nov 2026)
 
@@ -149,6 +161,22 @@ on the same character, made from the same stale baseline, now both
 survive a 409 rebase — the regression the whole-character merge
 used to lose silently (30 Nov 2026, suite case
 `sync-field-dm-damage-vs-roll`).
+
+Flushed adopt (1 Dec 2026, review 6131907752 fix 1a): a flush's
+response is adopted with `{flushed: true}`, which keeps local state
+as-is on the assumption the server result equals the local
+prediction — and that fails when `adjustHp` adds its own drop
+entry, which the client cannot know the outcome of from stale HP.
+So a flushed adopt pulls in server dice entries whose uid is in
+NEITHER the adopted doc (the pre-flush baseline) NOR the local log:
+that is exactly the server-generated set. Entries in the adopted
+doc but missing locally are a clear this session made (possibly
+during the POST flight) and are NOT pulled back, so a genuine clear
+still lands on the next flush; uid-less (legacy) entries are never
+pulled in, for the same reason. Without this, the next diff saw
+"local empty, adopted non-empty" and emitted a `clearDiceLog`
+that deleted the very entry the server just wrote (suite case
+`sync-field-drop-entry-survives-flushed-adopt`).
 
 **Combat** — `setScalar {key, value}` (key in `active`, `started`,
 `fightMode`, `round`, `current`; type-checked), `addEntry {entry}`
@@ -336,6 +364,20 @@ a racing first write (409 `conflict` with the current document);
 key still absent means a real failure, rethrown. No message match
 is used for this — there is nothing to match on.
 
+Lost response is NOT a conflict (1 Dec 2026, review 6131907752
+fix 2): a put can LAND and lose its response — the SDK retries on
+network errors, and the retry fails `ifMatch` against the ETag the
+first attempt just created. In both conflict branches (the
+precondition failure, and the first-write re-read) the server
+therefore checks the re-read doc's `writeId` against the writeId
+this put stamped: when they match, the write is ours — answer
+`ok` (and still update `versions.json`), not 409. Answering
+conflict there made the client rebase its ops onto a doc that
+already contained them and apply its HP delta a second time. A
+genuine loser is unaffected: its put never landed, so its writeId
+differs from the winner's and it still 409s (pinned by the
+API-level land-then-fail tests in `tests/party-api-test.js`).
+
 Weak ETags (live finding, 30 Nov 2026): `get()` returns the ETag
 from the edge response header, and the edge serves it WEAK
 (`W/"..."`) for some blobs while the API stores the strong form
@@ -369,9 +411,15 @@ write itself can no longer be silently overwritten.
 could lose one store's entry: each store's writer runs the same
 conditional put (read the ETag → set its own key → put with
 ifMatch, or a create-only put when the file does not exist yet, up
-to 3 attempts). If `versions.json` does not exist, GET
-/api/versions derives the revs from the four documents directly and
-best-effort writes the file for next time (create-only put).
+to 3 attempts). Two guards added 1 Dec 2026: a write whose rev is
+not newer than the stored one is skipped (a rev-N versions write
+landing after rev N+1's must not move the rev backwards), and the
+unconditional-put fallback for a read that returned no ETag is
+gone — with the real SDK a 200 always has an ETag, so that branch
+could never run; a missing file now takes the create-only put.
+If `versions.json` does not exist, GET /api/versions derives the
+revs from the four documents directly and best-effort writes the
+file for next time (create-only put).
 
 ## 6. Shared dice log
 

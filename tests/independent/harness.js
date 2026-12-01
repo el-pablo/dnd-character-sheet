@@ -888,7 +888,27 @@ function createFakeCloud() {
         var cch = null;
         doc.characters.forEach(function (x) { if (x && x.id === op.id) cch = x; });
         if (!cch) return 'rejected:not-found';
-        cch.diceLog = [];
+        if (!Array.isArray(cch.diceLog)) cch.diceLog = [];
+        if (!op.uids && !op.legacy) {
+          /* Old client (no seen-set on the op): the previous
+             whole-log clear. Mirrors api/party.js. */
+          cch.diceLog = [];
+          return 'applied';
+        }
+        /* Scoped clear, mirroring api/party.js: only entries this
+           client had seen — uids in op.uids, legacy entries matching
+           one in op.legacy by label/total/time/detail/kind. */
+        var fUids = {};
+        (Array.isArray(op.uids) ? op.uids : []).forEach(function (u) { if (typeof u === 'string') fUids[u] = true; });
+        var fLegacy = {};
+        (Array.isArray(op.legacy) ? op.legacy : []).forEach(function (e) {
+          if (e && typeof e === 'object') fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')] = true;
+        });
+        cch.diceLog = cch.diceLog.filter(function (e) {
+          if (!e) return false;
+          if (e.uid) return !fUids[e.uid];
+          return !fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')];
+        });
         return 'applied';
       }
       if (op.op === 'upsertCharacter') {

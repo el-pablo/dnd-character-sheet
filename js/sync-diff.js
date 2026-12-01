@@ -105,11 +105,23 @@ function partyCharFieldDiff(aChar, lChar) {
      Entries without a uid are legacy (pre-seeded, e.g. Corvum's
      example log): they can only have come from the server, so there
      is nothing new to send. A local log that is empty while the
-     adopted one is not is a Clear — clearDiceLog. */
+     adopted one is not is a Clear — clearDiceLog, carrying the
+     entries this client had seen (the adopted log): uids for uid'd
+     entries, full entries for legacy ones (no uid to name them by).
+     The server removes only those, so a clear can never delete an
+     entry the client had not seen — a server-generated drop entry
+     that landed during the client's own flush is in neither list. */
   var aLog = Array.isArray(aChar.diceLog) ? aChar.diceLog : [];
   var lLog = Array.isArray(lChar.diceLog) ? lChar.diceLog : [];
   if (!lLog.length && aLog.length) {
-    out.logOps.push({ op: 'clearDiceLog', id: lChar.id });
+    var seenUids = [];
+    var seenLegacy = [];
+    aLog.forEach(function (e) {
+      if (!e) return;
+      if (e.uid) seenUids.push(e.uid);
+      else seenLegacy.push(syncClone(e));
+    });
+    out.logOps.push({ op: 'clearDiceLog', id: lChar.id, uids: seenUids, legacy: seenLegacy });
   } else {
     var aUids = {};
     aLog.forEach(function (e) { if (e && e.uid) aUids[e.uid] = true; });

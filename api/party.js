@@ -29,8 +29,15 @@
        set whole here (a max change, a long rest); damage/healing go
        through adjustHp. diceLog is NOT whitelisted — use appendRoll /
        clearDiceLog.
-     clearDiceLog {id} — empties that character's dice log (the Clear
-       log button).
+     clearDiceLog {id, uids, legacy} — clears ONLY the dice-log
+       entries the client had seen (the adopted log at diff time):
+       entries whose uid is in `uids`, plus uid-less (legacy)
+       entries matching one in `legacy` by label/total/time/detail/
+       kind. A server-generated entry the client had not seen (the
+       "drops to 0 HP" entry adjustHp adds during the client's own
+       flush) is never in either list, so a clear can never delete
+       it. An op with neither `uids` nor `legacy` is an old client:
+       it clears the whole log, as before.
    Writes are conditional (ops.commitOps): read → baseRev check →
    apply → put with the read ETag as ifMatch (or a create-only put
    for the first write) → 409 when the ETag moved.
@@ -102,6 +109,15 @@ function findChar(doc, id) {
   var found = null;
   (doc.characters || []).forEach(function (x) { if (x && x.id === id) found = x; });
   return found;
+}
+
+/* Canonical identity for a uid-less (legacy) log entry: the fields
+   appendRoll sanitises. Two entries with the same key are
+   indistinguishable, so clearing one clears both — the same
+   discipline as uid dedup. */
+function legacyKey(e) {
+  if (!e || typeof e !== 'object') return '';
+  return [(e.label || ''), (e.total || 0), (e.t || ''), (e.detail || ''), (e.kind || '')].join('|');
 }
 
 /* Apply one op to the party doc. Returns 'applied' or
@@ -225,7 +241,26 @@ function applyOp(doc, op) {
     if (!cid) throw badOp('clearDiceLog needs an id');
     var cch = findChar(doc, cid);
     if (!cch) return 'rejected:not-found';
-    cch.diceLog = [];
+    if (!Array.isArray(cch.diceLog)) cch.diceLog = [];
+    if (!op.uids && !op.legacy) {
+      /* Old client (no seen-set on the op): the previous whole-log
+         clear. New clients always send uids + legacy. */
+      cch.diceLog = [];
+      return 'applied';
+    }
+    /* Scoped clear: only entries this client had seen. An entry the
+       client had not seen — a server-generated drop entry that
+       landed during the client's own flush — is in neither list and
+       survives. */
+    var uids = {};
+    (Array.isArray(op.uids) ? op.uids : []).forEach(function (u) { if (typeof u === 'string') uids[u] = true; });
+    var legacyKeys = {};
+    (Array.isArray(op.legacy) ? op.legacy : []).forEach(function (e) { legacyKeys[legacyKey(e)] = true; });
+    cch.diceLog = cch.diceLog.filter(function (e) {
+      if (!e) return false;
+      if (e.uid) return !uids[e.uid];
+      return !legacyKeys[legacyKey(e)];
+    });
     return 'applied';
   }
   throw badOp('unknown op: ' + String(op.op));
@@ -301,3 +336,7 @@ module.exports = async (req, res) => {
     return lib.sendError(res, e, info);
   }
 };
+
+/* Exposed for the whitelist test (tests/party-api-test.js): the
+   updateCharacter whitelist must agree with js/sync-diff.js's copy. */
+module.exports.PARTY_UPDATE_FIELDS = PARTY_UPDATE_FIELDS;

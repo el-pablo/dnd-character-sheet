@@ -2,8 +2,8 @@
 
 Target: staging (https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/)
 Sheet source: live (via fetch)
-Run at: 2026-11-30T15:22:34.027Z
-Cases: 260 — 259 passed, 0 failed, 1 gaps, 0 errors, 0 suite-errors.
+Run at: 2026-12-01T14:14:19.768Z
+Cases: 262 — 261 passed, 0 failed, 1 gaps, 0 errors, 0 suite-errors.
 
 How it works: each case builds a fixture through the sheet's own character factory, performs the action through the sheet's own UI buttons/inputs with seeded dice, and reads the result from the sheet's own dice log, toast, character state and rendered text. Expected values are hand-written in cases.js and cross-checked against rules.js, an independent re-implementation of the SRD 5.1 rules. A case passes only if the UI shows the expected roll and result.
 
@@ -275,6 +275,8 @@ Actual state: {}
 | sync-field-updatecharacter-clash | sync | PASS |  |
 | sync-field-ifmatch-cas | sync | PASS |  |
 | sync-field-first-write-race | sync | PASS |  |
+| sync-field-drop-entry-survives-flushed-adopt | sync | PASS |  |
+| sync-whitelist-newcharacter | sync | PASS |  |
 | sync-last-roll-preseeded | sync | PASS |  |
 | sync-last-roll-in-session | sync | PASS |  |
 | sync-last-roll-corvum | sync | PASS |  |

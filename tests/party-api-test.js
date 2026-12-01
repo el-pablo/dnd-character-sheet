@@ -52,6 +52,12 @@ function alreadyExistsError() {
 }
 let holdNextPut = null; // { tripped: false } — holds the next party.json PUT
 let putHeldReached = false;
+// 'precondition' | 'already-exists' — the next party.json PUT lands in
+// the store, then throws as if its response was lost (the SDK retried
+// and the retry failed). Pins the lost-response rule in commitOps:
+// the re-read must show the write is ours (writeId match) and answer
+// ok, not 409.
+let landThenFailNextPut = null;
 
 function webStreamOf(text) {
   return new Response(text).body;
@@ -70,6 +76,13 @@ const fakeBlob = {
       await new Promise(function (res) { holdNextPut.release = res; });
     }
     var opts = options || {};
+    if (key === 'party.json' && landThenFailNextPut) {
+      var kind = landThenFailNextPut; landThenFailNextPut = null;
+      var landedEtag = nextEtag();
+      store.set(key, { body: typeof body === 'string' ? body : String(body), etag: landedEtag });
+      if (kind === 'precondition') throw preconditionError();
+      throw alreadyExistsError();
+    }
     if (opts.ifMatch !== undefined) {
       var cur = store.get(key);
       if (!cur || cur.etag !== opts.ifMatch) throw preconditionError();
@@ -294,28 +307,122 @@ async function main() {
   assert.strictEqual(wl.hp.current, 31, 'only the winner\'s -7 landed (38 - 7)');
   assert.strictEqual(doc.serverRev, baseRev + 1, 'exactly one rev bump for the race');
 
-  // Racing first writes: two writers POST baseRev 0 against an empty
-  // store. A's create-only put is held open; B's lands first. A's
-  // put then finds the key already exists and must 409 as a conflict
-  // (not 500) — the server re-reads after the throw to tell the race
-  // from a real failure, since the SDK reports it as BlobUnknownError.
+  // Review 6131907752 fix 2 — a put that lands but loses its response
+  // must answer ok, not 409. The SDK retries a lost response; the
+  // retry fails ifMatch against the ETag the first attempt just
+  // created, so the old commitOps answered conflict and the client
+  // rebased its ops onto a doc that already contained them and
+  // applied its HP delta a second time. The re-read now shows the
+  // landed doc carries this write's writeId, so the write is ours.
+  // (On the old code both posts below answer 409.)
   store.clear();
   etagCounter = 0;
-  holdNextPut = { tripped: false };
-  putHeldReached = false;
-  var pF1 = post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
-  var waitedF = 0;
-  while (!putHeldReached && waitedF < 500) { await sleep(25); waitedF += 25; }
-  var rF2 = await post(0, [{ op: 'upsertCharacter', character: WARLOCK }]);
-  if (holdNextPut.release) holdNextPut.release();
-  var rF1 = await pF1;
-  var firstStatuses = [rF1.status, rF2.status].sort().join(',');
-  assert.strictEqual(firstStatuses, '200,409', 'racing first writes: exactly one 200 and one 409, got ' + firstStatuses);
-  var loserF = rF1.status === 409 ? rF1 : rF2;
-  assert.strictEqual(loserF.json.error, 'conflict', 'the first-write loser answers conflict');
+  r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  assert.strictEqual(r.status, 200, 'reseed must be 200');
+  landThenFailNextPut = 'precondition';
+  r = await post(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }]);
+  assert.strictEqual(r.status, 200, 'a landed-but-lost conditional put must answer 200, not 409, got ' + r.status + ' ' + JSON.stringify(r.json));
+  assert.deepStrictEqual(r.json.applied, ['adjustHp'], 'the landed op is reported applied');
   doc = await getParty();
-  assert.strictEqual(doc.characters.length, 1, 'exactly one character landed from the first-write race');
-  assert.strictEqual(doc.serverRev, 1, 'exactly one rev bump for the first-write race');
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 37, 'the -7 applied exactly once (44 - 7)');
+  assert.strictEqual(doc.serverRev, 2, 'exactly one rev bump for the landed write');
+
+  // Same hole through the first-write path: the create-only put
+  // lands, its response is lost, the retry fails already_exists.
+  store.clear();
+  etagCounter = 0;
+  landThenFailNextPut = 'already-exists';
+  r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  assert.strictEqual(r.status, 200, 'a landed-but-lost first write must answer 200, not 409, got ' + r.status + ' ' + JSON.stringify(r.json));
+  doc = await getParty();
+  assert.strictEqual(doc.characters.length, 1, 'the character landed');
+  assert.strictEqual(doc.serverRev, 1, 'exactly one rev bump for the landed first write');
+
+  // Review 6131907752 fix 1b — clearDiceLog removes only the entries
+  // the client had seen. The Fighter's log holds two rolls the client
+  // saw plus a server-generated drop entry it did not; a clear naming
+  // only the two rolls must keep the drop entry. (On the old code the
+  // clear emptied the whole log, so the drop entry is gone.)
+  store.clear();
+  etagCounter = 0;
+  r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  assert.strictEqual(r.status, 200, 'reseed must be 200');
+  r = await post(1, [
+    { op: 'appendRoll', id: 'ch-fighter', entry: { uid: 'u-seen-1', t: '08:41', label: 'Strength check', total: 18, detail: 'd20 15 + 3', kind: '' } },
+    { op: 'appendRoll', id: 'ch-fighter', entry: { uid: 'u-seen-2', t: '08:42', label: 'Dexterity check', total: 14, detail: 'd20 12 + 2', kind: '' } }
+  ]);
+  assert.strictEqual(r.status, 200, 'seed rolls must be 200');
+  r = await post(2, [{ op: 'adjustHp', id: 'ch-fighter', delta: -44 }]);
+  assert.strictEqual(r.status, 200, 'lethal adjustHp must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual((ft.diceLog || []).length, 3, 'two rolls plus the server drop entry');
+  assert.strictEqual(ft.diceLog[0].label, 'Test Fighter drops to 0 HP', 'newest entry is the drop');
+  var dropUid = ft.diceLog[0].uid;
+  r = await post(3, [{ op: 'clearDiceLog', id: 'ch-fighter', uids: ['u-seen-1', 'u-seen-2'], legacy: [] }]);
+  assert.strictEqual(r.status, 200, 'scoped clearDiceLog must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual((ft.diceLog || []).length, 1, 'only the unseen drop entry survives the scoped clear');
+  assert.strictEqual(ft.diceLog[0].uid, dropUid, 'the surviving entry is the drop entry');
+  assert.strictEqual(ft.diceLog[0].label, 'Test Fighter drops to 0 HP', 'the surviving entry is the drop');
+
+  // clearDiceLog with legacy entries: the client names the legacy
+  // entries it saw (by content) and the uids it saw; a legacy entry
+  // it did not see survives. (On the old code the clear emptied the
+  // whole log.)
+  var legacyChar = {
+    id: 'ch-legacy', name: 'Legacy Char', level: 5, race: 'Human', className: 'Fighter',
+    hp: { current: 10, max: 10, temp: 0 }, ac: 10,
+    deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false,
+    spellSlots: {}, hitDice: { die: 10, total: 1, used: 0 },
+    diceLog: [
+      { t: '08:41', label: 'Initiative', total: 7, detail: 'd20 5 + 2', kind: '' },
+      { uid: 'u-seen-9', t: '08:42', label: 'Strength check', total: 18, detail: 'd20 15 + 3', kind: '' }
+    ]
+  };
+  var revNow = doc.serverRev;
+  r = await post(revNow, [{ op: 'upsertCharacter', character: legacyChar }]);
+  assert.strictEqual(r.status, 200, 'legacy seed upsert must be 200');
+  // Another browser's upsert adds a legacy entry the client has not
+  // seen (and one more roll it has not seen either).
+  var legacyChar2 = JSON.parse(JSON.stringify(legacyChar));
+  legacyChar2.diceLog = [
+    { t: '08:43', label: 'Perception check', total: 12, detail: 'd20 10 + 2', kind: '' },
+    { t: '08:41', label: 'Initiative', total: 7, detail: 'd20 5 + 2', kind: '' },
+    { uid: 'u-seen-9', t: '08:42', label: 'Strength check', total: 18, detail: 'd20 15 + 3', kind: '' },
+    { uid: 'u-unseen-9', t: '08:44', label: 'Arcana check', total: 9, detail: 'd20 5 + 4', kind: '' }
+  ];
+  doc = await getParty();
+  r = await post(doc.serverRev, [{ op: 'upsertCharacter', character: legacyChar2 }]);
+  assert.strictEqual(r.status, 200, 'second legacy upsert must be 200');
+  // The client clears what IT saw: the Initiative legacy entry and
+  // the u-seen-9 roll. The unseen Perception legacy entry and the
+  // unseen Arcana roll must survive.
+  doc = await getParty();
+  r = await post(doc.serverRev, [{ op: 'clearDiceLog', id: 'ch-legacy', uids: ['u-seen-9'], legacy: [{ t: '08:41', label: 'Initiative', total: 7, detail: 'd20 5 + 2', kind: '' }] }]);
+  assert.strictEqual(r.status, 200, 'legacy scoped clear must be 200');
+  doc = await getParty();
+  var lg = charByName(doc, 'Legacy Char');
+  assert.strictEqual((lg.diceLog || []).length, 2, 'only the two unseen entries survive');
+  var lgLabels = (lg.diceLog || []).map(function (e) { return e.label; }).sort().join(',');
+  assert.strictEqual(lgLabels, 'Arcana check,Perception check', 'the survivors are the unseen entries');
+
+  // Review 6131907752 minor (c) — the updateCharacter whitelist
+  // exists in api/party.js and js/sync-diff.js: the two production
+  // copies must agree, so a field added in one place and missed in
+  // the other cannot silently never sync.
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const syncDiffSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'sync-diff.js'), 'utf8');
+  const syncDiffCtx = {};
+  vm.createContext(syncDiffCtx);
+  vm.runInContext(syncDiffSrc, syncDiffCtx);
+  /* Compare as JSON: the vm context's array carries a different
+     realm's prototype, so deepStrictEqual would fail on prototype
+     alone even when the lists are identical. */
+  assert.strictEqual(JSON.stringify(handler.PARTY_UPDATE_FIELDS), JSON.stringify(syncDiffCtx.PARTY_UPDATE_FIELDS), 'api and client whitelists must agree');
 
   console.log('party-api-test: all assertions passed');
 }
