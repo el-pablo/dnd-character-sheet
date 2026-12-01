@@ -2783,6 +2783,50 @@ async function syncFieldWriteidRingHitKeepsOtherWriter(ctx) {
   };
 }
 
+// Review 6136620670 fix 1 — a roll made while a rolls POST is in
+// flight must still land. Flush X carries [r1]; r2 is rolled while X
+// is in flight (1s response delay). The 200 drops r1, so r2 is still
+// queued: on the old code the flush id is only cleared when the queue
+// empties, so the retry re-sends r2 under the same id X, the server
+// ring-hits it with 200 and applies nothing, and r2 re-POSTs every
+// 2s until the id falls out of the ring. The fix clears the id
+// unconditionally after a 200, so the retry mints a fresh id and r2
+// lands: the server ends with both rolls at rev 2 after exactly
+// 2 POSTs, and nothing is left pending.
+async function syncFieldWriteidRollsMidflight(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // Wait for the rolls init to settle first: the timing is the whole
+  // point, and a roll made before init completes would queue without
+  // starting a POST, so r2 could land in the same flush as r1 and
+  // the case would pass on the old code too.
+  await waitFor(function () { return a.runInCtx('rollsInitDone') === true; }, 8000, 'rolls init to complete');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.rolls;
+  // Arm the delay BEFORE the first roll: the next rolls POST is the
+  // flush carrying r1, and its application lands 1s later.
+  fc.delayNextPost('rolls', 1000);
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 14); // Strength check, 14 + 3 = 17
+  await sleep(200); // r1's POST is in flight; roll r2 mid-flight
+  syncRollAbility(a, 'dex', 12); // Dexterity check, 12 + 2 = 14
+  try {
+    await waitFor(function () {
+      var r = fc.store.rolls;
+      return r && r.entries && r.entries.length === 2 ? true : null;
+    }, 8000, 'server rolls to hold both rolls');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var entries = (fc.store.rolls && fc.store.rolls.entries) || [];
+  ctx.actual = {
+    serverRolls: entries.length,
+    serverTotals: entries.map(function (e) { return e.total; }).join(','),
+    serverRev: fc.store.rolls ? fc.store.rolls.serverRev : null,
+    rollsPosts: fc.posts.rolls - postsBefore,
+    pending: a.runInCtx('rollsPendingAppends.length'),
+  };
+}
+
 // Review 6131907752 minor (c) — newCharacter() keys must be a subset
 // of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
 // field the sheet carries but the sync whitelist omits cannot
@@ -2835,6 +2879,7 @@ var SYNC_SCENARIOS = {
   'sync-field-writeid-genuine-loser-409s': syncFieldWriteidGenuineLoser409s,
   'sync-field-writeid-poll-double-apply': syncFieldWriteidPollDoubleApply,
   'sync-field-writeid-ring-hit-keeps-other-writer': syncFieldWriteidRingHitKeepsOtherWriter,
+  'sync-field-writeid-rolls-midflight': syncFieldWriteidRollsMidflight,
   'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 

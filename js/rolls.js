@@ -112,7 +112,13 @@ function flushRollsQueue(attempts) {
       var held = {};
       (j.entries || []).forEach(function (x) { if (x.uid) held[x.uid] = true; });
       rollsPendingAppends = rollsPendingAppends.filter(function (e) { return !held[e.uid]; });
-      if (!rollsPendingAppends.length) rollsFlushWriteId = null;
+      /* The flush's id is spent whether or not more rolls queued
+         while it was in flight: those are NEW appends, which must
+         go under a fresh id — reusing this one would ring-hit and
+         answer 200 without applying them (review 6136620670 fix 1).
+         The other three stores clear unconditionally after a 200;
+         rolls now does the same. */
+      rollsFlushWriteId = null;
       rollsRetryDelay = 2000;
       rollsNoteSaved();
       if (rollsPendingAppends.length) scheduleRollsRetry();
