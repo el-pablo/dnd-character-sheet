@@ -408,13 +408,18 @@ function applyOp(doc, op) {
 
 /* Read the stored map, normalised the way the GET path normalises it:
    sanitised shape, but the server's own version fields kept (sanitizeMap
-   must never clobber them). */
+   must never clobber them). The write-id ring is a version field too:
+   sanitizeMap builds a fresh whitelisted object, so the ring is
+   copied back from the stored doc here — without it commitOps would
+   start a fresh one-entry ring on every map write and the duplicate
+   detection would only ever see the latest write. */
 async function readMapDoc() {
   var r = await lib.readJsonBlob(KEY);
   var storedDoc = (r && r.doc) || null;
   var doc = sanitizeMap(storedDoc || emptyMap());
   doc.serverRev = ops.serverRevOf(storedDoc);
   doc.writeId = (storedDoc && storedDoc.writeId) || null;
+  doc.writeIds = ops.ringOf(storedDoc);
   doc.updatedAt = (storedDoc && storedDoc.updatedAt) || null;
   return { doc: doc, etag: r ? r.etag : null };
 }
@@ -459,7 +464,7 @@ module.exports = async (req, res) => {
       /* Conditional write (ops.commitOps): 409 when the rev moved
          between the client's read and this write. */
       var result = await ops.commitOps(lib, KEY, {
-        store: 'map', baseRev: parsed.baseRev, ops: parsed.ops,
+        store: 'map', baseRev: parsed.baseRev, ops: parsed.ops, writeId: parsed.writeId,
         readDoc: readMapDoc, applyOp: applyOp,
         finalize: function (doc) { doc.rev = doc.serverRev; }
       });
@@ -474,7 +479,7 @@ module.exports = async (req, res) => {
       doc.rev = doc.serverRev;
       return res.status(200).json(Object.assign({}, doc, {
         ok: true,
-        applied: result.applied, rejected: result.rejected, blobConfigured: info.blobConfigured
+        applied: result.applied, rejected: result.rejected, duplicate: result.duplicate, blobConfigured: info.blobConfigured
       }));
     }
 

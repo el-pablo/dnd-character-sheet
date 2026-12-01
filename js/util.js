@@ -9,6 +9,15 @@
    seeded die). */
 var __uidCounter=0;
 function uid(){__uidCounter++;return "c"+Date.now().toString(36)+__uidCounter.toString(36);}
+/* newWriteId(): one id per sync flush, sent in the POST body so the
+   server can tell a retry of a landed flush from a new write
+   (SYNC_PROTOCOL.md §5). Same shape as the server's generator
+   (lib/ops-store.js newWriteId): 'w-' + timestamp + 12 hex chars,
+   well inside the server's 1–64 char, [A-Za-z0-9_-] validation.
+   Unlike uid() it DOES use Math.random: a flush id is minted at
+   most once per flush, never between dice rolls, so it cannot eat
+   a roll's randomness. */
+function newWriteId(){var s='';var chars='0123456789abcdef';for(var i=0;i<12;i++)s+=chars[Math.floor(Math.random()*16)];return 'w-'+Date.now().toString(36)+s;}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
 function mod(score){return Math.floor(((+score||10)-10)/2);}
 function fmtMod(m){return (m>=0?"+":"")+m;}

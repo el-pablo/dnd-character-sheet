@@ -315,7 +315,7 @@ module.exports = async (req, res) => {
       /* Conditional write (ops.commitOps): 409 when the rev moved
          between the client's read and this write. */
       var result = await ops.commitOps(lib, KEY, {
-        store: 'party', baseRev: parsed.baseRev, ops: parsed.ops,
+        store: 'party', baseRev: parsed.baseRev, ops: parsed.ops, writeId: parsed.writeId,
         readDoc: readPartyDoc, applyOp: applyOp
       });
       if (result.status === 'conflict') {
@@ -327,7 +327,7 @@ module.exports = async (req, res) => {
       var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {
         ok: true, rev: ops.serverRevOf(doc),
-        applied: result.applied, rejected: result.rejected, blobConfigured: info.blobConfigured
+        applied: result.applied, rejected: result.rejected, duplicate: result.duplicate, blobConfigured: info.blobConfigured
       }));
     }
 

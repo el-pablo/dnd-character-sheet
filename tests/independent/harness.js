@@ -767,13 +767,25 @@ function createFakeCloud() {
        the GET is in flight is visible in the response (R4 init-race).
      - setFailPost(name, on): POSTs to that store answer 500 with
        nothing applied, until cleared — the client's retry loop must
-       pick the op up once the store recovers (R6). */
+       pick the op up once the store recovers (R6).
+     - loseNextPostResponse(name): the next POST is applied exactly
+       as normal, then its response is LOST (the promise rejects) —
+       the client's retry must re-POST the same write id and the
+       server must ring-hit it (review 6134129556 fix 1).
+     - forceConflictNextPost(name): the next POST is applied exactly
+       as normal, then answered 409 with the live doc — the client's
+       409 handler must see its own write id in the doc's ring and
+       treat it as a flushed adopt instead of merging and re-sending. */
   var postDelays = {};
   var getDelays = {};
   var failPosts = {};
+  var loseNextResponses = {};
+  var forceNextConflicts = {};
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
+  function loseNextPostResponse(name) { loseNextResponses[name] = true; }
+  function forceConflictNextPost(name) { forceNextConflicts[name] = true; }
   function emptyFor(name) {
     if (name === 'party') return emptyPartyPayload();
     if (name === 'combat') return emptyCombatPayload();
@@ -790,6 +802,7 @@ function createFakeCloud() {
       doc.serverRev = Math.max(0, +doc.rev || 0);
     }
     if (doc.writeId === undefined) doc.writeId = null;
+    if (!Array.isArray(doc.writeIds)) doc.writeIds = [];
     doc.rev = doc.serverRev;
     return doc;
   }
@@ -1098,6 +1111,24 @@ function createFakeCloud() {
             stale.ok = false; stale.error = 'stale_client';
             return jsonResp(409, stale);
           }
+          /* Write-id validation, mirroring lib/ops-store.js
+             parseOpsBody: a present-but-invalid id is a 400. */
+          if (parsed.writeId !== undefined && parsed.writeId !== null &&
+              (typeof parsed.writeId !== 'string' || parsed.writeId.length < 1 ||
+               parsed.writeId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(parsed.writeId))) {
+            return jsonResp(400, { error: 'bad_write_id' });
+          }
+          /* Duplicate flush? The POST's write id is already in the
+             stored doc's ring: this batch landed on an earlier
+             attempt and its response was lost. Answer 200 with the
+             current doc and apply nothing twice — checked before
+             baseRev, because the retry's baseRev is stale by design. */
+          if (parsed.writeId && Array.isArray(readDoc.writeIds) &&
+              readDoc.writeIds.indexOf(parsed.writeId) !== -1) {
+            var dup = getDoc(name);
+            dup.ok = true; dup.applied = []; dup.rejected = []; dup.duplicate = true;
+            return jsonResp(200, dup);
+          }
           if (parsed.baseRev !== readDoc.serverRev) {
             return conflictResp();
           }
@@ -1131,7 +1162,11 @@ function createFakeCloud() {
               return conflictResp();
             }
             readDoc.serverRev = readDoc.serverRev + 1;
-            readDoc.writeId = fakeWriteCounter();
+            /* The flush's own write id is stamped (validated above)
+               or a fake one is minted; the ring keeps the last 10. */
+            var stampedId = (parsed.writeId && typeof parsed.writeId === 'string') ? parsed.writeId : fakeWriteCounter();
+            readDoc.writeId = stampedId;
+            readDoc.writeIds = [stampedId].concat(Array.isArray(readDoc.writeIds) ? readDoc.writeIds : []).slice(0, 10);
             readDoc.rev = readDoc.serverRev;
             readDoc.updatedAt = new Date().toISOString();
             store[name] = readDoc;
@@ -1140,6 +1175,21 @@ function createFakeCloud() {
           var out = getDoc(name);
           out.ok = true; out.applied = applied; out.rejected = rejected;
           return jsonResp(200, out);
+        }
+        /* Fault injection for the lost-response tests (review
+           6134129556 fix 1): the POST is applied exactly as normal,
+           then the response is lost (lose) or replaced by a 409
+           carrying the live doc (forceConflict). The client must
+           recover via the write-id ring, not by re-applying. */
+        if (loseNextResponses[name]) {
+          delete loseNextResponses[name];
+          processPost();
+          return Promise.reject(new Error('fake lost response'));
+        }
+        if (forceNextConflicts[name]) {
+          delete forceNextConflicts[name];
+          processPost();
+          return conflictResp();
         }
         if (pd) {
           return new Promise(function (resolve) {
@@ -1157,7 +1207,7 @@ function createFakeCloud() {
       text: function () { return Promise.resolve(''); },
     });
   }
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, forceConflictNextPost: forceConflictNextPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

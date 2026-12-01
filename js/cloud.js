@@ -232,6 +232,14 @@
   var partyConflictAttempts = 0;
   var partyRetryTimer = null;
   var partyRetryDelay = 2000;
+  /* This flush's write id (SYNC_PROTOCOL.md §5): minted once per
+     flush, sent in the POST, and KEPT across a lost response so the
+     retry re-sends the SAME id — the server's ring then recognises
+     the retry as a duplicate instead of a new write. Cleared when
+     the flush resolves (200, or a 409 whose ring contains the id),
+     when the op list empties, or when an adopt leaves nothing
+     pending. A later flush always mints a fresh id. */
+  var partyFlushWriteId = null;
   /* The party as loaded from localStorage, before any edit this
      session: the baseline a first adopt merges against when this
      session already made edits (the edit set is diff(baseline,
@@ -343,7 +351,7 @@
             (Array.isArray(s.diceLog) ? s.diceLog : []).forEach(function (e) {
               if (e && e.uid && !seen[e.uid] && !adoptedLogUids[e.uid]) missing.push(syncClone(e));
             });
-            if (missing.length) ch.diceLog = lLog.concat(missing).slice(0, 60);
+            if (missing.length) ch.diceLog = missing.concat(lLog).slice(0, 60);
           });
         }
       } else {
@@ -359,6 +367,12 @@
     partyWriteId = j.writeId || null;
     var d = diffParty(partyAdopted, state.characters, state.ruleset);
     partyPending = d.ops.length > 0;
+    /* The pending flush id is only meaningful while ops are pending:
+       once an adopt leaves nothing pending, the flush it belonged to
+       is confirmed on the server (or superseded), so a later flush
+       must mint a fresh id — reusing a stale one would ring-hit on
+       the server and answer 200 without applying the new ops. */
+    if (!partyPending) partyFlushWriteId = null;
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as
        this-session rolls — except on the first adopt (see above). */
@@ -420,6 +434,7 @@
     }
     if (!d.ops.length) {
       partyPending = false;
+      partyFlushWriteId = null;
       setStatus('Saved to cloud • ' + timeNow());
       setExplainer();
       return Promise.resolve(true);
@@ -427,10 +442,23 @@
     partyPending = true;
     partyInFlight = true;
     setStatus('Saving to cloud…');
-    return postJson('/api/party', { baseRev: partyServerRev, ops: d.ops }).then(function (res) {
+    /* One id per flush, kept across retries: a lost response
+       re-POSTs the same id, so the server recognises the retry as
+       the same flush (ring hit) instead of a new write. */
+    if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
+    return postJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
-      if (j && j.ok) {
+      /* A 409 whose document ring contains this flush's write id
+         means the flush already landed and its response was lost
+         (review 6134129556 fix 1): treat it exactly like a 200 —
+         adopt as flushed, do NOT merge and re-send. The server
+         answers 200 for the same case when it sees the id first, so
+         this branch is the fallback for a 409 produced without the
+         ring check. */
+      var ringHit = res.status === 409 && j && j.error === 'conflict' &&
+        partyFlushWriteId && Array.isArray(j.writeIds) && j.writeIds.indexOf(partyFlushWriteId) !== -1;
+      if ((j && j.ok) || ringHit) {
         cloudConfigured = true;
         partyConflict = false;
         partyConflictAttempts = 0;
@@ -440,6 +468,7 @@
            adoptPartyDoc) — merging would rebase my own delta onto a
            server HP that already includes it. */
         adoptPartyDoc(j, j.rejected, { flushed: true });
+        partyFlushWriteId = null;
         noteSaved();
         if (partyPending) {
           var d2 = diffParty(partyAdopted, state.characters, state.ruleset);
@@ -460,7 +489,12 @@
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
         /* Someone else wrote first: adopt their document, rebase our
            pending ops onto it (the diff recomputes against the fresh
-           copy), and retry — bounded, then surface it. */
+           copy), and retry — bounded, then surface it. The flush id
+           is KEPT: the first POST never applied (a genuine conflict),
+           so the id is not in the server's ring, and the retry is
+           the same logical flush — reusing the id is what makes a
+           lost response on the retry itself dedupe instead of
+           double-applying. */
         adoptPartyDoc(j);
         partyConflictAttempts++;
         if (partyConflictAttempts <= 3) return flushPartyOps(true);
@@ -592,7 +626,11 @@
     if (!partyInitDone || partyKnownAbsent || !partyPending || !partyAdopted) return false;
     var d = diffParty(partyAdopted, state.characters, state.ruleset);
     if (!d.ops.length) return false;
-    return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: d.ops });
+    /* The beacon carries the same per-flush id: if it lands, a later
+       flush of the same still-pending ops reuses the id and the
+       server ring-hits instead of applying them twice. */
+    if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
+    return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId });
   }
   registerSyncStore({
     name: 'party', initDone: function () { return partyInitDone; }, init: partyInit,
@@ -639,6 +677,11 @@
   var combatRetryTimer = null;
   var combatRetryDelay = 2000;
   var combatFlushStreak = 0;
+  /* This flush's write id (SYNC_PROTOCOL.md §5): one per flush,
+     kept across retries so a lost response re-POSTs the same id.
+     Cleared when the flush resolves, when the op list empties, or
+     when an adopt leaves nothing pending. */
+  var combatFlushWriteId = null;
   var combatLoadBaseline = null;
   try {
     combatLoadBaseline = {
@@ -739,6 +782,9 @@
     combatWriteId = j.writeId || null;
     var d = diffCombat(combatAdopted, combat, fightMode);
     combatPending = d.ops.length > 0;
+    /* See partyFlushWriteId: the pending flush id dies with the
+       pending ops, so a later flush mints a fresh one. */
+    if (!combatPending) combatFlushWriteId = null;
     requestCombatRender();
   }
   function scheduleCombatRetry() {
@@ -767,21 +813,32 @@
     }
     if (!d.ops.length) {
       combatPending = false;
+      combatFlushWriteId = null;
       setCombatStatus(COMBAT_SHARED);
       return Promise.resolve(true);
     }
     combatPending = true;
     combatInFlight = true;
     setCombatStatus('Saving combat…');
-    return postJson('/api/combat', { baseRev: combatServerRev, ops: d.ops }).then(function (res) {
+    if (!combatFlushWriteId) combatFlushWriteId = newWriteId();
+    return postJson('/api/combat', { baseRev: combatServerRev, ops: d.ops, writeId: combatFlushWriteId }).then(function (res) {
       combatInFlight = false;
       var j = res.j;
-      if (j && j.ok) {
+      /* A 409 whose document ring contains this flush's write id
+         means the flush already landed and its response was lost:
+         treat it like a 200 — adopt, do NOT merge and re-send.
+         (Combat ops are absolute/idempotent, so the double-apply
+         hole is party-only, but the wasted rebase-and-retry is the
+         same; the ring closes it for every store.) */
+      var ringHit = res.status === 409 && j && j.error === 'conflict' &&
+        combatFlushWriteId && Array.isArray(j.writeIds) && j.writeIds.indexOf(combatFlushWriteId) !== -1;
+      if ((j && j.ok) || ringHit) {
         combatCloudConfigured = true;
         combatConflict = false;
         combatConflictAttempts = 0;
         combatRetryDelay = 2000;
         adoptCombatDoc(j, j.rejected);
+        combatFlushWriteId = null;
         noteSaved();
         if (combatPending) {
           var d2 = diffCombat(combatAdopted, combat, fightMode);
@@ -930,7 +987,8 @@
     if (!combatInitDone || combatCloudKnownAbsent || !combatPending || !combatAdopted) return false;
     var d = diffCombat(combatAdopted, combat, fightMode);
     if (!d.ops.length) return false;
-    return sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: d.ops });
+    if (!combatFlushWriteId) combatFlushWriteId = newWriteId();
+    return sendBeaconJson('/api/combat', { baseRev: combatServerRev, ops: d.ops, writeId: combatFlushWriteId });
   }
   registerSyncStore({
     name: 'combat', initDone: function () { return combatInitDone; }, init: combatInit,

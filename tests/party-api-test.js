@@ -58,6 +58,7 @@ let putHeldReached = false;
 // the re-read must show the write is ours (writeId match) and answer
 // ok, not 409.
 let landThenFailNextPut = null;
+let landHook = null; // fn(landedBody) -> replacement body | null; runs inside landThenFail after landing, before the throw — models another writer landing between our put and our re-read.
 
 function webStreamOf(text) {
   return new Response(text).body;
@@ -80,6 +81,11 @@ const fakeBlob = {
       var kind = landThenFailNextPut; landThenFailNextPut = null;
       var landedEtag = nextEtag();
       store.set(key, { body: typeof body === 'string' ? body : String(body), etag: landedEtag });
+      if (landHook) {
+        var hook = landHook; landHook = null;
+        var replacement = hook(typeof body === 'string' ? body : String(body));
+        if (replacement) store.set(key, { body: replacement, etag: nextEtag() });
+      }
       if (kind === 'precondition') throw preconditionError();
       throw alreadyExistsError();
     }
@@ -143,6 +149,11 @@ async function call(method, body) {
 }
 async function post(baseRev, ops) {
   return call('POST', JSON.stringify({ baseRev: baseRev, ops: ops }));
+}
+async function postWithId(baseRev, ops, writeId) {
+  var body = { baseRev: baseRev, ops: ops };
+  if (writeId !== undefined) body.writeId = writeId;
+  return call('POST', JSON.stringify(body));
 }
 async function getParty() {
   var r = await call('GET');
@@ -307,6 +318,36 @@ async function main() {
   assert.strictEqual(wl.hp.current, 31, 'only the winner\'s -7 landed (38 - 7)');
   assert.strictEqual(doc.serverRev, baseRev + 1, 'exactly one rev bump for the race');
 
+  // Racing first writes: two writers POST baseRev 0 against an empty
+  // store. A's create-only put is held open; B's lands first. A's
+  // put then finds the key already exists and must 409 as a conflict
+  // (not 500) — the server re-reads after the throw to tell the race
+  // from a real failure, since the SDK reports it as BlobUnknownError.
+  // (Restored for review 6134129556 fix 2: this block was deleted in
+  // the first fix round while STATUS.md still claimed it ran. On the
+  // old code A writes straight through, so both answer 200 and the
+  // statuses assertion below fails — that is the hole this pins down.
+  // It also covers the new writeId check in that branch: neither
+  // writer sends a writeId here, so no ring can match and the loser
+  // must still 409.)
+  store.clear();
+  etagCounter = 0;
+  holdNextPut = { tripped: false };
+  putHeldReached = false;
+  var pF1 = post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  var waitedF = 0;
+  while (!putHeldReached && waitedF < 500) { await sleep(25); waitedF += 25; }
+  var rF2 = await post(0, [{ op: 'upsertCharacter', character: WARLOCK }]);
+  if (holdNextPut.release) holdNextPut.release();
+  var rF1 = await pF1;
+  var firstStatuses = [rF1.status, rF2.status].sort().join(',');
+  assert.strictEqual(firstStatuses, '200,409', 'racing first writes: exactly one 200 and one 409, got ' + firstStatuses);
+  var loserF = rF1.status === 409 ? rF1 : rF2;
+  assert.strictEqual(loserF.json.error, 'conflict', 'the first-write loser answers conflict');
+  doc = await getParty();
+  assert.strictEqual(doc.characters.length, 1, 'exactly one character landed from the first-write race');
+  assert.strictEqual(doc.serverRev, 1, 'exactly one rev bump for the first-write race');
+
   // Review 6131907752 fix 2 — a put that lands but loses its response
   // must answer ok, not 409. The SDK retries a lost response; the
   // retry fails ifMatch against the ETag the first attempt just
@@ -338,6 +379,88 @@ async function main() {
   doc = await getParty();
   assert.strictEqual(doc.characters.length, 1, 'the character landed');
   assert.strictEqual(doc.serverRev, 1, 'exactly one rev bump for the landed first write');
+
+  // Review 6134129556 fix 1 — the write-id ring (SYNC_PROTOCOL.md
+  // §5). The client sends one write id per flush; the server stamps
+  // it and keeps the last 10 in the doc. A retry of a flush that
+  // landed must be recognised by its id, not re-applied.
+  // (a) A flush lands, its response is lost, the retry re-POSTs the
+  // same write id with the stale baseRev: the server must ring-hit
+  // and answer 200 with the current doc, applying nothing twice.
+  // (On the old code the retry 409s and the client rebases the delta
+  // a second time: 37 becomes 30.)
+  store.clear();
+  etagCounter = 0;
+  r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  assert.strictEqual(r.status, 200, 'reseed must be 200');
+  r = await postWithId(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }], 'w-dup-1');
+  assert.strictEqual(r.status, 200, 'first flush must be 200');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 37, 'first flush dealt 7 (44 - 7)');
+  assert.strictEqual(doc.serverRev, 2, 'first flush bumped rev once');
+  r = await postWithId(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }], 'w-dup-1');
+  assert.strictEqual(r.status, 200, 'duplicate-id retry must be 200, got ' + r.status + ' ' + JSON.stringify(r.json));
+  assert.strictEqual(r.json.duplicate, true, 'retry is reported as a duplicate');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 37, 'the -7 applied exactly once (44 - 7), not twice');
+  assert.strictEqual(doc.serverRev, 2, 'no second rev bump for the duplicate');
+
+  // (b) A genuine loser — a different write id against a doc another
+  // writer has moved — still 409s. The ring must not over-match:
+  // this guards the duplicate branch above. (It passes on the old
+  // code too; its value is pinning the boundary, not the fix.)
+  r = await postWithId(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }], 'w-loser-1');
+  assert.strictEqual(r.status, 409, 'genuine loser must be 409, got ' + r.status);
+  assert.strictEqual(r.json.error, 'conflict', 'loser answers conflict');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 37, 'loser applied nothing');
+  assert.strictEqual(doc.serverRev, 2, 'loser bumped nothing');
+
+  // (c) Interleaved writer: our put lands, another writer lands on
+  // top of it (carrying our write id forward in the ring), then our
+  // put's lost response surfaces as a precondition failure. The
+  // re-read must find our id in the ring and answer 200 with the
+  // CURRENT doc — not 409, and not our stale working copy. (On the
+  // old round-1 code the re-read compared cur.doc.writeId, which is
+  // the other writer's, so it answered conflict and the client
+  // rebased the delta again. The other writer deals 3, not 7, so a
+  // re-applied -7 would be distinguishable: 34 is correct, 30 or 27
+  // would mean the delta ran twice.)
+  store.clear();
+  etagCounter = 0;
+  r = await post(0, [{ op: 'upsertCharacter', character: FIGHTER }]);
+  assert.strictEqual(r.status, 200, 'reseed must be 200');
+  landHook = function (landedBody) {
+    var d = JSON.parse(landedBody);
+    var f = d.characters.find(function (c) { return c.id === 'ch-fighter'; });
+    f.hp.current = 34; // 37 - 3: the other writer's own delta
+    d.serverRev = 3;
+    d.writeId = 'w-other-1';
+    d.writeIds = ['w-other-1', 'w-test-c'];
+    return JSON.stringify(d);
+  };
+  landThenFailNextPut = 'precondition';
+  r = await postWithId(1, [{ op: 'adjustHp', id: 'ch-fighter', delta: -7 }], 'w-test-c');
+  assert.strictEqual(r.status, 200, 'interleaved landed write must be 200, not 409, got ' + r.status + ' ' + JSON.stringify(r.json));
+  assert.strictEqual(r.json.serverRev, 3, 'response is the current doc, rev 3');
+  var rft = charByName(r.json, 'Test Fighter');
+  assert.strictEqual(rft.hp.current, 34, 'response carries the other writer\'s hp, not a re-applied delta');
+  doc = await getParty();
+  ft = charByName(doc, 'Test Fighter');
+  assert.strictEqual(ft.hp.current, 34, 'stored hp is the other writer\'s value');
+  assert.strictEqual(doc.serverRev, 3, 'stored rev is 3');
+
+  // (d) A present-but-invalid write id is a 400, not a silent
+  // server-generated replacement: a client bug that mints bad ids
+  // must fail loudly instead of losing dedupe silently.
+  r = await postWithId(3, [{ op: 'adjustHp', id: 'ch-fighter', delta: -1 }], 'bad id with spaces!');
+  assert.strictEqual(r.status, 400, 'invalid writeId must be 400, got ' + r.status);
+  assert.strictEqual(r.json.error, 'bad_write_id', 'error is bad_write_id');
+  doc = await getParty();
+  assert.strictEqual(doc.serverRev, 3, 'invalid writeId applied nothing');
 
   // Review 6131907752 fix 1b — clearDiceLog removes only the entries
   // the client had seen. The Fighter's log holds two rolls the client

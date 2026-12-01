@@ -43,13 +43,21 @@ Clients NEVER POST a whole document. A write is:
 
 ```
 POST /api/<store>   { "baseRev": <serverRev the client based its edit on>,
+                      "writeId": "<id for this flush — optional, see §5>",
                       "ops": [ <op>, ... ] }
 ```
 
 The server:
 1. Reads its own copy (or the empty default, serverRev 0).
-2. If `baseRev !== serverRev` → **409** `{ok:false, error:"conflict",
-   serverRev, writeId, ...current document}`. Nothing applied.
+2. If `writeId` is present and already in the document's write-id
+   ring → **200** with the current document and `duplicate: true`,
+   nothing applied. This is a retry of a flush that already landed
+   (its response was lost); it is checked BEFORE the baseRev check,
+   because the retry's baseRev is stale by design — our own write
+   moved the rev. A genuine loser is unaffected: its id was never
+   stamped, so it is not in the ring.
+   If `baseRev !== serverRev` → **409** `{ok:false, error:"conflict",
+   serverRev, writeId, writeIds, ...current document}`. Nothing applied.
 3. Validates each op. A malformed op (unknown type, missing/invalid
    fields) → **400**, nothing applied. A semantically rejected op
    (claim already held, upsert of a tombstoned id, duplicate roll uid)
@@ -68,7 +76,8 @@ The server:
    bump, return the current document.
 5. Returns the NEW document: `{ok:true, serverRev, writeId,
    updatedAt, ...doc, applied:[...], rejected:[...]}`. The client
-   adopts exactly what the server returns.
+   adopts exactly what the server returns. A duplicate answer (step
+   2) adds `duplicate: true` and `applied: []`.
 
 Legacy whole-document POSTs (a body with `characters` / `entries` /
 `tokens` at top level and no `ops`) fail closed with **409**
@@ -364,19 +373,60 @@ a racing first write (409 `conflict` with the current document);
 key still absent means a real failure, rethrown. No message match
 is used for this — there is nothing to match on.
 
-Lost response is NOT a conflict (1 Dec 2026, review 6131907752
-fix 2): a put can LAND and lose its response — the SDK retries on
-network errors, and the retry fails `ifMatch` against the ETag the
-first attempt just created. In both conflict branches (the
-precondition failure, and the first-write re-read) the server
-therefore checks the re-read doc's `writeId` against the writeId
-this put stamped: when they match, the write is ours — answer
-`ok` (and still update `versions.json`), not 409. Answering
-conflict there made the client rebase its ops onto a doc that
-already contained them and apply its HP delta a second time. A
-genuine loser is unaffected: its put never landed, so its writeId
-differs from the winner's and it still 409s (pinned by the
-API-level land-then-fail tests in `tests/party-api-test.js`).
+Write id per flush and the ring (1 Dec 2026, review 6134129556
+fix 1) — this REPLACES the 6131907752 lost-response rule (a
+single-writeId comparison in the two conflict branches), which
+still left the hole open on the browser→API hop: a commit that
+lands but whose response never reaches the browser ends in the
+client's `.catch`, the retry re-POSTs with the old baseRev, the
+server answers 409 with a doc that already contains the op, and
+the client — never having learned the new rev or writeId — merges
+its delta a second time (reviewer's repro: adopted 44, local 37
+after dealing 7, server 37 → merge gives local 30, re-diff
+adjustHp -7). The fix: the client generates one write id per
+flush and sends it in the POST; a retry of that flush re-sends
+the SAME id, never a fresh one. The server stamps it — validated:
+a string of 1–64 chars from `[A-Za-z0-9_-]`; a present-but-invalid
+id is a 400 `bad_write_id`; absent means an old client and the
+server generates one — and keeps the last 10 in the document as
+`writeIds`, newest first, carried forward on every write (a doc's
+ring always contains the ids of the writes it descends from).
+Then:
+- a POST whose id is already in the ring answers 200 with the
+  current doc and `duplicate: true`, applying nothing — checked
+  before the baseRev check (§2 step 2);
+- on a 409, a doc whose ring contains the pending flush's id is
+  treated by the client as a flushed adopt (adopt as flushed, no
+  merge, no re-send) — the fallback for a 409 produced without
+  the ring check;
+- the same ring check runs in both conflict branches of the
+  conditional put (precondition failure and first-write re-read):
+  when the re-read's ring contains this write's id, the write is
+  ours — answer ok with the CURRENT doc (not the working copy
+  computed before the other writer moved on), and still update
+  `versions.json`. The ring (not just the latest writeId) matters
+  here: another writer may have landed between our put and the
+  re-read, so the current writeId is theirs while ours is still in
+  the ring. Answering conflict there made the client rebase its
+  delta onto a doc that already contained it. A genuine loser is
+  unaffected: its id was never stamped, so it is not in the ring
+  and it still 409s.
+Ring size 10 covers any realistic retry window: a flush is
+retried within seconds, and ten accepted writes on the same store
+inside that window would need ten other writers landing at once.
+Eviction re-opens the hole for a flush whose id fell out of the
+ring before its retry arrived — accepted as a residual (see
+STATUS.md). The mechanism is general: all four stores share
+`commitOps`, so party, combat, map and rolls all stamp and
+ring-check; `api/visits.js` is out (a fire-and-forget beacon with
+no baseRev / retry / conflict path). The two `writeId ===
+working.writeId` checks from the first fix round are gone,
+replaced by the ring checks. Pinned by the API-level tests in
+`tests/party-api-test.js` (duplicate-id retry, genuine loser,
+interleaved writer, invalid writeId) and suite cases
+`sync-field-writeid-lost-response-retry`,
+`sync-field-writeid-409-ring-is-flushed`,
+`sync-field-writeid-genuine-loser-409s`.
 
 Weak ETags (live finding, 30 Nov 2026): `get()` returns the ETag
 from the edge response header, and the edge serves it WEAK

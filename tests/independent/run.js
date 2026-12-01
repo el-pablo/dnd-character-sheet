@@ -2593,6 +2593,105 @@ async function syncFieldDropEntrySurvivesFlushedAdopt(ctx) {
   };
 }
 
+// Review 6134129556 fix 1a — a flush that lands but whose response
+// is lost must NOT double-apply on retry. A deals 7 (44 -> 37); the
+// flush POST lands on the server, then its response is lost (the
+// promise rejects). The retry re-POSTs the SAME write id with the
+// stale baseRev: the server must ring-hit and answer 200 with the
+// current doc. On the old code the retry 409s, the client merges its
+// -7 delta onto the server's 37 and re-sends it — server ends at 30
+// (rev 3, 3 POSTs) instead of 37 (rev 2, 2 POSTs).
+async function syncFieldWriteidLostResponseRetry(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 2 ? true : null;
+    }, 10000, 'the lost flush and its retry to both be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6134129556 fix 1b — a 409 whose document ring contains the
+// pending flush's write id is a flushed adopt, not a conflict. B
+// deals 7 from a current baseline (44 -> 37); the server applies the
+// flush, then answers 409 with the live doc instead of 200. The
+// client's 409 handler must see its own id in the ring and adopt as
+// flushed, with no retry. On the old code the 409 merges the -7
+// delta onto the server's 37 and re-sends it — server ends at 30
+// (rev 3, 2 POSTs) instead of 37 (rev 2, 1 POST).
+async function syncFieldWriteid409RingIsFlushed(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is B's
+  // debounced flush, and it must be the one answered 409.
+  fc.forceConflictNextPost('party');
+  syncDmDamage(b, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(b).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the ring-hit adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6134129556 fix 1c — a genuine loser (a write id that is NOT
+// in the ring, against a doc another writer has moved) still 409s.
+// Two writers POST the same baseRev with different write ids:
+// exactly one 200s, the other 409s, and only the winner's -7 lands.
+// (A guard test: it passes on the old code too — its value is
+// pinning the boundary so the ring cannot over-match and swallow a
+// real conflict. It fails if the server ever answers 200-duplicate
+// for an id it never stamped.)
+async function syncFieldWriteidGenuineLoser409s(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var fighterId = syncCharByName(a, 'Test Fighter').id;
+  var baseRev = fc.store.party.serverRev;
+  var pA = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, writeId: 'w-genuine-a', ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var pB = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, writeId: 'w-genuine-b', ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var res = await Promise.all([pA, pB]);
+  var statuses = [res[0].status, res[1].status].sort().join(',');
+  var f = syncServerChars(ctx, 'Test Fighter');
+  ctx.actual = {
+    statuses: statuses,
+    serverRev: fc.store.party.serverRev,
+    serverHp: (f.hp || {}).current,
+  };
+}
+
 // Review 6131907752 minor (c) — newCharacter() keys must be a subset
 // of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
 // field the sheet carries but the sync whitelist omits cannot
@@ -2640,6 +2739,9 @@ var SYNC_SCENARIOS = {
   'sync-field-ifmatch-cas': syncFieldIfmatchCas,
   'sync-field-first-write-race': syncFieldFirstWriteRace,
   'sync-field-drop-entry-survives-flushed-adopt': syncFieldDropEntrySurvivesFlushedAdopt,
+  'sync-field-writeid-lost-response-retry': syncFieldWriteidLostResponseRetry,
+  'sync-field-writeid-409-ring-is-flushed': syncFieldWriteid409RingIsFlushed,
+  'sync-field-writeid-genuine-loser-409s': syncFieldWriteidGenuineLoser409s,
   'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 
