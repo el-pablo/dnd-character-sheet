@@ -264,12 +264,17 @@
      on every attempt was itself a lost update (review 6138270326
      fix 1): the retry's snapshot was the post-edit state, so the
      ring-landed merge saw no local diff and the meanwhile edit
-     vanished. It moves exactly once per rebase: adoptPartyDoc
-     refreshes it to the post-adopt local state whenever the id
-     survives an adopt, because that adopt already folded the pending
-     ops into local against the new baseline — without the move, the
-     next merge would apply my delta a second time. Cleared with
-     the id. */
+     vanished. It moves only by REBASE, never by refresh (review
+     6140222628 fix 1): on a plain-merge adopt that keeps the flush
+     id alive, adoptPartyDoc rebases it — mergeParty(baseline,
+     serverDoc, snapshot) — so it keeps describing exactly the
+     state the frozen ops produce against the newly adopted doc.
+     Refreshing it to the post-adopt local state instead (the
+     6138270326 refinement) folded edits made during the POST
+     flight into the snapshot, so they vanished with "Saved to
+     cloud" when the frozen retry ring-landed. On alreadyMine the
+     snapshot is left alone, and a ring-landed adopt spends the id,
+     so it never moves there either. Cleared with the id. */
   var partyFlushSnapshot = null;
   /* The party as loaded from localStorage, before any edit this
      session: the baseline a first adopt merges against when this
@@ -424,6 +429,22 @@
           });
         }
       } else {
+        /* Rebase the mint snapshot, not local (review 6140222628
+           fix 1): the snapshot must describe the state the FROZEN
+           ops produce, and the adopt just moved the server doc
+           underneath it. Rebasing it — mergeParty(baseline,
+           serverDoc, snapshot) — folds the other writer's delta
+           into it while keeping exactly my frozen delta, so the
+           ring-landed merge later still sees edits made since the
+           POST as a local diff. Refreshing it to the post-adopt
+           local state instead (the 6138270326 refinement) folded
+           those edits INTO the snapshot, so they vanished with
+           "Saved to cloud" when the frozen retry ring-landed. On
+           alreadyMine the snapshot is left alone: the doc already
+           contains my edits, so nothing moved underneath it. */
+        if (partyFlushWriteId && partyFlushSnapshot) {
+          partyFlushSnapshot = { characters: mergeParty(baseline, serverDoc, syncClone(partyFlushSnapshot.characters)), ruleset: partyFlushSnapshot.ruleset };
+        }
         state.characters = mergeParty(baseline, serverDoc, state.characters);
       }
       /* Ruleset: adopt the server's unless this session changed it
@@ -460,25 +481,6 @@
       partyFlushOps = null;
       partyFlushSnapshot = null;
       if (!partyPending) { noteSaved(); setStatus('Saved to cloud • ' + timeNow()); }
-    }
-    /* Rebase the snapshot (review 6138270326 fix 1, refinement):
-       when the flush id SURVIVES this adopt, the adopt just rebased
-       local onto the server doc — the pending ops are already folded
-       into local against the new baseline, so the snapshot must move
-       to the post-adopt local state. Otherwise the next merge would
-       measure local against the mint-time snapshot and apply my
-       delta a second time: a genuine-409 retry (B deals 5, 409s,
-       adopts 37, retries -5, and the 200 merges -7 against the
-       mint-time 39 onto 32, landing 25) and a poll adopt while the
-       POST was in flight both double-counted. The freeze still holds
-       where it matters: no adopt happens between a lost response and
-       its retry, so a ring-hit retry still merges against the
-       mint-time snapshot and the meanwhile edit survives. A
-       ring-landed adopt clears the id above, so it never refreshes;
-       the op list stays frozen throughout — only the merge baseline
-       moves, and only on a rebase. */
-    if (partyFlushWriteId) {
-      partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
     }
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as

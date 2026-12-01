@@ -550,21 +550,45 @@ diff — the -3 is gone with "Saved to cloud". The fix freezes the
 attempt under the id: the op list and snapshot are stored when the
 id is minted, and retries and the beacon re-send that exact body.
 Edits made in the meantime wait until the id resolves, then go
-under a fresh id. The snapshot moves exactly once per rebase, and
-only there: when an adopt keeps the flush id alive, the adopt has
-already folded the pending ops into local against the new baseline,
-so `adoptPartyDoc` refreshes the snapshot to the post-adopt local
-state — without that move the next merge would apply my delta a
-second time (a genuine-409 retry, or a poll adopt while the POST was
-in flight, both double-counted: the suite's monotonic-adopt case
-first caught it as server 25, rev 4, 4 POSTs). A ring-landed adopt
-spends the id, so it never refreshes — and no adopt happens between
-a lost response and its retry, so the freeze still holds where it
-matters. (The server rejects an upsert for a tombstoned id, so a
-frozen op can never resurrect a character another browser deleted
-while the attempt was uncertain.) Pinned by suite case
-`sync-field-writeid-frozen-attempt` (fails on the old code as
-server 37, A 37, where 34 is expected). Second, a poll
+under a fresh id. The snapshot moves only by REBASE, never by
+refresh (1 Dec 2026, review 6140222628 fix 1): on a plain-merge
+adopt that keeps the flush id alive, `adoptPartyDoc` rebases it —
+`mergeParty(baseline, serverDoc, snapshot)` — so it keeps
+describing exactly the state the frozen ops produce against the
+newly adopted doc. The previous rule (review 6138270326
+refinement) refreshed it to the post-adopt local state, on the
+premise that the adopt had already folded the pending ops into
+local — but that premise holds only when nothing was edited after
+the mint. An edit made during the POST flight was folded INTO the
+snapshot, so the ring-landed merge saw no local diff and it
+vanished with "Saved to cloud": B lands -5 (39), A deals 7 (mint
+[-7], snapshot 37), the POST 409s, A deals 3 during the flight
+(local 34), the 409 adopt merges local to 29 and refreshes the
+snapshot to 29, the frozen retry lands at 32, and the ring-landed
+merge against 29 gives 32 with nothing pending — server 32, A 32,
+where 29 is expected. The same loss happens through a poll adopt
+(A's POST application delayed, B lands -5, A deals 3, a fight-mode
+tick adopts B's doc before A's POST applies). With the rebase the
+snapshot becomes 32 on either adopt, the ring-landed merge keeps
+the -3 as a local diff, and the chained flush lands it under a
+fresh id. On `alreadyMine` the snapshot is left alone: the doc
+already contains my edits, so nothing moved underneath it — a
+poll whose GET predates the landing comes back at equal rev and
+takes `alreadyMine`, which the old refresh also moved. A
+ring-landed adopt spends the id, so the snapshot never moves
+there either. The genuine-409 double-count the refresh was added
+for is still covered: the rebase keeps the snapshot's delta
+exactly the frozen ops, so the retry's 200 merges against the
+rebased snapshot instead of the mint-time one (the suite's
+monotonic-adopt case first caught the un-refreshed form as server
+25, rev 4, 4 POSTs). (The server rejects an upsert for a
+tombstoned id, so a frozen op can never resurrect a character
+another browser deleted while the attempt was uncertain.) Pinned
+by suite cases `sync-field-writeid-frozen-attempt` (fails on the
+old code as server 37, A 37, where 34 is expected),
+`sync-field-writeid-rebase-mint-snapshot-409` and
+`sync-field-writeid-rebase-mint-snapshot-poll` (both fail on the
+old code as server 32, A 32, where 29 is expected). Second, a poll
 that adopts a newer doc before the delayed 200 arrives
 double-applies the other writer's delta: A's POST lands at rev 2
 but its response is slow, B lands at rev 3 (32), A's poll adopts
@@ -577,7 +601,12 @@ adopted one is ignored (its `rejected` handling still runs), on
 POST responses and polls alike — a slow poll GET overtaking a newer
 adopt is covered the same way. Pinned by suite case
 `sync-field-writeid-monotonic-adopt` (fails on the old code as
-server 27, rev 4, 5 POSTs). The duplicate branch's `writeVersions`
+server 27, rev 4, 5 POSTs). The monotonic guard exists only for
+party: combat, map and rolls adopts can still regress on a delayed
+response. Their ops are absolute or uid-deduped, so the damage is
+a transient revert plus a re-send rather than a double-apply, and
+it is recorded as a residual in PR #3's list, next to the ring-hit
+revert shape for those stores. The duplicate branch's `writeVersions`
 call is pinned by an API-level assertion in
 `tests/party-api-test.js` (versions rewound one rev behind, brought
 current by the duplicate retry).
