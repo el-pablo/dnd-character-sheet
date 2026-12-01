@@ -240,6 +240,19 @@
      when the op list empties, or when an adopt leaves nothing
      pending. A later flush always mints a fresh id. */
   var partyFlushWriteId = null;
+  /* The party as it stood when the flush behind partyFlushWriteId
+     was POSTed (review 6136246335 fix 2): the state whose ops the
+     POST carried. When the server doc's ring holds the id, the flush
+     landed — and the doc may also hold writes other browsers made
+     after mine, so a flushed adopt (keep local as-is) would silently
+     revert them. Instead adoptPartyDoc merges against this snapshot:
+     mergeParty(snapshot, serverDoc, local) keeps edits made since
+     the POST and adopts the other writers' changes. Set wherever the
+     id is minted or the POST/beacon is sent; cleared with the id.
+     Residual (accepted, see SYNC_PROTOCOL.md §5): two back-to-back
+     uncertain attempts under one id leave it unclear which snapshot
+     landed. */
+  var partyFlushSnapshot = null;
   /* The party as loaded from localStorage, before any edit this
      session: the baseline a first adopt merges against when this
      session already made edits (the edit set is diff(baseline,
@@ -271,7 +284,23 @@
      already holds (a stale versions poll fetching my own last write)
      — detected by serverRev + writeId matching what is already
      adopted. In both cases server tombstones still drop the character
-     locally: a delete always wins. */
+     locally: a delete always wins.
+     A third case DOES merge, but against the POST-time snapshot,
+     not the adopted baseline (review 6136246335 fixes 1+2): when
+     partyFlushWriteId is set and the doc's writeIds ring holds it,
+     the pending flush LANDED — whatever the response path was (a
+     200, a 409, or a poll that arrived while the response was in
+     flight). Merging against the old baseline would rebase my own
+     delta onto a server HP that already includes it (the in-combat
+     poll double-apply), and a flushed adopt would keep local state
+     that lacks writes other browsers made after mine (silently
+     reverting them). mergeParty(snapshot, serverDoc, local) does
+     neither: the snapshot is the state whose ops the POST carried,
+     so local edits relative to it are exactly the edits made since
+     the POST. When the response document IS my flush's result
+     (j.writeId === partyFlushWriteId) this merge reduces to the
+     flushed adopt, server-generated drop entries included
+     (mergePartyChar folds server-only dice entries in). */
   function adoptPartyDoc(j, rejected, opts) {
     var serverDoc = partyDocFrom(j);
     var activeBefore = state.activeId ? activeChar() : null;
@@ -301,6 +330,7 @@
         showToast('Character removed', '—', droppedNames.join(', ') + ' was deleted on another browser, so it is gone here too.', '');
       }
     }
+    var ringLanded = false;
     if (!partyAdopted && !partyPending) {
       /* Fresh load, no edits this session: server wins wholesale. */
       state.characters = serverDoc.characters.map(ensureShape);
@@ -309,9 +339,18 @@
       origSave();
     } else {
       var baseline = partyAdopted || partyLoadBaseline || { characters: [], deletedCharacters: [], ruleset: '5e2014' };
+      /* Ring-landed flush (review 6136246335 fixes 1+2): the pending
+         flush's id is in the doc's ring, so the flush LANDED — on
+         any response path, including a poll that arrived while the
+         response was in flight. Merge against the POST-time
+         snapshot (see the header comment), not the old baseline. */
+      ringLanded = !!(partyFlushWriteId && partyFlushSnapshot &&
+        Array.isArray(j.writeIds) && j.writeIds.indexOf(partyFlushWriteId) !== -1);
       var alreadyMine = !!(opts && opts.flushed) ||
         !!(partyAdopted && j.serverRev !== undefined && +j.serverRev === partyServerRev && (j.writeId || null) === (partyWriteId || null));
-      if (alreadyMine) {
+      if (ringLanded) {
+        state.characters = mergeParty(partyFlushSnapshot, serverDoc, state.characters);
+      } else if (alreadyMine) {
         /* This document already contains my edits (see the header
            comment): no merge — keep the live local state, dropping
            only characters the server tombstoned. The re-diff below
@@ -357,8 +396,11 @@
       } else {
         state.characters = mergeParty(baseline, serverDoc, state.characters);
       }
-      /* Ruleset: adopt the server's unless this session changed it. */
-      if ((state.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
+      /* Ruleset: adopt the server's unless this session changed it
+         since the baseline it is measured against — the POST-time
+         snapshot on the ring-landed path, the adopted doc otherwise. */
+      var rulesetBaseline = ringLanded ? partyFlushSnapshot : baseline;
+      if ((state.ruleset || '5e2014') === (rulesetBaseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
       if (state.activeId && !activeChar()) state.activeId = null;
       origSave();
     }
@@ -371,8 +413,23 @@
        once an adopt leaves nothing pending, the flush it belonged to
        is confirmed on the server (or superseded), so a later flush
        must mint a fresh id — reusing a stale one would ring-hit on
-       the server and answer 200 without applying the new ops. */
-    if (!partyPending) partyFlushWriteId = null;
+       the server and answer 200 without applying the new ops. The
+       snapshot goes with the id: it describes the flush the id
+       belonged to, and a stale snapshot would merge a later adopt
+       against the wrong baseline. */
+    if (!partyPending) { partyFlushWriteId = null; partyFlushSnapshot = null; }
+    if (ringLanded) {
+      /* The landed flush's id is spent even when edits made since
+         the POST are still pending: the ops it carried are on the
+         server, and the remaining ops are NEW edits, which must go
+         under a fresh id — reusing this one would ring-hit and
+         answer 200 without applying them. The save the poll (or the
+         retry) just confirmed is reflected in the status when
+         nothing is left pending. */
+      partyFlushWriteId = null;
+      partyFlushSnapshot = null;
+      if (!partyPending) { noteSaved(); setStatus('Saved to cloud • ' + timeNow()); }
+    }
     /* Mark diceLog entries that arrived with this adopt (a roll
        another browser made since this browser last saw the party) as
        this-session rolls — except on the first adopt (see above). */
@@ -435,6 +492,7 @@
     if (!d.ops.length) {
       partyPending = false;
       partyFlushWriteId = null;
+      partyFlushSnapshot = null;
       setStatus('Saved to cloud • ' + timeNow());
       setExplainer();
       return Promise.resolve(true);
@@ -444,17 +502,23 @@
     setStatus('Saving to cloud…');
     /* One id per flush, kept across retries: a lost response
        re-POSTs the same id, so the server recognises the retry as
-       the same flush (ring hit) instead of a new write. */
+       the same flush (ring hit) instead of a new write. Snapshot
+       the state this POST carries (review 6136246335 fix 2): the
+       ring-landed adopt merges against it. */
     if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
+    partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
     return postJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId }).then(function (res) {
       partyInFlight = false;
       var j = res.j;
       /* A 409 whose document ring contains this flush's write id
          means the flush already landed and its response was lost
-         (review 6134129556 fix 1): treat it exactly like a 200 —
-         adopt as flushed, do NOT merge and re-send. The server
-         answers 200 for the same case when it sees the id first, so
-         this branch is the fallback for a 409 produced without the
+         (review 6134129556 fix 1): treat it exactly like a 200.
+         adoptPartyDoc sees the id in the ring and merges against
+         the POST-time snapshot (review 6136246335 fix 2) instead
+         of a flushed adopt, so writes other browsers made after
+         mine are adopted rather than reverted. The server answers
+         200 for the same case when it sees the id first, so this
+         branch is the fallback for a 409 produced without the
          ring check. */
       var ringHit = res.status === 409 && j && j.error === 'conflict' &&
         partyFlushWriteId && Array.isArray(j.writeIds) && j.writeIds.indexOf(partyFlushWriteId) !== -1;
@@ -463,12 +527,19 @@
         partyConflict = false;
         partyConflictAttempts = 0;
         partyRetryDelay = 2000;
-        /* The response document already contains the ops just flushed:
-           adopt it as the new baseline WITHOUT merging (see
-           adoptPartyDoc) — merging would rebase my own delta onto a
-           server HP that already includes it. */
+        /* The response document already contains the ops just flushed.
+           adoptPartyDoc merges it against the POST-time snapshot
+           when the doc's ring holds this flush's id (review
+           6136246335 fix 2) — which, when the response IS this
+           flush's result, reduces to the flushed adopt: the merge
+           keeps the local state, the new document only becoming the
+           baseline for the re-diff (which then holds only edits
+           made DURING the flush). A plain merge against the old
+           baseline would rebase my own delta onto a server HP that
+           already includes it. */
         adoptPartyDoc(j, j.rejected, { flushed: true });
         partyFlushWriteId = null;
+        partyFlushSnapshot = null;
         noteSaved();
         if (partyPending) {
           var d2 = diffParty(partyAdopted, state.characters, state.ruleset);
@@ -628,8 +699,12 @@
     if (!d.ops.length) return false;
     /* The beacon carries the same per-flush id: if it lands, a later
        flush of the same still-pending ops reuses the id and the
-       server ring-hits instead of applying them twice. */
+       server ring-hits instead of applying them twice. Snapshot
+       the state it carries, as at POST time: a poll that arrives
+       while the page stays alive can ring-land on this id before
+       any retry POSTs. */
     if (!partyFlushWriteId) partyFlushWriteId = newWriteId();
+    partyFlushSnapshot = { characters: syncClone(state.characters), ruleset: state.ruleset || '5e2014' };
     return sendBeaconJson('/api/party', { baseRev: partyServerRev, ops: d.ops, writeId: partyFlushWriteId });
   }
   registerSyncStore({

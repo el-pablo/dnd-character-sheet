@@ -2692,6 +2692,97 @@ async function syncFieldWriteidGenuineLoser409s(ctx) {
   };
 }
 
+// Review 6136246335 fix 1 — a poll that lands in the lost-response
+// retry window must NOT double-apply. A deals 7 (44 -> 37); the
+// flush POST lands on the server, then its response is lost. In
+// combat the poller runs every 4s and has no pending-id gate, so a
+// tick before the 2s retry fetches the doc that already contains
+// the -7. On the old code the poll merges the -7 delta onto the
+// server's 37 (local 30), the retry ring-hits and keeps 30, and the
+// re-diff sends adjustHp -7 again — server ends at 30 (rev 3, 3
+// POSTs) instead of 37 (rev 2, 1 POST). The poller is stopped and
+// the tick is driven by hand so the timing is deterministic.
+async function syncFieldWriteidPollDoubleApply(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so the poller fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick before the 2s retry fires: the versions poll sees
+  // the moved rev and partyFetchIfMoved adopts the landed doc.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the poll adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6136246335 fix 2 — a ring hit can revert another browser's
+// write. A deals 7 (44 -> 37); the flush POST lands on the server,
+// then its response is lost. B deals 5 from the same baseline:
+// B's flush 409s (genuine conflict), rebases onto A's 37 and
+// retries, landing at 32 (rev 3). A's retry then re-POSTs the SAME
+// write id: the server ring-hits and answers 200 with the doc at
+// 32. On the old code the flushed adopt keeps A at 37 and the
+// re-diff sends adjustHp +5 — server ends at 37 (rev 4, 5 POSTs),
+// B's damage gone with no warning. The fix merges against the
+// POST-time snapshot, so A adopts 32 and sends nothing more.
+async function syncFieldWriteidRingHitKeepsOtherWriter(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'A\'s lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // B deals 5 before A's 2s retry fires: B's flush 409s on the
+  // moved rev, rebases and retries onto 32.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 10000, 'B\'s rebased write to land at rev 3');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after A\'s retry ring-hits');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
 // Review 6131907752 minor (c) — newCharacter() keys must be a subset
 // of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
 // field the sheet carries but the sync whitelist omits cannot
@@ -2742,6 +2833,8 @@ var SYNC_SCENARIOS = {
   'sync-field-writeid-lost-response-retry': syncFieldWriteidLostResponseRetry,
   'sync-field-writeid-409-ring-is-flushed': syncFieldWriteid409RingIsFlushed,
   'sync-field-writeid-genuine-loser-409s': syncFieldWriteidGenuineLoser409s,
+  'sync-field-writeid-poll-double-apply': syncFieldWriteidPollDoubleApply,
+  'sync-field-writeid-ring-hit-keeps-other-writer': syncFieldWriteidRingHitKeepsOtherWriter,
   'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 

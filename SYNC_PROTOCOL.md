@@ -428,6 +428,74 @@ interleaved writer, invalid writeId) and suite cases
 `sync-field-writeid-409-ring-is-flushed`,
 `sync-field-writeid-genuine-loser-409s`.
 
+Ring check on every adopt, and the POST-time snapshot (1 Dec
+2026, review 6136246335 fixes 1+2) — the ring was only consulted
+in the flush response handler, which left two holes. First, a poll
+that lands in the lost-response retry window still double-applied:
+in combat the poller runs every 4s with no pending-id gate, so it
+fetches the doc that already contains the flushed op, `alreadyMine`
+is false because the rev moved, and the merge rebases the delta a
+second time (adopted 44, server 37, local 37 → 30; the retry then
+ring-hits, keeps 30, and the re-diff sends adjustHp -7 again).
+Second, a ring hit could silently revert another writer: a
+duplicate 200, the client-side 409 ring hit, or the server's
+ring-hit conflict branches return the CURRENT doc, which can hold
+writes that landed after mine, and the flushed adopt keeps local
+state that lacks them, so the next diff emits ops that undo them
+(A at 37 keeps 37 and re-sends +5; B's -5 is gone with no
+warning). The fix: the client checks the ring on EVERY party
+adopt, not just the POST response — if `partyFlushWriteId` is set
+and the doc's `writeIds` contains it, the flush landed, whatever
+the response path was (a 200, a 409, or a poll that arrived while
+the response was in flight, including a beacon that landed while
+the page stayed alive). The adopt then merges against the
+POST-time snapshot (`state.characters` + ruleset as sent, kept
+with the id and refreshed on every POST/beacon attempt) instead of
+the old baseline: `mergeParty(snapshot, serverDoc, local)` keeps
+edits made since the POST and adopts the other writers' changes.
+When the response document IS this flush's result
+(`j.writeId === partyFlushWriteId`) the merge reduces to the
+flushed adopt, server-generated drop entries included
+(`mergePartyChar` folds server-only dice entries in). The landed
+id is spent even when edits made since the POST are still pending:
+those are new ops and must go under a FRESH id — reusing the
+landed one would ring-hit and answer 200 without applying them.
+The adopt also confirms the save in the status when nothing is
+left pending (before this, a poll-confirmed flush left the status
+stuck on "Not saved to cloud — retrying"). Residual, accepted:
+two back-to-back uncertain attempts under one id leave it unclear
+which snapshot landed. Combat, map and rolls are NOT changed
+here: their ops are absolute or uid-deduped, so a poll cannot
+double-apply them — and on this branch their flushes are still
+diff-based, so the ring-hit revert shape exists for them in
+principle; PR #3's recorded intents remove the re-diff there, so
+it is recorded as a residual rather than fixed twice. Pinned by
+suite cases `sync-field-writeid-poll-double-apply` (fails on the
+old code as server 30, rev 3, 3 POSTs) and
+`sync-field-writeid-ring-hit-keeps-other-writer` (fails on the old
+code as server 37, rev 4, 5 POSTs).
+
+Client-side 409 ring-hit branch, unreachable in practice
+(review 6136246335 minor): the 409 ring-hit branch in each of the
+four stores is effectively unreachable against this server — an id
+in the ring always gets the 200 duplicate first, because the ring
+check runs before the baseRev check. It stays as a fallback for a
+409 produced without the ring check, and
+`sync-field-writeid-409-ring-is-flushed` pins the fallback, not a
+real server path.
+
+Duplicate branch updates `versions.json` (review 6136246335
+minor): the `commitOps` duplicate branch used to return `ok`
+without calling `writeVersions`, so a landed attempt that died
+before its versions write left `versions.json` one rev behind
+until the next write and other browsers did not see the change.
+Now that the rev guard exists the call is idempotent, so the
+duplicate branch calls
+`writeVersions(store, serverRevOf(doc), doc.writeId)` too.
+`tests/cloud-harness-test.js` is deleted in the same change: it
+hardcoded the production URL and POSTed an empty party in its
+`finally`, so it still wrote to production on every run.
+
 Weak ETags (live finding, 30 Nov 2026): `get()` returns the ETag
 from the edge response header, and the edge serves it WEAK
 (`W/"..."`) for some blobs while the API stores the strong form
