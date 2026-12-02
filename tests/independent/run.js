@@ -3262,10 +3262,12 @@ async function syncIntentHealFullHpVsDamage(ctx) {
       return f && f.hp && f.hp.current === 42 ? true : null;
     }, 10000, 'server party to hold the damage AND the heal (Fighter 42 HP)');
   } catch (e) { /* fall through to the actuals below */ }
-  // B does not adopt the healed HP: the party is only polled during
-  // a fight (partyFetchIfMoved returns early otherwise), so B's local
-  // HP stays 37 by design. The heal surviving is a server fact (42)
-  // and A's local fact (aHp 42, via the post-flush reconciliation).
+  // B does not adopt the healed HP here: both pollers are stopped for
+  // this case, so B's local HP stays 37. (Before 1 Dec 2026 the party
+  // was only polled during a fight, which would also have left B at
+  // 37; that gate is gone — see sync-party-polled-out-of-fight.) The
+  // heal surviving is a server fact (42) and A's local fact (aHp 42,
+  // via the post-flush reconciliation).
   await sleep(300);
   var serverF = syncServerChars(ctx, 'Test Fighter') || {};
   var aF = syncCharByName(a, 'Test Fighter') || {};
@@ -3367,6 +3369,562 @@ async function syncIntentSlotSpendVsDamage(ctx) {
     serverHp: (serverW.hp || {}).current, serverTemp: (serverW.hp || {}).temp,
     aHp: (aW.hp || {}).current, aSlots3Used: ((aW.spellSlots || {})['3'] || {}).used,
     bHp: (bW.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Polling (1 Dec 2026): B damages the Fighter with no encounter
+// running; A's next tick picks it up without a reload. FAILS on the
+// old code (partyFetchIfMoved returned early outside a fight, so A
+// stayed at 44 until a reload).
+async function syncPartyPolledOutOfFight(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    var f = syncCharByName(a, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'A to adopt B\'s damage outside combat');
+  await sleep(100);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Typing survives a remote edit (review of PR #4, 1 Dec 2026): A has
+// the Fighter's Notes textarea focused with an uncommitted value when
+// B deals 7 damage out of combat. A's tick must NOT re-render the
+// sheet under the typing — the render is deferred until focus moves
+// — the blur must commit the text to the LIVE character object
+// (bindings resolve by id), and the flush + next poll must carry the
+// text to the server and back. FAILS on the old code: the tick
+// re-renders while typing, so the textarea node is replaced before
+// change fires (deferred is false); the text only comes back a poll
+// later via the server, so the sheet shows the stale value in
+// between.
+async function syncTypingSurvivesRemoteEdit(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A opens the Fighter and focuses the Notes textarea, typing an
+  // uncommitted value (no change event yet — exactly like a player
+  // mid-sentence). The Fighter's notes start empty, so the section
+  // is unlocked and the textarea is rendered.
+  syncOpenSheet(a, 'Test Fighter');
+  var notes = a.doc.querySelectorAll("[data-f='notes']");
+  if (!notes.length) throw new Error('notes textarea not found');
+  var ta = notes[0];
+  var typed = 'Born in the north, sworn to the road.';
+  ta.value = typed;
+  ta.focus();
+  // B (DM) deals 7 damage out of combat; A ticks while still typing.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  // The tick must NOT have re-rendered: the same textarea node is
+  // still in the DOM, still focused, still holding the text.
+  var stillThere = a.doc.querySelectorAll("[data-f='notes']")[0] === ta;
+  var stillFocused = a.runInCtx('document.activeElement && document.activeElement.tagName === "TEXTAREA"');
+  var stillTyped = ta.value === typed;
+  // Blur commits the text: a real browser fires change on blur; the
+  // harness dispatches it explicitly. The handler must write to the
+  // live object (resolved by id), not the detached pre-adopt clone.
+  // The change handler also flushes the deferred render at once (it
+  // is the commit point), so the sheet shows the typed text with the
+  // damage adopted without waiting for the next tick.
+  ta.blur();
+  ta.dispatch('change');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.notes === typed ? true : null;
+  }, 10000, 'server party to hold A\'s typed notes');
+  // The next tick flushes the deferred render and adopts the server
+  // doc: the sheet must show the typed text with the damage adopted.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  // Once the notes are non-empty the section locks (isLocked derives
+  // locked from non-emptiness), so the re-rendered sheet shows them
+  // as a collapsed preview, not a textarea — assert on the sheet
+  // text, not on a textarea value.
+  ctx.actual = {
+    deferred: stillThere && stillFocused && stillTyped,
+    serverNotes: serverF.notes || '',
+    aNotes: aF.notes || '',
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    sheetShowsNotes: a.sheetText().indexOf(typed) !== -1,
+    toastShowsRefresh: a.getToast().indexOf('Sheet refreshed') === 0,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Polling pauses while the tab is hidden (1 Dec 2026): with a fight
+// running the tick interval is 4s, so a hidden tab that kept polling
+// would show a versions poll within 5s. A hides through the real
+// visibilitychange wiring — the handler must stop the poller — so
+// versionsPolls stays flat for 5s; showing again through
+// visibilitychange ticks immediately and resumes the loop. FAILS on
+// the old code (the 4s timer fires while hidden, so versionsPolls
+// rises). The old version of this case called stopPoller/startPoller
+// by hand, so it tested only the guard in scheduleSyncTick, never
+// the handlers themselves.
+async function syncPollerPausesWhenHidden(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  // No stopPoller() by hand here: the 4s timer is armed while the
+  // fight runs, and the case must prove the visibilitychange handler
+  // itself stops it — with stopPoller() called first the case passes
+  // on the pre-PR cloud.js too (review of PR #4, 1 Dec 2026).
+  var base = a.runInCtx('window.DND_SYNC.stats()').versionsPolls;
+  a.runInCtx('document.hidden = true; document.dispatch("visibilitychange");');
+  await sleep(5000);
+  var hiddenPolls = a.runInCtx('window.DND_SYNC.stats()').versionsPolls - base;
+  a.runInCtx('document.hidden = false; document.dispatch("visibilitychange");');
+  await waitFor(function () {
+    return a.runInCtx('window.DND_SYNC.stats()').versionsPolls > base ? true : null;
+  }, 8000, 'polling to resume once visible');
+  var resumed = a.runInCtx('window.DND_SYNC.stats()').versionsPolls > base;
+  // Let the show handler's syncTickNow().then(scheduleSyncTick) land
+  // before stopping the poller, or the reschedule can arm a 4s timer
+  // after cleanup and the process never exits on a --only run.
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller(); document.hidden = false;');
+  ctx.actual = { hiddenPolls: hiddenPolls, resumed: resumed };
+}
+
+// Show-then-hide (review of PR #4, 1 Dec 2026): the show handler's
+// syncTickNow().then(scheduleSyncTick) is still in flight when the
+// tab hides again (a quick alt-tab). stopSyncPoller() finds no timer
+// to clear, so without the hidden guard in scheduleSyncTick the
+// .then re-arms the timer and the hidden tab polls on every
+// interval. Hide, then show and hide again inside one task so the
+// .then cannot land between them, and assert versionsPolls stays
+// flat for 9 s (two 4 s intervals). FAILS on the old code
+// (versionsPolls rises by 2 in 9 s).
+async function syncPollerShowThenHide(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  // No stopPoller() by hand here either: the 4s timer is armed while
+  // the fight runs, and the case must prove the guard in
+  // scheduleSyncTick itself stops the re-arm.
+  a.runInCtx('document.hidden = true; document.dispatch("visibilitychange");');
+  await sleep(100);
+  // One task: the show tick starts (its versions poll is counted
+  // synchronously) but its .then(scheduleSyncTick) cannot run
+  // before the second hide lands.
+  a.runInCtx('document.hidden = false; document.dispatch("visibilitychange"); document.hidden = true; document.dispatch("visibilitychange");');
+  await sleep(100);
+  var base = a.runInCtx('window.DND_SYNC.stats()').versionsPolls;
+  await sleep(9000);
+  var hiddenPolls = a.runInCtx('window.DND_SYNC.stats()').versionsPolls - base;
+  a.runInCtx('document.hidden = false; document.dispatch("visibilitychange");');
+  await waitFor(function () {
+    return a.runInCtx('window.DND_SYNC.stats()').versionsPolls > base ? true : null;
+  }, 8000, 'polling to resume once visible');
+  var resumed = a.runInCtx('window.DND_SYNC.stats()').versionsPolls > base;
+  // Let the show handler's syncTickNow().then(scheduleSyncTick) land
+  // before stopping the poller, or the reschedule can arm a 4s timer
+  // after cleanup and the process never exits on a --only run.
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller(); document.hidden = false;');
+  ctx.actual = { hiddenPolls: hiddenPolls, resumed: resumed };
+}
+
+// Focus survives a deferred sheet render (review of PR #4, 1 Dec
+// 2026): A is typing in Notes when B's damage arrives, so the
+// render is deferred; A tabs to the Features textarea and the Notes
+// change commits, flushing the render while Features is focused.
+// The flush must restore focus to the Features textarea in the
+// re-rendered sheet, not drop it onto the detached node. FAILS on
+// the old code (activeElement is still the detached Features node,
+// so it is not the freshly rendered textarea).
+async function syncFocusRestoredAfterSheetRefresh(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A opens the Fighter and focuses the Notes textarea, typing an
+  // uncommitted value (no change event yet — exactly like a player
+  // mid-sentence). Notes and Features both start empty, so both
+  // sections are unlocked and both textareas are rendered.
+  syncOpenSheet(a, 'Test Fighter');
+  var notes = a.doc.querySelectorAll("[data-f='notes']");
+  if (!notes.length) throw new Error('notes textarea not found');
+  var features = a.doc.querySelectorAll("[data-f='features']");
+  if (!features.length) throw new Error('features textarea not found');
+  var ta = notes[0];
+  var typed = 'Born in the north, sworn to the road.';
+  ta.value = typed;
+  ta.focus();
+  // B (DM) deals 7 damage out of combat; A ticks while still typing.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  // The tick must NOT have re-rendered: the same textarea node is
+  // still in the DOM, still focused, still holding the text.
+  var deferred = a.doc.querySelectorAll("[data-f='notes']")[0] === ta;
+  // Tab to Features, then commit Notes: the change handler flushes
+  // the deferred render while Features is focused. (A real browser
+  // fires change on blur after focus has already moved to the next
+  // field, so focus Features first, then blur + change Notes.)
+  var feat = features[0];
+  feat.focus();
+  ta.blur();
+  ta.dispatch('change');
+  await sleep(100);
+  // activeElement must be the freshly rendered Features textarea,
+  // not the detached pre-render node (which still carries the same
+  // data-f, so the identity check is what catches the old code).
+  var focusedFeatures = a.runInCtx('document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement === document.querySelector("[data-f=\'features\']")');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.notes === typed ? true : null;
+  }, 10000, 'server party to hold A\'s typed notes');
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  ctx.actual = {
+    deferred: deferred,
+    focusedFeatures: !!focusedFeatures,
+    serverNotes: serverF.notes || '',
+    serverHp: (serverF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// In-flight guard covers the party fetch (review 6143093160, 2 Dec
+// 2026): syncTickNowRun used to resolve when /api/versions returned,
+// so a second tick starting after versions returned but before the
+// party GET landed issued a second concurrent GET /api/party. With
+// the party GET delayed 2 s, fire two ticks 200 ms apart: the second
+// must share the in-flight tick, so exactly one versions poll and
+// one party fetch happen. FAILS on the old code (versions +2,
+// party fetches +2).
+async function syncTickWaitsForPartyFetch(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B deals 7 damage out of combat, so A's next tick must fetch party.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  var baseStats = a.runInCtx('window.DND_SYNC.stats()');
+  var baseVersions = baseStats.versionsPolls;
+  var baseParty = baseStats.fetches.party;
+  // Delay the party GET so it is still in flight when the second
+  // tick starts. runInCtx returns the evaluated value without
+  // awaiting it, so the first tick floats while the test sleeps.
+  fc.delayNextGet('party', 2000);
+  a.runInCtx('window.__tick1 = window.DND_SYNC.tickNow(); "started"');
+  await sleep(200);
+  a.runInCtx('window.__tick2 = window.DND_SYNC.tickNow(); "started"');
+  await sleep(2500);
+  // Let both tick promises settle before reading state.
+  await a.runInCtx('Promise.all([window.__tick1, window.__tick2]).then(function () { return "settled"; })');
+  var stats = a.runInCtx('window.DND_SYNC.stats()');
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    versionsDelta: stats.versionsPolls - baseVersions,
+    partyFetches: stats.fetches.party - baseParty,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Post-200 catch-up must not fetch the party unconditionally
+// (review 6153571900, 2 Dec 2026): with the fight gate gone, the
+// old partyFetchIfMoved(null) catch-up ran after every flush, so
+// each out-of-combat save cost a POST plus a full GET /api/party.
+// The catch-up is now one syncTickNow() — a versions read, and a
+// party GET only if the versions say the party moved since the
+// flush's adopt. B makes 3 DM-damage edits with both pollers
+// stopped; the versions counter must rise by exactly 3 (one
+// catch-up tick per flush) and the party-fetch counter must not
+// move at all. FAILS on the old code (party fetches +3).
+async function syncFlushCatchupNoExtraPartyFetch(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var baseStats = b.runInCtx('window.DND_SYNC.stats()');
+  var baseVersions = baseStats.versionsPolls;
+  var baseParty = baseStats.fetches.party;
+  // Three DM-damage edits, waiting for each flush to land before
+  // the next so they do not coalesce into one debounce window.
+  var wantHp = [37, 30, 23];
+  for (var i = 0; i < 3; i++) {
+    syncDmDamage(b, 'Test Fighter', 7);
+    await waitFor((function (hp) {
+      return function () {
+        var f = syncServerChars(ctx, 'Test Fighter');
+        return f && f.hp && f.hp.current === hp ? true : null;
+      };
+    })(wantHp[i]), 8000, 'server party to hold damage ' + (i + 1) + ' (Fighter ' + wantHp[i] + ' HP)');
+  }
+  // Wait for all three catch-up ticks to have started (the versions
+  // counter rises when the tick starts), then let the rounds settle
+  // so any party GET they issue has been counted before reading.
+  // On the old code there is no catch-up tick at all, so this
+  // waitFor times out — fall through and let the numbers fail it
+  // (versions +0, party fetches +3), the way
+  // sync-field-dm-damage-vs-roll falls through to its actuals.
+  try {
+    await waitFor(function () {
+      var s = b.runInCtx('window.DND_SYNC.stats()');
+      return s.versionsPolls >= baseVersions + 3 ? true : null;
+    }, 8000, 'B\'s three catch-up ticks to run');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var stats = b.runInCtx('window.DND_SYNC.stats()');
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  ctx.actual = {
+    versionsDelta: stats.versionsPolls - baseVersions,
+    partyFetches: stats.fetches.party - baseParty,
+    serverHp: (serverF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Stalled response body must not stop polling (review 6145098172,
+// 2 Dec 2026): fetchTimeout races only fetch(), so a party GET whose
+// body never arrives leaves syncTickInFlight set forever and every
+// later tick returns the same pending promise. With the store round
+// raced against its own timeout, the first tick resolves (the guard
+// clears) and a second tick fetches party afresh and adopts the
+// damage. The timeout is shortened to 400 ms through the
+// DND_SYNC._storeRoundTimeoutMs seam so the case does not wait the
+// production 12 s; the stall is one-shot, so the second tick's GET
+// is normal. The tick promises are deliberately NOT awaited: on the
+// old code the first tick never resolves, so awaiting it would hang
+// the case instead of failing it on the numbers. FAILS on the old
+// code (versions +1, party fetches +1, A still at 44 HP — the second
+// tick shares the hung first tick).
+async function syncTickStalledBodyResumes(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B deals 7 damage out of combat, so A's next tick must fetch party.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  var baseStats = a.runInCtx('window.DND_SYNC.stats()');
+  var baseVersions = baseStats.versionsPolls;
+  var baseParty = baseStats.fetches.party;
+  // Shorten the store-round timeout for this case only (fresh
+  // browsers per case, so no restore is needed).
+  a.runInCtx('window.DND_SYNC._storeRoundTimeoutMs = 400; "armed"');
+  // Stall the body of the next party GET: headers arrive, .json()
+  // never resolves. runInCtx returns without awaiting, so the first
+  // tick floats while the test sleeps past the 400 ms timeout.
+  fc.stallNextGetBody('party');
+  a.runInCtx('window.__tick1 = window.DND_SYNC.tickNow(); "started"');
+  await sleep(1000);
+  // The first tick must have resolved by now (timeout fired) — fire
+  // a second tick, which must start a fresh round, not share the hung
+  // first one.
+  a.runInCtx('window.__tick2 = window.DND_SYNC.tickNow(); "started"');
+  await sleep(1500);
+  var stats = a.runInCtx('window.DND_SYNC.stats()');
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    versionsDelta: stats.versionsPolls - baseVersions,
+    partyFetches: stats.fetches.party - baseParty,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Focus restores to the right id-less row (review 6143093160, 2 Dec
+// 2026): when a row has no id, flushSheetRender built the selector
+// as [data-arr='x'][data-k='y'] with no data-i, so querySelector
+// focused the FIRST row of the array, not the row the player was
+// on. The harness mints ids for fixture rows, so the case strips
+// them — and flushes the strip to the server first, so local still
+// equals the adopted baseline. Without that, the merge takes the
+// in-place path, never calls requestSheetRender, the deferred
+// render is never pending and the case passes vacuously on the
+// stale sheet. Uses the attacks array: the inventory change
+// handler re-renders the sheet itself before the flush runs, which
+// clears the pending flag, so an inventory row can never reach the
+// focus restore through the commit path. FAILS on the old code
+// (activeElement is row 0, Longsword).
+async function syncFocusRestoredIdlessRow(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Strip the harness-minted attack ids (atk-longsword etc.) so the
+  // rows render with data-id="" like legacy rows, and record the
+  // strip as an updateCharacter intent so it flushes to the server:
+  // A's flush-success adopt then makes the baseline id-less too.
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('combat');
+  a.runInCtx('(function(){ var ch = null; state.characters.forEach(function(c){ if (c.name === "Test Fighter") ch = c; }); var before = JSON.parse(JSON.stringify(ch)); ch.attacks.forEach(function(it){ delete it.id; }); recordCharacterFieldChanges(ch.id, before, ch, false); save(); })()');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.attacks && f.attacks.length === 3 && f.attacks[0] && f.attacks[0].id === undefined ? true : null;
+  }, 10000, 'server party to hold A\'s id-less attacks');
+  // Let the flush-success adopt settle so partyAdopted (the merge
+  // baseline) is the id-less doc too, then re-render: the strip did
+  // not re-render the open sheet by itself.
+  await sleep(500);
+  a.T.renderSheet();
+  var inputs = a.doc.querySelectorAll("[data-arr='attacks'][data-k='name']");
+  if (inputs.length !== 3) throw new Error('expected 3 attack name inputs, found ' + inputs.length);
+  var ids = inputs.map(function (el) { return el.getAttribute('data-id'); });
+  if (ids.join(',') !== ',,') throw new Error('expected id-less rows, got ids: ' + ids.join(','));
+  var row1 = inputs[1];
+  row1.value = 'Rapier';
+  row1.focus();
+  // B (DM) deals 7 damage out of combat; A ticks while still typing.
+  syncDmDamage(b, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Fighter 37 HP)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  // The tick must NOT have re-rendered: the same input node is
+  // still in the DOM, still focused, still holding the text.
+  var deferred = a.doc.querySelectorAll("[data-arr='attacks'][data-k='name']")[1] === row1;
+  // Focus row 2 (Dagger), then commit row 1: the change handler
+  // flushes the deferred render while row 2 is focused, and the
+  // flush must restore focus to the freshly rendered row-2 input —
+  // not row 0, which the old selector (no data-i) matches first.
+  // The toast proves the flush actually ran: without it the case
+  // would pass vacuously on the stale (never re-rendered) sheet.
+  var row2 = a.doc.querySelectorAll("[data-arr='attacks'][data-k='name']")[2];
+  row2.focus();
+  row1.blur();
+  row1.dispatch('change');
+  await sleep(100);
+  // Compare inside the ctx (as the Features focus case does): the
+  // element runInCtx returns is not identical to the Node-side
+  // querySelectorAll node, so the identity check must run there.
+  var focusedRow2 = a.runInCtx('document.activeElement && document.activeElement.tagName === "INPUT" && document.activeElement === document.querySelectorAll("[data-arr=\'attacks\'][data-k=\'name\']")[2]');
+  var focusedValue = a.runInCtx('document.activeElement && document.activeElement.value !== undefined ? document.activeElement.value : ""');
+  var toastShowsRefresh = a.getToast().indexOf('Sheet refreshed') === 0;
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.attacks && f.attacks.length === 3 && f.attacks[1] && f.attacks[1].name === 'Rapier' ? true : null;
+  }, 10000, 'server party to hold A\'s rename (Shortsword -> Rapier)');
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  ctx.actual = {
+    deferred: deferred,
+    focusedRow2: focusedRow2,
+    focusedValue: focusedValue,
+    toastShowsRefresh: toastShowsRefresh,
+    serverAttacks: ((serverF.attacks || []).map(function (it) { return it.name; })).join(','),
+    serverHp: (serverF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Stale index (reviews of PR #4, 1 Dec 2026): A edits inventory row
+// 1's name (Torch) while B deletes row 0 (Rope). A's sheet still
+// shows the pre-delete rows, and the change must resolve the row by
+// id (item-b), not by its render-time index — on the old code the
+// rename lands on Rations, which slid into row 1 after B's delete,
+// and the server ends [Torch, Lantern]. FAILS on the old code.
+async function syncStaleIndexRowById(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A opens the Fighter's inventory tab and focuses row 1's name
+  // input (Torch), typing an uncommitted value.
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('inventory');
+  var inputs = a.doc.querySelectorAll("[data-arr='inventory'][data-k='name']");
+  if (inputs.length !== 3) throw new Error('expected 3 inventory name inputs, found ' + inputs.length);
+  var row1 = inputs[1];
+  // No data-id assertion here: on the pre-fix tree the rows carry no
+  // data-id at all, and the case must FAIL on the wrong rename
+  // (server 'Torch,Lantern'), not ERROR on the missing attribute.
+  row1.value = 'Lantern';
+  row1.focus();
+  // B deletes row 0 (Rope) on its own browser; A ticks while still
+  // typing, so the render is deferred and the stale input stays.
+  syncOpenSheet(b, 'Test Fighter');
+  b.switchTab('inventory');
+  var delBtns = b.doc.querySelectorAll('[data-delitem]');
+  if (delBtns.length !== 3) throw new Error('B expected 3 delete buttons, found ' + delBtns.length);
+  delBtns[0].click();
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.inventory && f.inventory.length === 2 ? true : null;
+  }, 8000, 'server party to hold B\'s delete (2 items)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  // The tick must NOT have re-rendered: the same input node is
+  // still in the DOM, still focused, still holding 'Lantern'.
+  var stillThere = a.doc.querySelectorAll("[data-arr='inventory'][data-k='name']")[1] === row1;
+  var stillFocused = a.runInCtx('document.activeElement && document.activeElement.tagName === "INPUT"');
+  var stillTyped = row1.value === 'Lantern';
+  // Blur commits the text: the handler must resolve Torch by id,
+  // not by the render-time index 1 (which now points at Rations).
+  row1.blur();
+  row1.dispatch('change');
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.inventory && f.inventory.length === 2 && f.inventory[0] && f.inventory[0].name === 'Lantern' ? true : null;
+    }, 10000, 'server party to hold A\'s rename (Lantern first)');
+  } catch (e) { /* fall through to the actuals below */ }
+  // The next tick flushes the deferred render: the sheet must show
+  // Lantern then Rations.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    deferred: stillThere && stillFocused && stillTyped,
+    serverInventory: (serverF.inventory || []).map(function (it) { return it.name; }).join(','),
+    aInventory: (aF.inventory || []).map(function (it) { return it.name; }).join(','),
     serverRev: fc.store.party ? fc.store.party.serverRev : null,
   };
 }
@@ -4371,6 +4929,16 @@ var SYNC_SCENARIOS = {
   'sync-intent-heal-full-hp-vs-damage': syncIntentHealFullHpVsDamage,
   'sync-intent-delete-explicit': syncIntentDeleteExplicit,
   'sync-intent-slot-spend-vs-damage': syncIntentSlotSpendVsDamage,
+  'sync-party-polled-out-of-fight': syncPartyPolledOutOfFight,
+  'sync-poller-pauses-when-hidden': syncPollerPausesWhenHidden,
+  'sync-poller-show-then-hide': syncPollerShowThenHide,
+  'sync-focus-restored-after-sheet-refresh': syncFocusRestoredAfterSheetRefresh,
+  'sync-tick-waits-for-party-fetch': syncTickWaitsForPartyFetch,
+  'sync-tick-stalled-body-resumes': syncTickStalledBodyResumes,
+  'sync-flush-catchup-no-extra-party-fetch': syncFlushCatchupNoExtraPartyFetch,
+  'sync-focus-restored-idless-row': syncFocusRestoredIdlessRow,
+  'sync-typing-survives-remote-edit': syncTypingSurvivesRemoteEdit,
+  'sync-stale-index-row-by-id': syncStaleIndexRowById,
   'sync-intent-prune-unsent-aba': syncIntentPruneUnsentAba,
   'sync-intent-prune-unsent-map': syncIntentPruneUnsentMap,
   'sync-intent-splice-after-prune': syncIntentSpliceAfterPrune,
@@ -4415,7 +4983,13 @@ async function assertNoUncoveredChanges(sheets, fc, fail) {
       try { await s.runInCtx('window.DND_CLOUD.saveNow()'); } catch (e) {}
       try { await s.runInCtx('window.DND_COMBAT_SYNC.saveNow()'); } catch (e) {}
       try { await s.runInCtx('window.DND_MAP_SYNC.saveNow()'); } catch (e) {}
-      try { await s.runInCtx('window.DND_SYNC.tickNow()'); } catch (e) {}
+      /* A tick that never settles (e.g. a stalled response body on
+         a client without the store-round timeout) must not hang the
+         guard: the runner would exit silently with no summary and
+         no results.json, because the hung promise holds no timer
+         for the event loop. Race it against a timeout and move on —
+         the case's own assertions are what fail it. */
+      try { await Promise.race([s.runInCtx('window.DND_SYNC.tickNow()'), sleep(5000).then(function () { return 'tick-timeout'; })]); } catch (e) {}
       var q = null;
       try { q = s.runInCtx('JSON.stringify({p: partyIntents.length, c: combatIntents.length, m: mapIntents.length})'); } catch (e) {}
       if (q) {

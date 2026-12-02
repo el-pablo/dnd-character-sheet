@@ -503,12 +503,92 @@ the sync scenario `sync-intent-splice-after-prune`. The fake cloud
 also gained `delayNextPostResponse(store, ms)` (POST applies at
 once, the 200 resolves after ms) for that interleaving.
 
-**Party is not polled outside a fight.** `partyFetchIfMoved`
-returns early when neither `combat.active` nor `fightMode`, so a
-second browser's local HP can lag the server outside a fight — by
-design; the server is truth on the next fetch. Suite case
-`sync-intent-heal-full-hp-vs-damage` asserts this (B's local HP
-stays 37 while the server is 42).
+**Party is polled whenever its rev moves, in or out of a fight.**
+`partyFetchIfMoved` has no fight gate: if another browser saved the
+party, the next tick picks it up (the `{rev, writeId}` check means a
+fetch happens only on ticks where the party actually moved, so an
+idle tab reads nothing extra). Before 1 Dec 2026 the party was only
+polled during a fight, which left out-of-combat DM damage invisible
+on other browsers until a reload — the 60–90 s lag seen in the
+1 Dec live proof. Suite case `sync-party-polled-out-of-fight`
+asserts the out-of-combat pickup; `sync-intent-heal-full-hp-vs-damage`
+asserts B stays at 37 only because both pollers are stopped for
+that case, not because of a gate. **Post-flush catch-up (review
+6153571900, 2 Dec 2026):** after a successful flush the client runs
+one sync tick (`syncTickNow()` in `js/cloud.js`) so a doc another
+browser landed during the flush is adopted at once instead of at the
+next poll. The tick is one versions read plus a conditional GET per
+moved store — the party GET is skipped when the versions say the
+party has not moved since the flush's adopt, so the catch-up costs
+one small read per save and no extra party fetch. (The catch-up used
+to call `partyFetchIfMoved(null)`, which fetched unconditionally —
+one extra party GET per out-of-combat save. Suite case
+`sync-flush-catchup-no-extra-party-fetch` pins the per-flush
+party-fetch count at zero.)
+
+**Polling pauses while the tab is hidden.** The `document.hidden`
+guard lives in `scheduleSyncTick` (and in `startSyncPoller` too):
+the timer callback and the show/`focus` handlers call
+`scheduleSyncTick` directly after an async tick, so a guard only
+in `startSyncPoller` would re-arm the timer when the tab is hidden
+mid-tick and the hidden tab would poll indefinitely. The
+`visibilitychange` handler stops the poller (and beacon-flushes)
+on hide and ticks immediately + reschedules on show, and the
+`focus` handler does the same. A hidden tab therefore makes no
+version-check reads at all — it catches up with one immediate
+tick when it comes back. Suite case
+`sync-poller-pauses-when-hidden` hides through the real
+`visibilitychange` wiring (no `stopPoller()` by hand) and asserts
+`versionsPolls` stays flat for 5 s, then resumes; case
+`sync-poller-show-then-hide` hides again while the show tick is
+still in flight and asserts no poll follows. The idle tick (15 s
+out of combat) costs one versions read per tick per tab; on
+Vercel Pro that is pennies, and it is the price of a second
+browser seeing a party change without a reload.
+
+**A remote adopt never re-renders under someone typing.** When
+an adopt replaces the open sheet's character object, the re-render
+is deferred while `isTyping()` is true (a text-like input or a
+textarea is focused — a focused checkbox, radio or select does
+NOT count, so ticking "Prep" never defers a render) and runs when
+the deferred input commits: every bound change handler in
+`bindSheet` calls `DND_SYNC.flushSheetRender()` after committing
+its edit, and the next poll tick flushes it too. The toast ("Sheet
+refreshed") fires with the render, never before it. The flush
+restores focus to the field that was focused when it ran
+(`flushSheetRender` remembers its `data-f` / `data-id` across the
+re-render), so tabbing from one field to the next keeps working
+instead of dropping focus. `renderSheet()`
+itself clears the pending flag, so a render by any other path
+(typing a number straight into an HP field, changing level) does
+not re-toast; the pending character id is stored alongside the
+name, so a flush after the player opened a different character
+drops the pending render instead of toasting the previous
+character's name. Suite case `sync-typing-survives-remote-edit`
+asserts the deferral, the commit to the live object, and the
+flush.
+
+**Sheet handlers resolve the character — and each row — by id.**
+Every handler in `bindSheet` resolves its character with
+`liveChar(c)` at event time (the adopted clone, by `c.id`), and
+every array row carries `data-id` (rendered by js/combat.js from
+the row's `uid()` — except spells added from Reference, which get
+`'sp' + Date.now().toString(36)` in js/reference.js — kept
+alongside the render-time `data-i`).
+`[data-arr]` / `[data-arrbool]` change handlers and the row
+click handlers (`[data-atk]`, `[data-dmg]`, `[data-critdmg]`,
+`[data-cast]`, `[data-delatk]`, `[data-delspell]`,
+`[data-delitem]`, `[data-featureuse]`, `[data-featurerestore]`,
+`[data-featuredel]`) look the row up by id in the live array; a
+row with no id falls back to its index, and a row whose id is
+gone was deleted on another browser — the edit is dropped, with
+a toast for `[data-arr]` / `[data-arrbool]` ("Row removed") and
+`[data-atk]` ("Attack removed"), and silently for `[data-dmg]`,
+`[data-critdmg]`, `[data-cast]` and the delete / feature
+handlers. This closes the stale-index hole: a remote delete between
+render and commit can no longer send typed text (or a click) to
+the wrong row. Suite case `sync-stale-index-row-by-id` asserts
+it (A renames row 1 while B deletes row 0).
 
 **Map-two-browser rev.** The case now expects `cloudRev` 2, not 3:
 under intent recording B's fixture loads record no intent, so B's
@@ -611,13 +691,23 @@ open, 15 s idle — the existing intervals, unchanged). Each tick:
 
 1. If any store's init is still pending, run that init instead.
 2. `GET /api/versions` — one small file, one read. (If it 404s or
-   fails, fall back to fetching each store's document directly.)
+   fails, fall back to fetching each store's document directly —
+   a failing `/api/versions` now means a full GET of every
+   document on every 15 s idle tick, party included: the fight
+   gate is gone, so the fallback covers party too. That is the
+   cost of the fallback path, not the normal path.)
 3. A document is fetched ONLY when its `{rev, writeId}` differs
    from the adopted one. A fetch is then a plain GET; the returned
    doc is merged into local state with a 3-way merge (the local edit
    set is `diff(adopted, local)`; for characters the merge is
    field-level, §2a — for combat/map the per-entity rule in §2
    applies; server tombstones drop the entity locally).
+4. The store round itself is raced against a 12 s timeout:
+   `fetchTimeout` races only `fetch()`, not the body read, so a
+   stalled body would otherwise leave the in-flight tick pending
+   forever and stop all polling. On a timeout the tick resolves and
+   the next tick can run; the hung read is abandoned (a late adopt,
+   if it ever lands, is guarded the same as any delayed response).
 
 Measured burn (idle tab, map closed): 1 versions read / 15 s =
 240 Simple ops/hour. Idle with the map open: same 240/hour (was
