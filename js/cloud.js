@@ -393,8 +393,19 @@
           });
         }
       }
-      /* Ruleset: adopt the server's unless this session changed it. */
-      if ((state.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
+      /* Ruleset: adopt the server's unless this session changed
+         it — and a pending setRuleset intent counts as a change
+         even when the local value nets back to the baseline
+         (A->B->A, fuzzer seed 2028): the diff alone would take the
+         server's intermediate value, the retry would land the
+         baseline, and the flush-success adopt would keep the stale
+         intermediate locally with an empty queue. (Sixth review,
+         6143187294.) */
+      var pendingRuleset = false;
+      if (typeof partyIntents !== 'undefined') {
+        partyIntents.forEach(function (op) { if (op && op.op === 'setRuleset') pendingRuleset = true; });
+      }
+      if (!pendingRuleset && (state.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) state.ruleset = serverDoc.ruleset;
       if (state.activeId && !activeChar()) state.activeId = null;
       origSave();
     }
@@ -664,8 +675,22 @@
               partyAdopted.characters.forEach(function (c) { if (c && c.id === refusedPartyId) adoptedHasPartyId = true; });
             }
             if (!adoptedHasPartyId) {
+              /* The removal is state-only until it is persisted and
+                 rendered: the add rendered the new character's
+                 sheet, so without this the sheet keeps showing the
+                 removed character (with activeId already nulled),
+                 and localStorage still holds 51 characters until
+                 the next save — a rename of the ghost sheet records
+                 nothing while the status reads "Saved to cloud".
+                 Persist always; re-render the roster only when the
+                 removed character was the open one, so an edit to
+                 another character's sheet is never yanked away.
+                 (Sixth review, 6143187294.) */
+              var removedPartyWasActive = state.activeId === refusedPartyId;
               state.characters = state.characters.filter(function (c) { return c.id !== refusedPartyId; });
               if (state.activeId && !activeChar()) state.activeId = null;
+              try { origSave(); } catch (e) {}
+              if (removedPartyWasActive) { try { renderRoster(); } catch (e) {} }
             }
           }
           try { console.warn('[sync] dropped rejected party op ' + (badPartyOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
@@ -1156,6 +1181,16 @@
             }
             if (!adoptedHasEntryId && typeof combat !== 'undefined' && Array.isArray(combat.entries)) {
               combat.entries = combat.entries.filter(function (e) { return e.id !== refusedEntryId; });
+              /* Persist and re-render, the same ghost-view hole as
+                 the party drop (sixth review, 6143187294): without
+                 this the refused foe stays on screen and in
+                 localStorage until the next combat save. The DM view
+                 is where the foe was added, and requestCombatRender
+                 re-renders whichever combat view is showing (DM
+                 view, sheet, or roster) — deferring while the DM is
+                 typing, as for any remote combat change. */
+              try { origSaveCombat(); } catch (e) {}
+              try { requestCombatRender(); } catch (e) {}
             }
           }
           try { console.warn('[sync] dropped rejected combat op ' + (badCombatOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}

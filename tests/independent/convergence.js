@@ -1110,8 +1110,13 @@ function adoptMerge(b, store, oldAdopted, newAdopted) {
         b.model === 'current' && b.ic ? b.ic.partyIntents.slice(0) : undefined);
     if (b.model === 'current') checkPartyMerge(b, oldAdopted, newAdopted, localBefore, merged, b.run);
     b.local.party.characters = merged;
-    // Ruleset: adopt the server's unless this session changed it.
-    if (b.local.party.ruleset === oldAdopted.ruleset) b.local.party.ruleset = newAdopted.ruleset;
+    // Ruleset: adopt the server's unless this session changed it —
+    // and a pending setRuleset intent counts as a change even when
+    // the local value nets back to the baseline (A->B->A, seed
+    // 2028): the same guard as adoptPartyDoc (js/cloud.js).
+    var pendingRuleset = false;
+    b.intents.party.forEach(function (it) { if (!it.acceptSeq && it.kind === 'ruleset') pendingRuleset = true; });
+    if (!pendingRuleset && b.local.party.ruleset === oldAdopted.ruleset) b.local.party.ruleset = newAdopted.ruleset;
   } else if (store === 'combat') {
     /* The merges read OP-shaped pending intents (op.op / op.id /
        op.entry.id / op.key) — the shape the real client's

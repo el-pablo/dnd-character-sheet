@@ -372,6 +372,14 @@ pending for that id; otherwise the merge restores the server's copy
 locally, and the flush never sends a delete for it. This closes the
 "deletes inferred from absence" follow-up in §7.
 
+**Ruleset adopt.** The party ruleset is a last-write-wins scalar:
+an adopt takes the server's value unless this session changed it —
+and a pending `setRuleset` intent counts as a change even when the
+local value nets back to the baseline (A→B→A, fuzzer seed 2028):
+the diff alone would take the server's intermediate value, the
+retry would land the baseline, and the flush-success adopt would
+keep the stale intermediate locally with an empty queue.
+
 **Bootstrap seeding (the documented fallback).** At first adopt,
 local-only entities get upsert/add intents so pre-existing local
 state is not silently dropped: party `upsertCharacter` per local

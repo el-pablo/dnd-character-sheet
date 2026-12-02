@@ -220,7 +220,20 @@ class Node {
     if (this.tag === 'textarea') return this.children.map(function (c) { return c.textContent; }).join('');
     return this.attrs.value !== undefined ? this.attrs.value : '';
   }
-  set value(v) { this._value = String(v); }
+  set value(v) {
+    // A select's value is the selected option (a real browser
+    // moves the selection); the getter reads _selected, so the
+    // setter must move it too — otherwise pick.value = '5e2024'
+    // silently leaves the picker on 5e2014 (the ruleset case needs
+    // this; ported from the PR #1 round-6 harness fix).
+    if (this.tag === 'select') {
+      var val = String(v);
+      this.children.forEach(function (c) {
+        if (c.tag === 'option') c._selected = (c.attrs.value !== undefined ? c.attrs.value : c.textContent.trim()) === val;
+      });
+    }
+    this._value = String(v);
+  }
   get checked() {
     if (this._checked !== undefined) return this._checked;
     return this.attrs.checked !== undefined;

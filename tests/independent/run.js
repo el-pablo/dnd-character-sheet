@@ -1340,10 +1340,15 @@ async function doAction(s, c, ctx) {
       await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
       await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the old image');
       var queueBefore = s.runInCtx('mapIntents.length');
+      /* Spy on mapDeleteImageBlob (sixth review, 6143187294): the
+         record-time rejection must return before the old blob is
+         deleted — "the old blob is kept" only holds if the delete
+         is never called. */
+      s.runInCtx('(function(){ globalThis.__deleteBlobCalls = 0; var __origDelete = mapDeleteImageBlob; mapDeleteImageBlob = function (k) { globalThis.__deleteBlobCalls++; return __origDelete(k); }; return "ok"; })()');
       s.setInputValue('mapImageUrlInput', 'https://example.com/my map.png');
       s.clickById('mapImageUrlBtn');
       var queueAfter = s.runInCtx('mapIntents.length');
-      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter });
+      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter, deleteBlobCalls: s.runInCtx('globalThis.__deleteBlobCalls') });
       break;
     }
     case 'map-image-url-space-flush': {
@@ -3163,6 +3168,14 @@ async function syncIntent400DropAndReflush(ctx) {
     }, 8000, 'server Fighter to hold the notes edit after the 400 drop');
   } catch (e) { /* fall through to the actuals below */ }
   await sleep(300);
+  /* The fix persists the removal and re-renders (sixth review,
+     6143187294): the sheet must no longer show the removed
+     character and localStorage must hold 50, not 51. Capture both
+     HERE — the later edit below re-opens a sheet and re-saves, so
+     a read at the end would prove nothing. */
+  var dropSheetHidden = a.runInCtx("document.getElementById('viewSheet').style.display") === 'none';
+  var dropRosterVisible = a.runInCtx("document.getElementById('viewRoster').style.display") !== 'none';
+  var dropStoredRoster = a.runInCtx("(function(){ try { var s = JSON.parse(localStorage.getItem('dnd-standalone-party-v1') || 'null'); return s && s.characters ? s.characters.length : null; } catch (e) { return null; } })()");
   /* A later edit must still flow: the queue is not stuck. */
   syncEditNotes(a, 'Test Fighter', 'After the drop');
   try {
@@ -3183,6 +3196,9 @@ async function syncIntent400DropAndReflush(ctx) {
     serverRev: fc.store.party ? fc.store.party.serverRev : null,
     aQueue: a.runInCtx('partyIntents.length'),
     aRoster: a.runInCtx('state.characters.length'),
+    aSheetHidden: dropSheetHidden,
+    aRosterVisible: dropRosterVisible,
+    aStoredRoster: dropStoredRoster,
   };
 }
 
@@ -3358,6 +3374,89 @@ async function syncIntent409AbaDeathsaves(ctx) {
   };
 }
 
+/* Change the ruleset through the toolbar picker, the way a player
+   does: set the picker's value and fire change — the wireToolbar
+   handler records the setRuleset intent and saves. (The harness's
+   select setter moves the selection, like a real browser.) */
+function syncSetRuleset(s, value) {
+  s.setInputValue('rulesetPick', value);
+  s.runInCtx("(function(){ var p = document.getElementById('rulesetPick'); if (p) p.dispatch('change'); return 'ok'; })()");
+}
+
+// 409 A->B->A RULESET (PR #3 sixth review, 6143187294; fuzzer seed
+// 2028): A sets the ruleset to 5e2024 and flushes (server 5e2024,
+// rev 2). B, still on the old baseline, flips the picker to 5e2024
+// and back to 5e2014 inside one debounce window, so the queue holds
+// [setRuleset 5e2024, setRuleset 5e2014] and B's local value nets
+// back to 5e2014. B's flush 409s and the adopt must NOT take the
+// server's intermediate 5e2024 while a setRuleset intent is pending
+// — the server and B both end with ruleset 5e2014 at rev 3, queue
+// empty. NOTE: this pins the guard rather than catching a live-client
+// regression — the real client's flush-success adopt re-runs the
+// ruleset line against the pre-flush baseline, so the sequence
+// converges even without the guard (verified: the case PASSES on the
+// pristine branch tree). The failing evidence is fuzzer seed 2028:
+// the fuzzer's flush-success reconcile passes the adopted doc as
+// both old and new, so it cannot self-heal the same way, and B ends
+// with the intermediate ruleset against a server holding the
+// baseline.
+async function syncIntent409AbaRuleset(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  /* A fight must be running for the party to be polled at all
+     (partyFetchIfMoved returns early outside a fight — the PR #4
+     out-of-combat polling is stacked above this branch). A starts
+     it; B adopts the combat doc so B can poll the party too. */
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.runInCtx('combat.active') ? true : null; }, 8000, 'B did not adopt the fight');
+  /* A sets the ruleset to 5e2024 and flushes (server 5e2024, rev 2).
+     B never polls it (poller stopped), so B's baseline is still
+     5e2014. */
+  syncSetRuleset(a, '5e2024');
+  await a.runInCtx('window.DND_CLOUD.saveNow()');
+  await waitFor(function () {
+    var p = fc.store.party;
+    return p && p.ruleset === '5e2024' ? true : null;
+  }, 8000, 'server party to hold ruleset 5e2024');
+  /* B flips the picker to 5e2024 and back to 5e2014 inside one
+     debounce window: the queue holds [setRuleset 5e2024, setRuleset
+     5e2014] and B's local value nets back to 5e2014. B's flush 409s
+     (baseRev 1 vs server 2). */
+  syncSetRuleset(b, '5e2024');
+  syncSetRuleset(b, '5e2014');
+  await b.runInCtx('window.DND_CLOUD.saveNow()');
+  /* The 409 adopt + retry happen inside saveNow. On the fixed code
+     the pending-setRuleset guard keeps B's local 5e2014 and the
+     retry lands 5e2014; on the old code the adopt takes the server's
+     intermediate 5e2024 and B's local stays 5e2024. */
+  try {
+    await waitFor(function () { return b.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'B queue did not drain after the 409 retry');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  /* A polls the result, so all three sides must agree. */
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  try {
+    await waitFor(function () { return a.runInCtx('state.ruleset') === '5e2014' ? true : null; }, 8000, 'A did not adopt ruleset 5e2014');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  ctx.actual = {
+    serverRuleset: fc.store.party ? fc.store.party.ruleset : null,
+    bRuleset: b.runInCtx('state.ruleset'),
+    aRuleset: a.runInCtx('state.ruleset'),
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    bQueue: b.runInCtx('partyIntents.length'),
+  };
+}
+
 // 400 DROP COMBAT (PR #3 fifth review, 6141811208): the combat
 // tracker is full at 50 entries, so A's batch [add 51st foe
 // (invalid), damage an existing foe (valid)] 400s with
@@ -3409,6 +3508,56 @@ async function syncIntent400DropCombat(ctx) {
     serverRev: serverCb.serverRev,
     aQueue: a.runInCtx('combatIntents.length'),
     aEntries: a.runInCtx('combat.entries.length'),
+  };
+}
+
+// 400 DROP COMBAT ADD-ONLY (PR #3 sixth review, 6143187294): the
+// combat tracker is full at 50 entries, so A adds a 51st foe and
+// nothing else — the batch [addEntry] 400s with failedOpIndex 0.
+// The fix drops the addEntry and removes the refused foe locally,
+// persists it and re-renders the DM view: the server stays at 50
+// entries, rev 1, the queue drains, 50 entries locally and in
+// localStorage, and the DM view no longer shows Foe 51. FAILS on
+// the old code (the removal is state-only: localStorage still holds
+// 51 entries and the DM view still shows Foe 51). The existing
+// add+damage case does NOT cover this: with a valid edit behind it
+// the re-flushed damage gets a 200 and the combat adopt merges the
+// local-only foe away, so the removal block never matters there.
+async function syncIntent400DropCombatAddOnly(ctx) {
+  var fc = ctx.fc;
+  /* Seed the fake cloud's combat doc with a full tracker: 50 foes,
+     initiatives 50 down to 1, 10 HP each. The browser adopts it on load. */
+  var entries = [];
+  for (var i = 0; i < 50; i++) {
+    entries.push({ id: 'c-foe-' + (i + 1), charId: null, name: 'Foe ' + (i + 1), initiative: 50 - i, roll: 50 - i, dexMod: 0, initBonus: 0, manual: true, hp: { current: 10, max: 10 }, ac: null });
+  }
+  fc.store.combat = { serverRev: 1, writeId: 'w-seed-combat', rev: 1, updatedAt: '2026-12-02T00:00:00.000Z', active: true, started: true, round: 1, current: 0, entries: entries, fightMode: true, deletedEntries: [], blobConfigured: true };
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await waitFor(function () { return a.runInCtx('combat.entries.length') === 50 ? true : null; }, 8000, 'A did not adopt the 50 seeded foes');
+  /* The add is the ONLY op in the batch: after the 400 drop the
+     queue is empty, so no re-flush and no adopt ever re-renders —
+     the removal must persist and re-render in the drop itself. */
+  openDMView(a);
+  a.setInputValue('dmFoeName', 'Foe 51');
+  a.setInputValue('dmFoeInit', '1');
+  a.setInputValue('dmFoeHp', '10');
+  a.clickById('dmFoeAdd'); // the 51st foe
+  /* The batch 400s (failedOpIndex 0); the fixed client drops the
+     addEntry. Wait for the queue to drain, then read the view and
+     localStorage — on the old code both still show the foe. */
+  try {
+    await waitFor(function () { return a.runInCtx('combatIntents.length') === 0 ? true : null; }, 8000, 'A combat queue did not drain after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverCb = fc.store.combat || {};
+  ctx.actual = {
+    serverEntries: (serverCb.entries || []).length,
+    serverRev: serverCb.serverRev,
+    aQueue: a.runInCtx('combatIntents.length'),
+    aEntries: a.runInCtx('combat.entries.length'),
+    aStoredEntries: a.runInCtx("(function(){ try { var s = JSON.parse(localStorage.getItem('dnd-combat-tracker-v1') || 'null'); return s && s.entries ? s.entries.length : null; } catch (e) { return null; } })()"),
+    aDmShowsFoe51: a.dmText().indexOf('Foe 51') !== -1,
   };
 }
 
@@ -3502,9 +3651,11 @@ var SYNC_SCENARIOS = {
   'sync-intent-409-refresh-keeps-later-edit': syncIntent409RefreshKeepsLaterEdit,
   'sync-intent-400-drop-and-reflush': syncIntent400DropAndReflush,
   'sync-intent-400-drop-combat': syncIntent400DropCombat,
+  'sync-intent-400-drop-combat-add-only': syncIntent400DropCombatAddOnly,
   'sync-intent-400-drop-rolls': syncIntent400DropRolls,
   'sync-intent-409-aba-field': syncIntent409AbaField,
   'sync-intent-409-aba-deathsaves': syncIntent409AbaDeathsaves,
+  'sync-intent-409-aba-ruleset': syncIntent409AbaRuleset,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 
