@@ -150,6 +150,17 @@ function warlock(over) {
   return Object.assign(base, over || {});
 }
 
+/* N filler characters for a full roster: the fixture counts as one,
+   so fullRoster(49) + fighter() is a 50-character party at the
+   server cap — one more upsert 400s with 'party is full'. */
+function fullRoster(count) {
+  var out = [];
+  for (var i = 0; i < count; i++) {
+    out.push(fighter({ name: 'Roster Hero ' + (i + 1) }));
+  }
+  return out;
+}
+
 function freshL1(over) {
   var base = {
     name: 'Test Hero', level: 1, race: 'Human', className: 'Fighter',
@@ -1491,7 +1502,15 @@ var CASES = [
   { id: 'map-two-browser', group: 'map', name: 'Two browsers: A moves a token, B sees it after a poll; B cannot drag A\'s token',
     fixture: fighter(), party: [warlock()], twoBrowser: true,
     action: { type: 'map-two-browser' },
-    expected: { mapState: { 'tokens.0.x': 4, 'tokens.0.y': 2, cloudX: 4, cloudY: 2, cloudRev: 3 } } },
+    /* cloudRev 2, not 3: under intent recording B's fixture loads
+       record no intent, so B's first adopt is wholesale from the
+       server and B's party IS A's party — B creates no duplicate
+       tokens and pushes nothing (the old rev 3 counted B's duplicate
+       addToken batch, sent because the old save() marked the party
+       pending and forced a merge that kept B's different-id fixture
+       characters). Batch 1 is A's open + first drag, batch 2 is the
+       second drag. */
+    expected: { mapState: { 'tokens.0.x': 4, 'tokens.0.y': 2, cloudX: 4, cloudY: 2, cloudRev: 2 } } },
   { id: 'map-image-too-big', group: 'map', name: 'Image upload: a 20 MB file is refused by the client pre-check before anything uploads',
     fixture: fighter(), party: [warlock()],
     action: { type: 'map-image-check', file: { name: 'big.jpg', type: 'image/jpeg', size: 20 * 1024 * 1024 } },
@@ -1564,6 +1583,14 @@ var CASES = [
     fixture: fighter(), party: [warlock()],
     action: { type: 'map-image-url' },
     expected: { mapState: { 'map.image.url': 'https://example.com/maps/tavern.jpg' }, toast: ["doesn't look like a direct image link"] } },
+  { id: 'map-image-url-space', group: 'map', name: 'Map image URL with a space (PR #3 fifth review, 6141811208): the paste is rejected at record time in mapSetImageUrl — the toast is shown, the local image (url and blobKey) is unchanged, the old blob is kept, and the queue is unchanged. A spy on mapDeleteImageBlob pins "the old blob is kept" (sixth review, 6143187294): the delete is never called. The record-time check was added in round 4, so this pins the behaviour rather than fixing a new bug',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-image-url-space' },
+    expected: { mapState: { 'map.image.url': 'https://example.com/maps/tavern.jpg', 'map.image.blobKey': 'bk-old-123', queueBefore: 0, queueAfter: 0, deleteBlobCalls: 0 }, toast: ["isn't a usable image URL"] } },
+  { id: 'map-image-url-space-flush', group: 'map', name: 'Map 400 drop (PR #3 fifth review, 6141811208): a setImage op that slips past record-time validation (a URL with a space, injected straight into the queue) 400s with failedOpIndex 0; the client drops it and re-flushes the valid setName behind it, so the server image is unchanged, the new name lands, and the queue drains',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-image-url-space-flush' },
+    expected: { mapState: { 'map.image.url': 'https://example.com/maps/tavern.jpg', serverImageUrl: 'https://example.com/maps/tavern.jpg', serverName: 'Tavern Map', queueAfter: 0 } } },
   { id: 'map-claim-taken-over', group: 'map', name: 'Footer claim vs map claim: the identity panel follows the LIVE server token owner — after B takes the Fighter over, A sees the taken-over panel and Re-claim (never "You are playing X"); Re-claim hands it back; a release puts the panel back to "You are playing X"',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     seed: { 'dnd-visitor-id-v1': 'v-browser-a-00000001' },
@@ -1738,6 +1765,86 @@ var CASES = [
     fixture: fighter(), party: [warlock()], sync: true,
     action: { type: 'sync-whitelist-newcharacter' },
     expected: { syncState: { extraKeys: '', extraCount: 0 } } },
+  { id: 'sync-intent-heal-full-hp-vs-damage', group: 'sync', name: 'INTENT (roadmap item 2): heal at full HP vs concurrent DM damage — A heals +5 at full HP (44/44) while B deals 7 damage first; the heal is a recorded adjustHp(+5), not a diffed zero, so both survive (server 42). FAILS on the old inference code (server stays 37)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-heal-full-hp-vs-damage' },
+    expected: { syncState: { serverHp: 42, serverTemp: 0, aHp: 42, bHp: 37, serverRev: 3 } } },
+  { id: 'sync-intent-delete-explicit', group: 'sync', name: 'INTENT (roadmap item 2): delete is explicit — A removes the Warlock from local state with NO delete action; the flush must not delete it on the server, and the merge restores it locally on the next 409. FAILS on the old inference code (the diff deletes the Warlock)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-delete-explicit' },
+    expected: { syncState: { serverCharCount: 2, serverHasWarlock: true, aCharCount: 2, aHasWarlock: true, serverRev: 3, serverRolls: 2 } } },
+  { id: 'sync-intent-slot-spend-vs-damage', group: 'sync', name: 'INTENT (roadmap item 2): slot spend vs concurrent damage — A spends the Warlock level-3 slot (used 1 -> 2) while B deals 7 damage (temp absorbs, 32 -> 30); both the field intent and the hp intent survive. Regression guard: passes on the old inference too',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-slot-spend-vs-damage' },
+    expected: { syncState: { serverSlots3Used: 2, serverHp: 30, serverTemp: 0, aHp: 30, aSlots3Used: 2, bHp: 30, serverRev: 3 } } },
+  { id: 'sync-intent-prune-unsent-aba', group: 'sync', name: 'PRUNE (review fix 1): A toggles Prone on then off inside one debounce window, so the queue holds [on, off] and the adopted doc still has conditions []; B\'s roll moves the rev, so A\'s flush 409s and the adopt prunes. The prune must not drop the never-sent "off" — the server ends with conditions [] (not [\'Prone\']). FAILS on the old prune (server conditions [\'Prone\'])',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-prune-unsent-aba' },
+    expected: { syncState: { serverConditions: '', aConditions: '', serverRev: 3, serverRolls: 1 } } },
+  { id: 'sync-intent-prune-unsent-map', group: 'sync', name: 'PRUNE (review fix 1, map): A drags the Fighter token to (5,5) then back to (0,0) inside one debounce window, so the queue holds [move (5,5), move (0,0)] and the adopted doc still has the token at (0,0). A remote write lands and A polls it in before its own flush. The prune must not drop the never-sent "back" move — the server ends (0,0). FAILS on the old prune (server Fighter (5,5))',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-prune-unsent-map' },
+    expected: { syncState: { serverRev: 3, fighterX: 0, fighterY: 0, warlockX: 5, warlockY: 5 } } },
+  { id: 'sync-intent-splice-after-prune', group: 'sync', name: 'DRAIN (review fix 2): A\'s roll + slot spend POST lands on the server but its 200 is delayed; while it is in flight A deals 7 damage and toggles Prone, then polls. The poll must be skipped while in flight and the 200 must drain by identity — the damage and the toggle land (server Warlock 30 HP, temp 0, [\'Prone\']). FAILS on the old code (count splice deletes the damage and the toggle: server HP 32, conditions [])',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-splice-after-prune' },
+    expected: { syncState: { serverHp: 30, serverTemp: 0, serverConditions: 'Prone', serverRolls: 1, serverSlots3Used: 2, aHp: 30, serverRev: 3 } } },
+  { id: 'sync-intent-409-lost-200', group: 'sync', name: '409 ORDER (PR #3 second review): A toggles Prone on the Fighter and adds a new character in one flush batch; the POST lands but its response is lost (apply-then-fail), so A\'s retry ~2s later gets a 409. Meanwhile B adopts the batch and deals 7 damage to the new character. The 409 handler must adopt (and prune) FIRST — the server ends with New Hero at 3 HP and the Fighter Prone at rev 3, and A\'s local New Hero is refreshed to 3 HP too. FAILS on the old code (resolve-before-adopt re-sends the upsert: New Hero back to 10 HP at rev 4)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-lost-200' },
+    expected: { syncState: { serverHeroHp: 3, serverHeroTemp: 0, serverConditions: 'Prone', serverRev: 3, aHeroHp: 3 } } },
+  { id: 'sync-intent-409-replace-sheet', group: 'sync', name: '409 REPLACE (PR #3 third review): B rolls (rev 2), then A replaces the Fighter in place with a Foundry import — same id, name "Imported Fighter", level 9 — and flushes with a stale baseRev, so the POST 409s. The prune must NOT drop the replace as "already reflected" (the id existed before the op was recorded) and the pruned-add refresh must not overwrite the local copy with the server\'s. The server ends with "Imported Fighter" level 9 at rev 3, and A\'s local copy matches. FAILS on the old code (the import vanishes from both sides: server "Test Fighter" level 5, local "Test Fighter", queue 0)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-replace-sheet' },
+    expected: { syncState: { serverName: 'Imported Fighter', serverLevel: 9, serverRev: 3, aName: 'Imported Fighter', aLevel: 9, aQueue: 0 } } },
+  { id: 'sync-intent-spell-cast-blocks-queue', group: 'sync', name: 'CAST BLOCKS QUEUE (PR #3 third review): A casts a cantrip (total "—") then a levelled spell (total "Cast") on the Warlock. The server rejects non-numeric totals with a 400 for the whole batch, and the old flush retried a 400 forever — so on the old code the slot spend never lands (slots stay 1, rev stays 1, queue stays blocked). The fix drops the non-numeric appendRoll at record time, so the slot spend lands (slots used 2, rev 2, queue empty); both cast announcements stay in the LOCAL log only (2 entries) and never reach the server log (0)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-spell-cast-blocks-queue' },
+    expected: { syncState: { serverSlots3Used: 2, serverRev: 2, aQueue: 0, aLocalLog: 2, serverLog: 0 } } },
+  { id: 'sync-intent-409-refresh-keeps-later-edit', group: 'sync', name: '409 REFRESH KEEPS LATER EDIT (PR #3 third review): after the lost 200, A edits New Hero\'s notes to "A typed this", then B writes (damage to 3 HP) and A\'s flush 409s. The pruned-add refresh must NOT wipe the still-queued notes edit from A\'s local copy — the fix folds queued intents onto the refreshed clone. The server ends with notes "A typed this", New Hero 3 HP at rev 4, and A\'s local notes match. FAILS on the old code (A\'s local notes stay "" while the server holds "A typed this")',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-refresh-keeps-later-edit' },
+    expected: { syncState: { serverNotes: 'A typed this', aNotes: 'A typed this', serverHeroHp: 3, serverRev: 4, aQueue: 0 } } },
+  { id: 'sync-intent-400-drop-and-reflush', group: 'sync', name: '400 DROP AND REFLUSH (PR #3 fourth review): the roster is full at 50, so A\'s batch [notes edit (valid), add 51st character (upsert, invalid)] 400s with failedOpIndex 1. The fix drops only the upsert and re-flushes the notes edit, a later edit still flows, and the refused character is removed locally on the drop (fifth review, 6141811208): the server ends with the notes, 50 characters, rev 3, an empty queue, and 50 characters locally. The removal is persisted and re-rendered (sixth review, 6143187294): the sheet no longer shows the removed character and localStorage holds 50. FAILS on the old code (the queue stays blocked: the notes never land, rev stays 1, queue stays 2)',
+    fixture: fighter(), party: fullRoster(49), sync: true,
+    action: { type: 'sync-intent-400-drop-and-reflush' },
+    expected: { syncState: { serverNotes: 'After the drop', serverRoster: 50, serverRev: 3, aQueue: 0, aRoster: 50, aSheetHidden: true, aRosterVisible: true, aStoredRoster: 50 } } },
+  { id: 'sync-intent-400-drop-party-add-only', group: 'sync', name: '400 DROP PARTY ADD-ONLY (PR #3 seventh review, 6144077110): the roster is full at 50, so A adds a 51st character and nothing else — the batch [upsert] 400s with failedOpIndex 0. The fix drops the upsert and removes the refused character locally, persists it and re-renders: the server stays at 50 characters, rev 1, the queue drains, 50 characters locally and in localStorage, and the sheet no longer shows New Hero. FAILS on the 4a4b1b0 client (the removal is state-only: localStorage still holds 51 characters and the sheet still shows New Hero); passes on the 4f2945d client, where round 6 already fixed the sheet-open path — it pins the round-6 persist+re-render, not the round-7 condition. The existing add+notes case does NOT cover this: the notes edit makes the re-flush adopt and origSave(), so its aStoredRoster assertion passes on the old client too',
+    fixture: fighter(), party: fullRoster(49), sync: true,
+    action: { type: 'sync-intent-400-drop-party-add-only' },
+    expected: { syncState: { serverRoster: 50, serverRev: 1, aQueue: 0, aRoster: 50, aStoredRoster: 50, aSheetHidden: true, aRosterVisible: true } } },
+  { id: 'sync-intent-400-drop-party-add-only-roster', group: 'sync', name: '400 DROP PARTY ADD-ONLY, BACK TO ROSTER (PR #3 seventh review, 6144077110): the same add-only drop, but the player taps back to the roster before the 400 returns — activeId is then null, so the removed character was NOT the open one and the old code never re-renders: the roster keeps showing the removed card until the next render. The fix re-renders when the roster view is showing too (renderRoster() only switches to the roster view, so it never pulls anyone off an open sheet). FAILS on the 4f2945d client as well as 4a4b1b0 (the ghost card stays on the roster; on 4a4b1b0 localStorage still holds 51 too, but on 4f2945d the round-6 unconditional origSave() already persists 50, so only the ghost-card assertion fails there) — this is the case that pins the round-7 condition itself',
+    fixture: fighter(), party: fullRoster(49), sync: true,
+    action: { type: 'sync-intent-400-drop-party-add-only-roster' },
+    expected: { syncState: { serverRoster: 50, serverRev: 1, aQueue: 0, aRoster: 50, aStoredRoster: 50, aRosterShowsNewHero: false } } },
+  { id: 'sync-intent-400-drop-combat', group: 'sync', name: '400 DROP COMBAT (PR #3 fifth review, 6141811208): the combat tracker is full at 50 entries, so A\'s batch [add 51st foe (invalid), damage an existing foe (valid)] 400s with failedOpIndex 0. The fix drops only the addEntry and re-flushes the valid edit: the server ends with 50 entries, the damaged foe at 7 HP, rev 2, and an empty queue with 50 entries locally. This pins the round-4 drop behaviour rather than the round-5 local removal (sixth review, 6143187294): with a valid edit behind it the re-flushed damage gets a 200 and the combat adopt merges the local-only foe away, so the removal block is covered by sync-intent-400-drop-combat-add-only instead. PASSES on the old client with the new harness',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-400-drop-combat' },
+    expected: { syncState: { serverEntries: 50, serverFoeHp: 7, serverRev: 2, aQueue: 0, aEntries: 50 } } },
+  { id: 'sync-intent-400-drop-combat-add-only', group: 'sync', name: '400 DROP COMBAT ADD-ONLY (PR #3 sixth review, 6143187294): the combat tracker is full at 50 entries, so A adds a 51st foe and nothing else — the batch [addEntry] 400s with failedOpIndex 0. The fix drops the addEntry and removes the refused foe locally, persists it and re-renders the DM view: the server stays at 50 entries, rev 1, the queue drains, 50 entries locally and in localStorage, and the DM view no longer shows Foe 51. FAILS on the old code (the removal is state-only: localStorage still holds 51 entries and the DM view still shows Foe 51)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-400-drop-combat-add-only' },
+    expected: { syncState: { serverEntries: 50, serverRev: 1, aQueue: 0, aEntries: 50, aStoredEntries: 50, aDmShowsFoe51: false } } },
+  { id: 'sync-intent-400-drop-rolls', group: 'sync', name: '400 DROP ROLLS (PR #3 fifth review, 6141811208): a rolls batch [cantrip-style entry with a non-numeric total (invalid), a valid Strength check (total 17)] 400s with failedOpIndex 0. The fix drops only the bad entry and re-flushes the valid one, so the server holds 1 entry (the valid roll) and the queue drains. This pins the round-4 drop behaviour rather than fixing a new bug (sixth review, 6143187294): it passes on the old client too — the "fails on pristine" result comes only from the new harness mirror. PASSES on the old client with the new harness',
+    fixture: fighter(), sync: true,
+    action: { type: 'sync-intent-400-drop-rolls' },
+    expected: { syncState: { serverRolls: 1, serverRollTotal: 17, aQueue: 0 } } },
+  { id: 'sync-intent-409-aba-field', group: 'sync', name: '409 A->B->A FIELD (PR #3 fourth review, fuzzer seed 4243): A sets the Warlock inspiration on and flushes (server true, rev 2). B, still on the old baseline, toggles inspiration on then off inside one debounce window, so the queue holds [on, off] and B\'s local value nets back to false. B\'s flush 409s and the merge must preserve the touched field from local — the server and B both end with inspiration false at rev 3, queue empty. FAILS on the old code (the merge takes the server\'s intermediate true, the retry lands false on the server, and B\'s local stays true with an empty queue)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-aba-field' },
+    expected: { syncState: { serverInspiration: false, bInspiration: false, aInspiration: false, serverRev: 3, bQueue: 0 } } },
+  { id: 'sync-intent-409-aba-deathsaves', group: 'sync', name: '409 A->B->A DEATH SAVES (PR #3 fifth review, 6141811208): A sets the Warlock death-save successes to 1 and flushes (server succ 1, rev 2). B, still on the old baseline, toggles the success pip on then off inside one debounce window, so the queue holds [succ 1, succ 0] and B\'s local value nets back to 0. B\'s flush 409s and the merge must preserve the touched deathSaves from local — the server and B both end with succ 0 at rev 3, queue empty. FAILS on the old code (deathSaves is excluded from the touched-field preservation, so the merge takes the server\'s intermediate 1 and B\'s local stays 1 with an empty queue)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-aba-deathsaves' },
+    expected: { syncState: { serverSucc: 0, bSucc: 0, aSucc: 0, serverRev: 3, bQueue: 0 } } },
+  { id: 'sync-intent-409-aba-ruleset', group: 'sync', name: '409 A->B->A RULESET (PR #3 sixth review, 6143187294; fuzzer seed 2028): A sets the ruleset to 5e2024 and flushes (server 5e2024, rev 2). B, still on the old baseline, flips the picker to 5e2024 and back to 5e2014 inside one debounce window, so the queue holds [setRuleset 5e2024, setRuleset 5e2014] and B\'s local value nets back to 5e2014. B\'s flush 409s and the adopt must NOT take the server\'s intermediate 5e2024 while a setRuleset intent is pending — the server and B both end with ruleset 5e2014 at rev 3, queue empty. This pins the guard rather than catching a live-client regression: on the real client the flush-success adopt re-runs the ruleset line against the pre-flush baseline, so the sequence converges even without the guard — the case PASSES on the old client too. The failing evidence is fuzzer seed 2028 (the fuzzer\'s flush-success reconcile passes the adopted doc as both old and new, so it cannot self-heal the same way)',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-intent-409-aba-ruleset' },
+    expected: { syncState: { serverRuleset: '5e2014', bRuleset: '5e2014', aRuleset: '5e2014', serverRev: 3, bQueue: 0 } } },
+  { id: 'sync-convergence-fuzz', group: 'sync', name: 'Convergence fuzz (roadmap item 1): three simulated browsers make random edits with random timings (150 steps each, seeds 20261130/7/99) — all must converge with no edit lost; the DM-damage-vs-roll mini-scenario must pass in the new model and lose the damage in the old whole-character model',
+    fixture: fighter(), party: [warlock()], sync: true,
+    action: { type: 'sync-convergence-fuzz' },
+    expected: { syncState: { runs: 3, failures: 0, oldModelLostDamage: true } } },
 
   // Session-only "Last roll" and shared-log rendering (30 Nov 2026
   // fixes). The local cases run against the stub fetch; the shared-log

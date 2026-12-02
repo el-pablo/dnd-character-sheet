@@ -473,7 +473,7 @@ module.exports = async (req, res) => {
         return ops.conflictDoc(res, result.doc, 'conflict');
       }
       if (result.status === 'bad') {
-        return res.status(400).json({ error: result.error, detail: result.detail });
+        return res.status(400).json({ error: result.error, detail: result.detail, failedOpIndex: result.failedOpIndex });
       }
       var doc = result.doc;
       doc.rev = doc.serverRev;
@@ -488,3 +488,8 @@ module.exports = async (req, res) => {
     return lib.sendError(res, e, info);
   }
 };
+
+/* Exposed for the test harness (tests/independent/harness.js): the
+   fake cloud applies ops with the real server code, so the fuzz
+   tests what ships (review 6149655849 item 2). */
+module.exports.applyOp = applyOp;

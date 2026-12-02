@@ -23,6 +23,17 @@ const path = require('path');
 const vm = require('vm');
 
 const LOCAL_DIR = path.resolve(__dirname, '..', '..');
+
+/* The fake cloud applies ops with the REAL server code (review
+   6149655849 item 2): api/party.js, api/combat.js and api/map.js
+   export their applyOp(doc, op). Requiring the routes only defines
+   functions — no Blob call happens at load time. Rolls stays a
+   hand-written mirror below: api/rolls.js exports no applyOp and
+   the shared-log path is not fuzzed. */
+const partyApi = require(path.join(LOCAL_DIR, 'api', 'party'));
+const combatApi = require(path.join(LOCAL_DIR, 'api', 'combat'));
+const mapApi = require(path.join(LOCAL_DIR, 'api', 'map'));
+
 const TARGETS = {
   production: 'https://dnd-character-sheet-paulgthomas01-6586.vercel.app/',
   staging: 'https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/',
@@ -712,52 +723,6 @@ function fakeWriteCounter() {
   fakeWriteCounter.n = (fakeWriteCounter.n || 0) + 1;
   return 'w-fake-' + fakeWriteCounter.n;
 }
-/* Server-generated uids for the 0 HP drop entries adjustHp appends
-   (SYNC_PROTOCOL §2): the client cannot know the outcome from stale
-   HP, so the op produces the log entry — same shape as logRoll in
-   js/dice.js, newest-first, capped at 60. */
-function fakeLogCounter() {
-  fakeLogCounter.n = (fakeLogCounter.n || 0) + 1;
-  return 'l-fake-' + fakeLogCounter.n;
-}
-/* The updateCharacter field whitelist, mirroring api/party.js: the
-   top-level fields the sheet mutates independently. hp is a set (a
-   whole-object replacement, e.g. a max change or a long rest); hp
-   changes from damage/healing go through adjustHp instead. diceLog
-   is never in the whitelist: new entries go through appendRoll, a
-   full clear through clearDiceLog. */
-var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', 'alignment', 'player', 'xp', 'speed', 'ac', 'abilities', 'saveProf', 'skills', 'initMisc', 'hitDice', 'deathSaves', 'conditions', 'inspiration', 'attacks', 'spells', 'spellSlots', 'spellcastingAbility', 'inventory', 'coins', 'features', 'proficiencies', 'notes', 'story', 'limitedFeatures', 'autoFeatures', 'appliedRaceASI', 'autoAC', 'hp'];
-/* Relative HP change, mirroring dmPartyHp (js/combat.js) and
-   api/party.js: temp HP absorbs first, current floors at 0, healing
-   caps at max and clears death saves when current goes above 0. */
-function fakeAdjustHp(ch, delta) {
-  if (!ch.hp || typeof ch.hp !== 'object') ch.hp = { current: 0, max: 1, temp: 0 };
-  var before = Math.max(0, +ch.hp.current || 0);
-  var max = Math.max(1, +ch.hp.max || 1);
-  var temp = Math.max(0, +ch.hp.temp || 0);
-  if (delta > 0) {
-    ch.hp.current = Math.min(max, before + delta);
-    if (ch.hp.current > 0) ch.deathSaves = { succ: 0, fail: 0 };
-  } else {
-    var amt = -delta;
-    var absorbed = Math.min(temp, amt);
-    ch.hp.temp = temp - absorbed;
-    ch.hp.current = Math.max(0, before - (amt - absorbed));
-    if (before > 0 && ch.hp.current === 0) {
-      if (!Array.isArray(ch.diceLog)) ch.diceLog = [];
-      /* The dealing browser logged the drop locally and its appendRoll
-         lands before this op in the same batch — a newest entry that
-         already is the drop means the entry exists; do not add a
-         second one. (Same rule as api/party.js.) */
-      var newest = ch.diceLog[0];
-      if (!newest || newest.label !== ch.name + ' drops to 0 HP' || +newest.total !== 0) {
-        ch.diceLog.unshift({ uid: fakeLogCounter(), t: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), label: ch.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
-        if (ch.diceLog.length > 60) ch.diceLog.length = 60;
-      }
-    }
-  }
-  ch.hp.max = max;
-}
 function createFakeCloud() {
   var store = { party: null, combat: null, map: null, rolls: null };
   /* ETags, one per store (null = no document stored yet). Assigned
@@ -782,6 +747,13 @@ function createFakeCloud() {
      - delayNextGet(name, ms): the document is READ when the delay
        expires, not when the GET started, so a write that lands while
        the GET is in flight is visible in the response (R4 init-race).
+     - delayNextPostResponse(name, ms): the POST is validated and
+       applied IMMEDIATELY, but the 200 response only resolves
+       after ms — the write landed and the client has not heard
+       back yet, so a poll in the gap adopts it (the lost-200 /
+       slow-response interleaving: prune + identity drain). The
+       response is snapshotted at apply time (jsonResp stringifies
+       at creation), so a later write cannot leak into it.
      - setFailPost(name, on): POSTs to that store answer 500 with
        nothing applied, until cleared — the client's retry loop must
        pick the op up once the store recovers (R6).
@@ -799,19 +771,31 @@ function createFakeCloud() {
      - forceConflictNextPost(name): the next POST is applied exactly
        as normal, then answered 409 with the live doc — the client's
        409 handler must see its own write id in the doc's ring and
-       treat it as a flushed adopt instead of merging and re-sending. */
+       treat it as a flushed adopt instead of merging and re-sending.
+     - applyThenFailPost(name, on): the POST is validated and
+       applied (the write LANDS, rev +1), but the response is lost
+       — the returned promise rejects, as if the connection dropped
+       after the server committed. The client's .catch schedules
+       the retry, which must then 409 and adopt (pruning the
+       landed intents) instead of re-sending them (the lost-200 /
+       409-ordering interleaving). One-shot: consumed by the next
+       POST to that store. */
   var postDelays = {};
+  var postResponseDelays = {};
   var getDelays = {};
   var failPosts = {};
   var loseNextResponses = {};
   var delayNextResponses = {};
   var forceNextConflicts = {};
+  var applyThenFailPosts = {};
   function delayNextPost(name, ms) { postDelays[name] = ms; }
+  function delayNextPostResponse(name, ms) { postResponseDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function loseNextPostResponse(name) { loseNextResponses[name] = true; }
   function delayNextResponse(name, ms) { delayNextResponses[name] = ms; }
   function forceConflictNextPost(name) { forceNextConflicts[name] = true; }
+  function applyThenFailPost(name, on) { if (on) applyThenFailPosts[name] = true; else delete applyThenFailPosts[name]; }
   function emptyFor(name) {
     if (name === 'party') return emptyPartyPayload();
     if (name === 'combat') return emptyCombatPayload();
@@ -847,221 +831,31 @@ function createFakeCloud() {
     });
     return out;
   }
-  function clampCoord(v) {
-    var n = Math.round(+v || 0);
-    return Math.max(0, Math.min(200, n));
-  }
   /* Apply one op to a stored doc. Returns 'applied' or
      'rejected:<reason>'; throws {status, code} for a malformed op. */
   function applyOp(name, doc, op) {
     if (!op || typeof op !== 'object' || !op.op) {
       var e0 = new Error('malformed op'); e0.status = 400; e0.code = 'bad_op'; throw e0;
     }
-    if (name === 'party') {
-      if (op.op === 'adjustHp') {
-        var ach = null;
-        doc.characters.forEach(function (x) { if (x && x.id === op.id) ach = x; });
-        if (!ach) return 'rejected:not-found';
-        if (typeof op.delta !== 'number' || !isFinite(op.delta) || Math.floor(op.delta) !== op.delta || op.delta === 0) {
-          var eA = new Error('adjustHp needs a non-zero integer delta'); eA.status = 400; eA.code = 'bad_op'; throw eA;
-        }
-        fakeAdjustHp(ach, op.delta);
-        return 'applied';
-      }
-      if (op.op === 'appendRoll') {
-        var rch = null;
-        doc.characters.forEach(function (x) { if (x && x.id === op.id) rch = x; });
-        if (!rch) return 'rejected:not-found';
-        var rent = op.entry;
-        if (!rent || typeof rent !== 'object' || !rent.uid || typeof rent.uid !== 'string' || !isFinite(+rent.total)) {
-          var eR = new Error('appendRoll needs a valid entry with a uid'); eR.status = 400; eR.code = 'bad_op'; throw eR;
-        }
-        if (!Array.isArray(rch.diceLog)) rch.diceLog = [];
-        var rseen = false;
-        rch.diceLog.forEach(function (x) { if (x && x.uid === rent.uid) rseen = true; });
-        if (rseen) return 'rejected:duplicate';
-        rch.diceLog.unshift({
-          uid: String(rent.uid).slice(0, 80),
-          t: typeof rent.t === 'string' ? rent.t : '',
-          label: String(rent.label || '').slice(0, 200),
-          total: +rent.total,
-          detail: String(rent.detail || '').slice(0, 500),
-          kind: (rent.kind === 'crit' || rent.kind === 'fumble') ? rent.kind : ''
-        });
-        if (rch.diceLog.length > 60) rch.diceLog.length = 60;
-        return 'applied';
-      }
-      if (op.op === 'updateCharacter') {
-        var uch = null;
-        doc.characters.forEach(function (x) { if (x && x.id === op.id) uch = x; });
-        if (!uch) return 'rejected:not-found';
-        if (!op.fields || typeof op.fields !== 'object' || !Object.keys(op.fields).length) {
-          var eU = new Error('updateCharacter needs non-empty fields'); eU.status = 400; eU.code = 'bad_op'; throw eU;
-        }
-        var badField = null;
-        Object.keys(op.fields).forEach(function (f) { if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) badField = f; });
-        if (badField) {
-          var eU2 = new Error('updateCharacter field not whitelisted: ' + badField); eU2.status = 400; eU2.code = 'bad_op'; throw eU2;
-        }
-        Object.keys(op.fields).forEach(function (f) {
-          if (f === 'hp' && op.fields.hp && typeof op.fields.hp === 'object') {
-            var nhp = {
-              current: Math.max(0, +op.fields.hp.current || 0),
-              max: Math.max(1, +op.fields.hp.max || 1),
-              temp: Math.max(0, +op.fields.hp.temp || 0)
-            };
-            nhp.current = Math.min(nhp.max, nhp.current);
-            uch.hp = nhp;
-          } else if (f === 'deathSaves' && op.fields.deathSaves && typeof op.fields.deathSaves === 'object') {
-            uch.deathSaves = {
-              succ: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.succ || 0))),
-              fail: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.fail || 0)))
-            };
-          } else {
-            uch[f] = JSON.parse(JSON.stringify(op.fields[f]));
-          }
-        });
-        return 'applied';
-      }
-      if (op.op === 'clearDiceLog') {
-        var cch = null;
-        doc.characters.forEach(function (x) { if (x && x.id === op.id) cch = x; });
-        if (!cch) return 'rejected:not-found';
-        if (!Array.isArray(cch.diceLog)) cch.diceLog = [];
-        if (!op.uids && !op.legacy) {
-          /* Old client (no seen-set on the op): the previous
-             whole-log clear. Mirrors api/party.js. */
-          cch.diceLog = [];
-          return 'applied';
-        }
-        /* Scoped clear, mirroring api/party.js: only entries this
-           client had seen — uids in op.uids, legacy entries matching
-           one in op.legacy by label/total/time/detail/kind. */
-        var fUids = {};
-        (Array.isArray(op.uids) ? op.uids : []).forEach(function (u) { if (typeof u === 'string') fUids[u] = true; });
-        var fLegacy = {};
-        (Array.isArray(op.legacy) ? op.legacy : []).forEach(function (e) {
-          if (e && typeof e === 'object') fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')] = true;
-        });
-        cch.diceLog = cch.diceLog.filter(function (e) {
-          if (!e) return false;
-          if (e.uid) return !fUids[e.uid];
-          return !fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')];
-        });
-        return 'applied';
-      }
-      if (op.op === 'upsertCharacter') {
-        var c = op.character;
-        if (!c || typeof c !== 'object' || !c.id) { var e1 = new Error('bad upsert'); e1.status = 400; e1.code = 'bad_op'; throw e1; }
-        if ((doc.deletedCharacters || []).indexOf(c.id) !== -1) return 'rejected:tombstoned';
-        var fi = -1;
-        doc.characters.forEach(function (x, i) { if (x && x.id === c.id) fi = i; });
-        if (fi === -1) doc.characters.push(JSON.parse(JSON.stringify(c)));
-        else doc.characters[fi] = JSON.parse(JSON.stringify(c));
-        return 'applied';
-      }
-      if (op.op === 'deleteCharacter') {
-        var id = String(op.id || '');
-        if (!id) { var e2 = new Error('bad delete'); e2.status = 400; e2.code = 'bad_op'; throw e2; }
-        doc.characters = doc.characters.filter(function (x) { return x && x.id !== id; });
-        if ((doc.deletedCharacters || []).indexOf(id) === -1) doc.deletedCharacters.push(id);
-        return 'applied';
-      }
-      if (op.op === 'setRuleset') { doc.ruleset = op.ruleset; return 'applied'; }
-    }
-    if (name === 'combat') {
-      if (op.op === 'setScalar') {
-        if (op.key === 'active' || op.key === 'started' || op.key === 'fightMode') doc[op.key] = !!op.value;
-        else if (op.key === 'round') doc.round = Math.max(1, Math.floor(+op.value || 1));
-        else if (op.key === 'current') doc.current = Math.max(0, Math.floor(+op.value || 0));
-        else { var e3 = new Error('unknown scalar'); e3.status = 400; e3.code = 'bad_op'; throw e3; }
-        return 'applied';
-      }
-      if (op.op === 'addEntry') {
-        var en = op.entry;
-        if (!en || typeof en !== 'object' || !en.id) { var e4 = new Error('bad entry'); e4.status = 400; e4.code = 'bad_op'; throw e4; }
-        if ((doc.deletedEntries || []).indexOf(en.id) !== -1) return 'rejected:tombstoned';
-        var ei = -1;
-        doc.entries.forEach(function (x, i) { if (x.id === en.id) ei = i; });
-        if (ei === -1) doc.entries.push(JSON.parse(JSON.stringify(en)));
-        else doc.entries[ei] = JSON.parse(JSON.stringify(en));
-        return 'applied';
-      }
-      if (op.op === 'updateEntry') {
-        var ui = -1;
-        doc.entries.forEach(function (x, i) { if (x.id === op.id) ui = i; });
-        if (ui === -1) return 'rejected:not-found';
-        Object.keys(op.fields || {}).forEach(function (k) { doc.entries[ui][k] = JSON.parse(JSON.stringify(op.fields[k])); });
-        return 'applied';
-      }
-      if (op.op === 'removeEntry') {
-        var rid = String(op.id || '');
-        doc.entries = doc.entries.filter(function (x) { return x.id !== rid; });
-        if ((doc.deletedEntries || []).indexOf(rid) === -1) doc.deletedEntries.push(rid);
-        return 'applied';
-      }
-    }
-    if (name === 'map') {
-      var toks = doc.tokens || [];
-      function tokById(tid) { var f = null; toks.forEach(function (t) { if (t.id === tid) f = t; }); return f; }
-      if (op.op === 'moveToken') {
-        var mt = tokById(op.tokenId);
-        if (!mt) return 'rejected:not-found';
-        mt.x = clampCoord(op.x); mt.y = clampCoord(op.y);
-        if (op.movedBy) mt.movedBy = JSON.parse(JSON.stringify(op.movedBy));
-        return 'applied';
-      }
-      if (op.op === 'claimToken') {
-        var ct = tokById(op.tokenId);
-        if (!ct) return 'rejected:not-found';
-        if (ct.ownerVisitorId && ct.ownerVisitorId !== op.ownerVisitorId && !op.force) return 'rejected:claimed';
-        ct.ownerVisitorId = op.ownerVisitorId;
-        return 'applied';
-      }
-      if (op.op === 'releaseClaim') {
-        var rt = tokById(op.tokenId);
-        if (!rt) return 'rejected:not-found';
-        if (rt.ownerVisitorId && rt.ownerVisitorId !== op.ownerVisitorId) return 'rejected:not-owner';
-        rt.ownerVisitorId = null;
-        return 'applied';
-      }
-      if (op.op === 'setGrid') { doc.map.grid = JSON.parse(JSON.stringify(op.grid)); return 'applied'; }
-      if (op.op === 'setImage') { doc.map.image = op.image ? JSON.parse(JSON.stringify(op.image)) : null; return 'applied'; }
-      if (op.op === 'setName') { doc.name = String(op.name || ''); return 'applied'; }
-      if (op.op === 'setDm') { doc.dm = JSON.parse(JSON.stringify(op.dm)); return 'applied'; }
-      if (op.op === 'addToken') {
-        var nt = op.token;
-        if (!nt || typeof nt !== 'object' || !nt.id) { var e5 = new Error('bad token'); e5.status = 400; e5.code = 'bad_op'; throw e5; }
-        if (nt.charId && (doc.deletedTokens || []).indexOf(nt.charId) !== -1) return 'rejected:tombstoned';
-        var ni = -1;
-        toks.forEach(function (x, i) { if (x.id === nt.id) ni = i; });
-        if (ni === -1) toks.push(JSON.parse(JSON.stringify(nt)));
-        else toks[ni] = JSON.parse(JSON.stringify(nt));
-        doc.tokens = toks;
-        return 'applied';
-      }
-      if (op.op === 'deleteToken') {
-        var dt = tokById(op.tokenId);
-        if (!dt) return 'rejected:not-found';
-        doc.tokens = toks.filter(function (x) { return x.id !== op.tokenId; });
-        if (dt.kind === 'character' && dt.charId && (doc.deletedTokens || []).indexOf(dt.charId) === -1) doc.deletedTokens.push(dt.charId);
-        return 'applied';
-      }
-      if (op.op === 'clearDeletedTokens') { doc.deletedTokens = []; return 'applied'; }
-      if (op.op === 'updateToken') {
-        var ut = tokById(op.tokenId);
-        if (!ut) return 'rejected:not-found';
-        Object.keys(op.fields || {}).forEach(function (k) {
-          if (k === 'x' || k === 'y' || k === 'ownerVisitorId') return;
-          ut[k] = JSON.parse(JSON.stringify(op.fields[k]));
-        });
-        return 'applied';
-      }
-    }
+    /* The real server op-application functions (review 6149655849
+       item 2): the fake cloud is not a second implementation of the
+       op semantics — temp absorption, drop entries, uid dedupe,
+       whitelists, sanitising and 400 validation are all the shipped
+       code now. The op is deep-cloned first: the real server only
+       ever sees ops over JSON, never the client's live objects, and
+       the real upsertCharacter stores its character by reference —
+       without the clone the divergence guard's snapshot would alias
+       live sheet state. */
+    if (name === 'party') return partyApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
+    if (name === 'combat') return combatApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
+    if (name === 'map') return mapApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
     if (name === 'rolls') {
       if (op.op === 'append') {
         var re = op.entry;
         if (!re || typeof re !== 'object' || !re.uid) { var e6 = new Error('bad roll entry'); e6.status = 400; e6.code = 'bad_op'; throw e6; }
+        /* Mirror api/rolls.js sanitizeEntry: a non-numeric total
+           400s (a cantrip entry's total is "—"). */
+        if (!isFinite(+re.total)) { var eTot = new Error('roll total must be a number'); eTot.status = 400; eTot.code = 'bad_op'; throw eTot; }
         var seen = false;
         doc.entries.forEach(function (x) { if (x.uid === re.uid) seen = true; });
         if (seen) return 'rejected:duplicate';
@@ -1112,6 +906,10 @@ function createFakeCloud() {
         var bodyText = (opts && opts.body) || '{}';
         var pd = postDelays[name];
         if (pd) delete postDelays[name];
+        var prd = postResponseDelays[name];
+        if (prd) delete postResponseDelays[name];
+        var atf = applyThenFailPosts[name];
+        if (atf) delete applyThenFailPosts[name];
         /* The read happens when the POST ARRIVES, like the real
            server reading at request time: the document and its ETag
            are captured now, and the conditional commit below runs
@@ -1162,7 +960,7 @@ function createFakeCloud() {
           for (var i = 0; i < parsed.ops.length; i++) {
             var r;
             try { r = applyOp(name, readDoc, parsed.ops[i]); } catch (e) {
-              if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || '') });
+              if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || ''), failedOpIndex: i });
               throw e;
             }
             if (r === 'applied') applied.push(parsed.ops[i].op);
@@ -1226,9 +1024,29 @@ function createFakeCloud() {
           var resp = processPost();
           return new Promise(function (resolve) { setTimeout(function () { resolve(resp); }, rd); });
         }
+        if (atf) {
+          /* Apply, then fail the response: the write lands and
+             commits (processPost runs for its side effects and its
+             response is discarded), but the client never hears
+             back — the promise rejects as if the connection
+             dropped after the commit, so the client's .catch
+             schedules the retry. */
+          processPost();
+          return Promise.reject(new Error('fake lost response'));
+        }
         if (pd) {
           return new Promise(function (resolve) {
             setTimeout(function () { resolve(processPost()); }, pd);
+          });
+        }
+        if (prd) {
+          /* Response-only delay: the write lands NOW (processPost
+             applies and commits, and the response is snapshotted),
+             but the client only hears back after the delay — the
+             gap in which a poll adopts the landed write. */
+          var resp = processPost();
+          return new Promise(function (resolve) {
+            setTimeout(function () { resolve(resp); }, prd);
           });
         }
         return processPost();
@@ -1242,7 +1060,12 @@ function createFakeCloud() {
       text: function () { return Promise.resolve(''); },
     });
   }
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost };
+  /* applyOp is exposed for the runCase divergence guard: it folds
+     the intents recorded during an action onto a snapshot of the
+     local state, with the server's semantics (temp absorption,
+     death-save clear on heal, uid dedupe) — the same function the
+     fake cloud's POST path applies. */
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

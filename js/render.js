@@ -100,18 +100,27 @@ function renderRoster(){
   el.querySelectorAll("[data-del]").forEach(function(n){n.addEventListener("click",function(e){e.stopPropagation();deleteCharacter(n.getAttribute("data-del"));});});
 }
 function openSheet(id){state.activeId=id;save();renderSheet();window.scrollTo(0,0);}
-function addCharacter(){var c=newCharacter();sectionLocks[c.id]={identity:false,abilities:false,saves:false,skills:false,spellAbility:false,attacks:false,combat:false,features:false,proficiencies:false,notes:false,spells:false,limitedFeatures:false,story:false};saveSectionLocks();state.characters.push(c);state.activeId=c.id;save();renderSheet();window.scrollTo(0,0);}
+function addCharacter(){var c=newCharacter();sectionLocks[c.id]={identity:false,abilities:false,saves:false,skills:false,spellAbility:false,attacks:false,combat:false,features:false,proficiencies:false,notes:false,spells:false,limitedFeatures:false,story:false};saveSectionLocks();state.characters.push(c);state.activeId=c.id;/* Intent (roadmap item 2): a new character is an explicit upsert. */if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:c});save();renderSheet();window.scrollTo(0,0);}
 function duplicateCharacter(id){
   for(var i=0;i<state.characters.length;i++)if(state.characters[i].id===id){
     var copy=JSON.parse(JSON.stringify(state.characters[i]));copy.id=uid();copy.name=copy.name+" (copy)";copy.diceLog=[];
-    state.characters.push(copy);save();renderRoster();return;
+    state.characters.push(copy);
+    /* Intent: a duplicate is a new character — an explicit upsert. */
+    if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:copy});
+    save();renderRoster();return;
   }
 }
 function deleteCharacter(id){
   var c=null;state.characters.forEach(function(x){if(x.id===id)c=x;}); if(!c)return;
   confirmModal("Delete "+c.name+"?","This removes the character from this browser. Export the JSON first if you want to keep a copy.",[
     {label:"Cancel"},
-    {label:"Delete character",primary:true,fn:function(){state.characters=state.characters.filter(function(x){return x.id!==id;});if(state.activeId===id)state.activeId=null;save();renderRoster();}}
+    {label:"Delete character",primary:true,fn:function(){
+      /* Intent (roadmap item 2): a delete is EXPLICIT — only this
+         action sends deleteCharacter. A character disappearing from
+         local state any other way must never delete on the server. */
+      if(typeof recordPartyIntent==='function')recordPartyIntent({op:'deleteCharacter',id:id});
+      state.characters=state.characters.filter(function(x){return x.id!==id;});if(state.activeId===id)state.activeId=null;save();renderRoster();
+    }}
   ]);
 }
 function exportCharacter(id){
@@ -346,6 +355,7 @@ function itemPickerItems(cat,q){
 }
 function fmtPickerWeight(w){return (w==null||w==="")?"—":(w+" lb");}
 function addInventoryItem(c,item){
+  var before=(typeof syncClone==='function')?syncClone(c):null;
   c.inventory.push({id:uid(),name:item.name,qty:1,weight:(item.weight==null?0:+item.weight)});
   var acNote="";
   /* Armour picked here sets AC exactly as a Reference armour add does
@@ -356,6 +366,10 @@ function addInventoryItem(c,item){
     if(ar){ applyArmourAC(c,ar); acNote=" · AC "+c.ac; }
   }
   save(); renderSheet();
+  /* Intent: the inventory add — and the AC change when armour is
+     added — are exactly the changed fields, taken after renderSheet
+     so its recomputes are captured. */
+  if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   showToast("Added to inventory",item.name,((item.weight==null?0:+item.weight)+" lb"+(item.cost?" · "+item.cost:"")+acNote),"");
 }
 function renderItemPickerList(c){
@@ -405,8 +419,10 @@ function openItemPicker(c){
     if(!name){$("itemPickerCustomName").focus();return;}
     var qty=Math.max(1,+$("itemPickerCustomQty").value||1);
     var w=Math.max(0,+$("itemPickerCustomWeight").value||0);
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     c.inventory.push({id:uid(),name:name,qty:qty,weight:w});
     save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     showToast("Added to inventory",name,w+" lb","");
     $("itemPickerCustomName").value="";$("itemPickerCustomQty").value="1";$("itemPickerCustomWeight").value="";
   });

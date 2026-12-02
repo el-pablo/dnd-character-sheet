@@ -63,7 +63,13 @@ function mapSetDm(on) {
   lsSet(STORAGE_KEYS.mapDm, on ? "1" : "0");
   if (on) {
     var v = mapVisitorId();
-    if (v && (!map.dm || map.dm.visitorId !== v)) { map.dm = { visitorId: v, claimedAt: new Date().toISOString() }; mapMutate(); }
+    if (v && (!map.dm || map.dm.visitorId !== v)) {
+      map.dm = { visitorId: v, claimedAt: new Date().toISOString() };
+      /* Intent: becoming the DM is an explicit setDm. Turning the
+         DM flag off changes only this browser's localStorage. */
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setDm', dm: map.dm });
+      mapMutate();
+    }
   }
   renderMap();
 }
@@ -237,6 +243,8 @@ function mapFinishUpload(dataUrl, width, height) {
     if (oldKey) mapDeleteImageBlob(oldKey);
     map.map.image = { url: j.url, blobKey: j.blobKey, width: j.width || width, height: j.height || height, bytes: j.bytes || 0, format: j.format || "" };
     if (j.width) mapWorldSize = { w: j.width, h: j.height };
+    /* Intent: the new image is an explicit setImage. */
+    if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setImage', image: map.map.image });
     mapMutate();
     renderMap();
     showToast("Map image uploaded", "—", "The whole party can see it now", "");
@@ -274,8 +282,18 @@ function mapUseImageUrl(url) {
 }
 function mapSetImageUrl(url, width, height) {
   var oldKey = map.map.image && map.map.image.blobKey;
+  var img = { url: url, blobKey: null, width: width || 0, height: height || 0, bytes: 0, format: "" };
+  /* Intent: the new image is an explicit setImage. Record FIRST: a
+     URL the server would reject (e.g. one with a space) is dropped
+     at record time — do not set it locally either, or the sheet
+     would show an image the cloud never holds behind a "whole
+     party can see it now" toast. */
+  if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'setImage', image: img })) {
+    showToast("Image URL", "—", "That link isn't a usable image URL — check for spaces, and use a full https:// link.", "");
+    return;
+  }
   if (oldKey) mapDeleteImageBlob(oldKey);
-  map.map.image = { url: url, blobKey: null, width: width || 0, height: height || 0, bytes: 0, format: "" };
+  map.map.image = img;
   mapWorldSize = { w: width || 1200, h: height || 900 };
   mapMutate();
   renderMap();
@@ -414,7 +432,7 @@ function renderMap() {
   var zo = $("mapZoomOut"); if (zo) zo.onclick = function () { mapSetZoom(mapViewState().zoom / 1.25); };
   var zi = $("mapZoomIn"); if (zi) zi.onclick = function () { mapSetZoom(mapViewState().zoom * 1.25); };
   var zr = $("mapZoomReset"); if (zr) zr.onclick = function () { mapSaveViewState({ zoom: 1, panX: 0, panY: 0 }); mapApplyWorldTransform(); };
-  var gt = $("mapGridToggle"); if (gt) gt.onclick = function () { map.map.grid.visible = !map.map.grid.visible; mapMutate(); renderMap(); };
+  var gt = $("mapGridToggle"); if (gt) gt.onclick = function () { map.map.grid.visible = !map.map.grid.visible; /* Intent: the grid toggle is an explicit setGrid with the whole grid. */ if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setGrid', grid: map.map.grid }); mapMutate(); renderMap(); };
   var dt = $("mapDmToggle"); if (dt) dt.onclick = function () { mapSetDm(!mapIsDm()); };
   var cb = $("mapClaimBtn"); if (cb) cb.onclick = function () { mapClaimFromPicker(false); };
   var rb = $("mapReclaimBtn"); if (rb) rb.onclick = function () {
@@ -428,7 +446,11 @@ function renderMap() {
     var prev = mapIdentity();
     if (prev && prev.charId) {
       var t = tokenByCharId(map, prev.charId);
-      if (t && t.ownerVisitorId === mapVisitorId()) { t.ownerVisitorId = null; mapMutate(); }
+      if (t && t.ownerVisitorId === mapVisitorId()) {
+        /* Intent: releasing my own claim is an explicit releaseClaim. */
+        if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'releaseClaim', tokenId: t.id, ownerVisitorId: mapVisitorId() });
+        t.ownerVisitorId = null; mapMutate();
+      }
     }
     mapSetIdentity(null); renderMap();
   };
@@ -470,6 +492,11 @@ function renderMap() {
       /* Clearing deletedTokens brings back any token a player
          deliberately deleted — that is the way to undo a delete. */
       var hadDeleted = (map.deletedTokens || []).length;
+      /* Intent: clearing the deleted-token list is an explicit
+         clearDeletedTokens, recorded BEFORE the token creations
+         below — the server rejects an addToken for a tombstoned
+         charId, so the clear must precede the adds in the batch. */
+      if (hadDeleted && typeof recordMapIntent === 'function') recordMapIntent({ op: 'clearDeletedTokens' });
       map.deletedTokens = [];
       var changed = syncTokensWithParty(map, state.characters);
       refreshTokenCopies(map, state.characters);
@@ -483,19 +510,34 @@ function renderMap() {
         { label: "Delete map", primary: true, fn: function () {
           var oldKey = map.map.image && map.map.image.blobKey;
           if (oldKey) mapDeleteImageBlob(oldKey);
-          map = emptyMapState();
+          var oldMap = map;
+          var fresh = emptyMapState();
+          /* Intent: deleting the map is recorded from the OLD map,
+             before it is replaced — a deleteToken per token, then
+             the image / grid / name / DM clears, in the same
+             order the diff would have produced them. */
+          if (typeof recordMapIntent === 'function') {
+            (oldMap.tokens || []).forEach(function (tok) { recordMapIntent({ op: 'deleteToken', tokenId: tok.id }); });
+            recordMapIntent({ op: 'setImage', image: null });
+            recordMapIntent({ op: 'setGrid', grid: fresh.map.grid });
+            recordMapIntent({ op: 'setName', name: '' });
+            recordMapIntent({ op: 'setDm', dm: fresh.dm });
+            if ((oldMap.deletedTokens || []).length) recordMapIntent({ op: 'clearDeletedTokens' });
+          }
+          map = fresh;
           mapMutate();
           renderMap();
         } }
       ]);
     };
     var nm = $("mapNameInput");
-    if (nm) nm.addEventListener("change", function () { map.name = String(nm.value || "").slice(0, 120); mapMutate(); renderMap(); });
+    if (nm) nm.addEventListener("change", function () { map.name = String(nm.value || "").slice(0, 120); if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setName', name: map.name }); mapMutate(); renderMap(); });
     [["mapGridSize", "sizePx", 5, 400, 40], ["mapGridOffX", "offsetX", -2000, 2000, 0], ["mapGridOffY", "offsetY", -2000, 2000, 0], ["mapGridFeet", "feetPerSquare", 1, 100, 5]].forEach(function (spec) {
       var inp = $(spec[0]);
       if (inp) inp.addEventListener("change", function () {
         var v = Math.max(spec[2], Math.min(spec[3], +inp.value || spec[4]));
         map.map.grid[spec[1]] = v;
+        if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setGrid', grid: map.map.grid });
         mapMutate();
         renderMap();
       });
@@ -513,6 +555,7 @@ function renderMap() {
       map.map.grid.offsetX = cal.offsetX;
       map.map.grid.offsetY = cal.offsetY;
       mapCalibrating = false; mapCalDrag = null;
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setGrid', grid: map.map.grid });
       mapMutate(); renderMap();
       showToast("Grid calibrated", cal.sizePx + " px per square", "Tokens stay on their squares — the grid moved under them", "");
     };
@@ -591,7 +634,10 @@ function mapDrawRuler() {
 function mapTakeover(charId, ch, vid) {
   var t = tokenByCharId(map, charId);
   if (!t) return;
-  if (typeof mapMarkForceClaim === "function") mapMarkForceClaim(t.id);
+  /* Intent: a deliberate Take-over is a forced claim — the claim op
+     carries force:true, so an ordinary first claim can never steal
+     a claim on rebase. This replaces mapMarkForceClaim. */
+  if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'claimToken', tokenId: t.id, ownerVisitorId: vid, force: true });
   t.ownerVisitorId = vid;
   if (!mapIsDm()) releaseTokensOwnedBy(map, vid, charId);
   mapSetIdentity(charId, ch.name); mapMutate(); renderMap(); showToast("You are " + ch.name, "—", "Drag their token to move it", "");
@@ -680,6 +726,10 @@ function mapDragEnd() {
       var clamped = clampTokenPos(finalPos.x, finalPos.y, t2.size, map, mapWorldSize.w, mapWorldSize.h);
       t2.x = clamped.x; t2.y = clamped.y;
       t2.movedBy = { visitorId: mapVisitorId(), at: new Date().toISOString() };
+      /* Intent: a drag ends in an explicit moveToken with the final
+         snapped position and who moved it — the movedBy is carried
+         in the intent, never re-read from the token at flush time. */
+      if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'moveToken', tokenId: t2.id, x: t2.x, y: t2.y, movedBy: t2.movedBy });
       mapMutate();
     }
   }

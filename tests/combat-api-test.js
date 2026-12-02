@@ -5,6 +5,9 @@
    defaults, POST then GET round-trip through the web-stream reader,
    entry sanitising (foe HP kept, character HP dropped, unknown fields
    dropped, entry cap), invalid POST rejection, and blobConfigured.
+   A batch whose second op is invalid 400s with failedOpIndex 1 and
+   applies nothing (the 400 drop-and-reflush contract, PR #3 fourth
+   review).
    Run: node tests/combat-api-test.js
    Exits non-zero on any failure. */
 'use strict';
@@ -189,6 +192,26 @@ const COMBAT = {
   assert.strictEqual(r.json.diag.hasStoreId, true);
   assert.strictEqual(r.json.diag.hasOidc, false, 'VERCEL_OIDC_TOKEN is not injected into the runtime');
   delete process.env.BLOB_STORE_ID;
+
+  // 6. A batch whose SECOND op is invalid 400s with the failing op index,
+  // and applies NOTHING (the batch runs against a discarded clone, so the
+  // valid first op does not land either). This is the server side of the
+  // 400 drop-and-reflush contract (PR #3 fourth review): the client drops
+  // exactly the op at failedOpIndex and re-flushes the rest.
+  r = await call('POST', JSON.stringify({
+    baseRev: 2,
+    ops: [
+      { op: 'setScalar', key: 'active', value: true },
+      { op: 'setScalar', key: 'bogusKey', value: true },
+    ]
+  }));
+  assert.strictEqual(r.status, 400, 'batch with a bad second op should be 400');
+  assert.strictEqual(r.json.failedOpIndex, 1, '400 must name the failing op index (1)');
+  assert.strictEqual(r.json.error, 'bad_op', '400 error is bad_op');
+  assert.ok(/unknown scalar/.test(r.json.detail || ''), '400 detail names the bad op, got: ' + r.json.detail);
+  r = await call('GET');
+  assert.strictEqual(r.json.rev, 2, 'failed batch must not bump rev');
+  assert.strictEqual(r.json.active, false, 'failed batch must not apply even its valid first op');
 
   console.log('combat-api-test: all assertions passed');
 })().catch((e) => { console.error('combat-api-test FAILED:', e); process.exit(1); });

@@ -7,6 +7,7 @@ function bindSheet(c){
       var path=inp.getAttribute("data-f");
       var val=inp.type==="checkbox"?inp.checked:(inp.type==="number"?+inp.value||0:inp.value);
       if(path==="level")val=Math.max(1,Math.min(20,+val||1));
+      var before=(typeof syncClone==='function')?syncClone(c):null;
       setPath(c,path,val);
       /* A hand-edited AC is the player's own number: stop recomputing
          it from armour when Dex changes. Adding armour again later
@@ -14,6 +15,11 @@ function bindSheet(c){
       if(path==="ac") c.autoAC={armour:"",shield:false};
       save();
       if(["level","name","className","race"].indexOf(path)>=0||path.indexOf("abilities.")===0||path==="hitDice.die"||path.indexOf("hp.")===0)renderSheet();
+      /* Intent (roadmap item 2): record updateCharacter with exactly
+         the changed fields, AFTER renderSheet() so the recomputes it
+         runs (auto attacks, auto AC, inventory weights) are captured.
+         A typed-in HP number is a whole-hp SET, never an adjustHp. */
+      if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,path.indexOf("hp.")===0);
       /* HP edits (including typing a number straight into the Current /
          Max / Temp HP fields) re-render, so the party HP strip in fight
          mode updates live without a reload or a tab switch. The change
@@ -23,6 +29,7 @@ function bindSheet(c){
   });
   root.querySelectorAll("[data-arr]").forEach(function(inp){
     inp.addEventListener("change",function(){
+      var before=(typeof syncClone==='function')?syncClone(c):null;
       var arr=c[inp.getAttribute("data-arr")];var item=arr[+inp.getAttribute("data-i")];
       item[inp.getAttribute("data-k")]=inp.type==="number"?+inp.value||0:inp.value;
       /* A hand-edited attack bonus is the player's own number: stop
@@ -30,50 +37,63 @@ function bindSheet(c){
       if(inp.getAttribute("data-arr")==="attacks"&&inp.getAttribute("data-k")==="bonus") item.autoBonus=false;
       save();
       if(inp.getAttribute("data-arr")==="inventory")renderSheet();
+      if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     });
   });
   root.querySelectorAll("[data-arrbool]").forEach(function(inp){
     inp.addEventListener("change",function(){
+      var before=(typeof syncClone==='function')?syncClone(c):null;
       var arr=c[inp.getAttribute("data-arrbool")];arr[+inp.getAttribute("data-i")][inp.getAttribute("data-k")]=inp.checked; save();
+      if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     });
   });
   function on(sel,fn){root.querySelectorAll(sel).forEach(function(n){n.addEventListener("click",function(){fn(n);});});}
   on("[data-roll-ability]",function(n){var k=n.getAttribute("data-roll-ability");rollCheck(c,ABILITY_FULL[k]+" check",[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}]);});
   on("[data-roll-save]",function(n){var k=n.getAttribute("data-roll-save");var parts=[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}];if(c.saveProf[k])parts.push({label:"Proficiency",value:profBonus(c.level)});rollCheck(c,ABILITY_FULL[k]+" save",parts);});
   on("[data-roll-skill]",function(n){var k=n.getAttribute("data-roll-skill");var nm=k,ab="str";SKILLS.forEach(function(s){if(s[0]===k){nm=s[1];ab=s[2];}});var parts=[{label:ABIL_SHORT[ab],value:mod(c.abilities[ab])}];var prof=c.skills[k]||0;if(prof===1)parts.push({label:"Proficiency",value:profBonus(c.level)});else if(prof===2)parts.push({label:"Expertise",value:2*profBonus(c.level)});rollCheck(c,nm,parts);});
-  on("[data-saveprof]",function(n){var k=n.getAttribute("data-saveprof");c.saveProf[k]=!c.saveProf[k];save();renderSheet();});
-  on("[data-skillprof]",function(n){var k=n.getAttribute("data-skillprof");c.skills[k]=((c.skills[k]||0)+1)%3;save();renderSheet();});
+  on("[data-saveprof]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-saveprof");c.saveProf[k]=!c.saveProf[k];save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-skillprof]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-skillprof");c.skills[k]=((c.skills[k]||0)+1)%3;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-die]",function(n){var d=+n.getAttribute("data-die");var r=rollDie(d);var kind=d===20&&r===20?"crit":d===20&&r===1?"fumble":"";logRoll(c,"d"+d+" roll",r,"Rolled "+r+" on a d"+d,kind);save();renderSheetLogOnly();});
-  on("[data-cond]",function(n){var x=n.getAttribute("data-cond");var i=c.conditions.indexOf(x);if(i>=0)c.conditions.splice(i,1);else c.conditions.push(x);save();renderSheet();});
+  on("[data-cond]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var x=n.getAttribute("data-cond");var i=c.conditions.indexOf(x);if(i>=0)c.conditions.splice(i,1);else c.conditions.push(x);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-ds]",function(n){
     var kind=n.getAttribute("data-ds"),idx=+n.getAttribute("data-dsi");
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     c.deathSaves[kind]=(c.deathSaves[kind]===idx+1)?idx:idx+1; save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
   on("[data-slot]",function(n){
     var lvl=+n.getAttribute("data-slot"),idx=+n.getAttribute("data-sloti");
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     c.spellSlots[lvl].used=(idx<c.spellSlots[lvl].used)?idx:idx+1; save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
-  on("[data-slotadj]",function(n){var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();});
+  on("[data-slotadj]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-featureuse]",function(n){
     var f=c.limitedFeatures[+n.getAttribute("data-featureuse")]; if(!f)return;
     var left=Math.max(0,(+f.max||0)-(+f.used||0));
     if(left<=0){showToast(f.name,"No uses left","All "+(+f.max||0)+" uses spent — rest to recover","");return;}
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     f.used=(+f.used||0)+1; save();
     showToast(f.name+" used",(Math.max(0,(+f.max||0)-f.used))+" / "+(+f.max||0)+" left","Used 1 of "+(+f.max||0)+" ("+(f.recharge==="short"?"short rest":f.recharge==="long"?"long rest":"no recharge")+")","");
     renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
   on("[data-featurerestore]",function(n){
     var f=c.limitedFeatures[+n.getAttribute("data-featurerestore")]; if(!f)return;
     if((+f.used||0)<=0)return;
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     f.used=(+f.used||0)-1; save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
-  on("[data-featuredel]",function(n){c.limitedFeatures.splice(+n.getAttribute("data-featuredel"),1);save();renderSheet();});
+  on("[data-featuredel]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.limitedFeatures.splice(+n.getAttribute("data-featuredel"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var fpAdd=$("featurePresetAdd"); if(fpAdd)fpAdd.onclick=function(){
     var sel=$("featurePreset"); if(!sel)return;
     var pr=null; FEATURE_PRESETS.forEach(function(p){if(p.name===sel.value)pr=p;});
     if(!pr)return;
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     var f=addLimitedFeature(c,pr.name,presetMaxFor(pr,c),pr.recharge);
     save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     showToast("Feature added",f.name,f.max+" uses, "+(f.recharge==="short"?"short rest":"long rest")+" recharge","");
   };
   var fmAdd=$("featureManualAdd"); if(fmAdd)fmAdd.onclick=function(){
@@ -81,16 +101,18 @@ function bindSheet(c){
     if(!name){if(nameEl)nameEl.focus();return;}
     var mx=Math.max(1,+$("featureManualMax").value||1);
     var rc=$("featureManualRecharge")?$("featureManualRecharge").value:"long";
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     addLimitedFeature(c,name,mx,rc); save(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     showToast("Feature added",name,mx+" uses, "+(rc==="short"?"short rest":rc==="long"?"long rest":"no recharge")+"","");
   };
   on("[data-atk]",function(n){var a=c.attacks[+n.getAttribute("data-atk")];rollCheck(c,a.name+" attack",attackParts(c,a));});
   on("[data-dmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-dmg")],false);});
   on("[data-critdmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-critdmg")],true);});
-  on("[data-delatk]",function(n){c.attacks.splice(+n.getAttribute("data-delatk"),1);save();renderSheet();});
+  on("[data-delatk]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.splice(+n.getAttribute("data-delatk"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-cast]",function(n){castSpell(c,+n.getAttribute("data-cast"));});
-  on("[data-delspell]",function(n){c.spells.splice(+n.getAttribute("data-delspell"),1);save();renderSheet();});
-  on("[data-delitem]",function(n){c.inventory.splice(+n.getAttribute("data-delitem"),1);save();renderSheet();});
+  on("[data-delspell]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.splice(+n.getAttribute("data-delspell"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-delitem]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.inventory.splice(+n.getAttribute("data-delitem"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(c);});
   /* Fight mode + initiative tracker. shFight / qbFight only flip the
      theme (and open Combat); rolling the party's initiative is the
@@ -125,6 +147,13 @@ function bindSheet(c){
     /* Dropping to 0 HP is a moment: log it, so the dice log (and the
        death-save box in fight mode) tell the story. */
     if(!heal&&before>0&&c.hp.current===0)logRoll(c,c.name+" drops to 0 HP",0,"Unconscious — death saves begin","");
+    /* Intent (roadmap item 2): the delta is the ACTION amount, not
+       the local HP change — a heal at full HP still records +amt, so
+       a concurrent damage on another browser does not lose it. The
+       drop entry (logged above) precedes the hp op, which is what
+       the server's drop-entry guard expects. A heal from 0 clears
+       the death saves on the server via adjustHp itself. */
+    if(typeof recordPartyIntent==='function')recordPartyIntent({op:'adjustHp',id:c.id,delta:heal?amt:-amt});
     save(); renderSheet();
   }
   $("hpDamage").onclick=function(){hpChange($("hpAmt"),false);};
@@ -132,19 +161,26 @@ function bindSheet(c){
   var hdC=$("hpDamageC"); if(hdC)hdC.onclick=function(){hpChange($("hpAmtC"),false);};
   var hhC=$("hpHealC"); if(hhC)hhC.onclick=function(){hpChange($("hpAmtC"),true);};
   $("rollDeath").onclick=function(){
+    var before=(typeof syncClone==='function')?syncClone(c):null;
     var r=rollDie(20);
     if(r===20){c.hp.current=1;c.deathSaves={succ:0,fail:0};logRoll(c,"Death save",r,"Natural 20 — back up with 1 HP!","crit");}
     else if(r===1){c.deathSaves.fail=Math.min(3,c.deathSaves.fail+2);logRoll(c,"Death save",r,"Natural 1 — two failures","fumble");}
     else if(r>=10){c.deathSaves.succ=Math.min(3,c.deathSaves.succ+1);logRoll(c,"Death save",r,"Success ("+c.deathSaves.succ+"/3)","");}
     else{c.deathSaves.fail=Math.min(3,c.deathSaves.fail+1);logRoll(c,"Death save",r,"Failure ("+c.deathSaves.fail+"/3)","");}
+    /* Intent: the roll itself is logged by logRoll (appendRoll). A
+       natural 20 is a heal back to 1 HP — an adjustHp(+1); the
+       server clears the death saves. Any other result only moves
+       the death-save pips, recorded as exactly the changed fields. */
+    if(r===20){if(typeof recordPartyIntent==='function')recordPartyIntent({op:'adjustHp',id:c.id,delta:1});}
+    else if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     save(); renderSheet();
   };
   $("shShort").onclick=function(){shortRest(c);};
   $("shLong").onclick=function(){longRest(c);};
-  var aa=$("addAttack"); if(aa)aa.onclick=function(){c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();};
-  var as=$("addSpell"); if(as)as.onclick=function(){c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();};
+  var aa=$("addAttack"); if(aa)aa.onclick=function(){var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
+  var as=$("addSpell"); if(as)as.onclick=function(){var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
   $("addItem").onclick=function(){openItemPicker(c);};
-  var cl=$("clearLog"); if(cl)cl.onclick=function(){c.diceLog=[];save();renderSheet();};
+  var cl=$("clearLog"); if(cl)cl.onclick=function(){c.diceLog=[];if(typeof recordPartyIntent==='function')recordPartyIntent({op:'clearDiceLog',id:c.id});save();renderSheet();};
   on("[data-tabbtn]",function(n){setSheetTab(c,n.getAttribute("data-tabbtn"));});
   on("[data-locktoggle]",function(n){toggleLock(c,n.getAttribute("data-locktoggle"),n);});
   /* Long text preview toggle: per-field Show more / Show less. The
@@ -217,7 +253,13 @@ function castSpell(c,i){
   if(!slot||slot.max===0||slot.used>=slot.max){
     showToast(sp.name,"No slot","No level "+sp.level+" spell slots available — long rest to recover","");return;
   }
-  slot.used++; logRoll(c,sp.name,"Cast","Spent a level "+sp.level+" slot ("+(slot.max-slot.used)+" left)","");
+  var beforeCast=(typeof syncClone==='function')?syncClone(c):null;
+  slot.used++;
+  /* Intent: the slot spend is recorded before the cast is logged,
+     so the flush sends [updateCharacter {spellSlots}, appendRoll]
+     in action order. */
+  if(beforeCast&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,beforeCast,c,false);
+  logRoll(c,sp.name,"Cast","Spent a level "+sp.level+" slot ("+(slot.max-slot.used)+" left)","");
   save(); renderSheet();
 }
 /* Pact Magic (5e 2014): a Warlock regains all expended pact slots on a
@@ -256,6 +298,7 @@ function restoreFeatureUses(c,kind){
 }
 function shortRest(c){
   var avail=c.hitDice.total-c.hitDice.used;
+  var before=(typeof syncClone==='function')?syncClone(c):null;
   if(c.hp.current>=c.hp.max){
     var hadShort=false;
     if(c.limitedFeatures)c.limitedFeatures.forEach(function(f){if(f.recharge==="short"&&f.used>0)hadShort=true;});
@@ -263,15 +306,19 @@ function shortRest(c){
     if(isWarlock(c)&&pactSlotsUsed(c)>0){
       restorePactSlots(c);
       logRoll(c,"Short rest","Pact slots recovered","Already at full HP — Pact Magic slots recovered on a short rest"+(hadShort?" — short-rest features recovered":""),"");
+      if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
       save(); renderSheet(); return;
     }
-    if(hadShort){logRoll(c,"Short rest","Short-rest features recovered","Already at full HP — short-rest features recovered","");save();renderSheet();return;}
+    if(hadShort){logRoll(c,"Short rest","Short-rest features recovered","Already at full HP — short-rest features recovered","");if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);save();renderSheet();return;}
     showToast("Short rest","—","Already at full HP","");return;
   }
   if(avail<=0){showToast("Short rest","—","No hit dice left to spend","");return;}
   confirmModal("Short rest","Spend one hit die (d"+c.hitDice.die+" + CON "+fmtMod(mod(c.abilities.con))+") to recover HP? You have "+avail+" hit dice left.",[
     {label:"Not now"},
     {label:"Spend a hit die",primary:true,fn:function(){
+      /* The callback runs later, after the user confirms: take its
+         own snapshot here, at the moment the action happens. */
+      var beforeRest=(typeof syncClone==='function')?syncClone(c):null;
       var r=rollDie(+c.hitDice.die); var heal=Math.max(0,r+mod(c.abilities.con));
       c.hitDice.used++; var before=c.hp.current; c.hp.current=Math.min(c.hp.max,c.hp.current+heal);
       var pactNote="";
@@ -280,11 +327,18 @@ function shortRest(c){
       if(isWarlock(c)&&pactSlotsUsed(c)>0){restorePactSlots(c);pactNote=" — pact slots recovered";}
       if(hadShortUsed)pactNote+=" — short-rest features recovered";
       logRoll(c,"Short rest — hit die",c.hp.current-before,"Rolled "+r+" + CON "+fmtMod(mod(c.abilities.con))+" → healed "+(c.hp.current-before)+" HP"+pactNote,"");
+      /* Intent: the heal is the ROLLED amount (the server caps it at
+         max — a rebase between record and flush must not lose the
+         heal). The hit-die / slot / feature changes are exactly the
+         changed fields; hp is not in the field set. */
+      if(typeof recordPartyIntent==='function')recordPartyIntent({op:'adjustHp',id:c.id,delta:heal});
+      if(beforeRest&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,beforeRest,c,false);
       save(); renderSheet();
     }}
   ]);
 }
 function longRest(c){
+  var before=(typeof syncClone==='function')?syncClone(c):null;
   c.hp.current=c.hp.max; c.hp.temp=0; c.deathSaves={succ:0,fail:0};
   for(var i=1;i<=9;i++)c.spellSlots[i].used=0;
   restoreFeatureUses(c,"long");
@@ -292,6 +346,10 @@ function longRest(c){
   c.hitDice.used=Math.max(0,c.hitDice.used-regain);
   if(c.conditions.indexOf("Exhaustion")>=0){/* exhaustion drops by 1 level — tracked as a single tag, leave note in log */}
   logRoll(c,"Long rest","Full HP","HP restored, spell slots recovered, regained "+regain+" hit dice","");
+  /* Intent: a long rest is a whole-hp SET (hp back to max) plus the
+     slot / hit-die / feature / death-save changes — one
+     updateCharacter with exactly the changed fields, hp included. */
+  if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,true);
   save(); renderSheet();
 }
 
@@ -306,8 +364,31 @@ function importCharacters(list,sourceLabel){
   if(!list.length){showToast("Import","—","No characters found in that file","");return;}
   confirmModal("Import "+list.length+" character"+(list.length===1?"":"s")+"?","From "+sourceLabel+". Add them to this party, or replace the whole roster?",[
     {label:"Cancel"},
-    {label:"Replace party",fn:function(){state.characters=list;state.activeId=null;save();renderRoster();showToast("Party replaced",list.length+" character(s)","Imported from "+sourceLabel,"");}},
-    {label:"Add to party",primary:true,fn:function(){list.forEach(function(c){state.characters.push(c);});save();renderRoster();showToast("Imported",list.length+" character(s) added","From "+sourceLabel,"");}}
+    {label:"Replace party",fn:function(){
+      /* Intent (roadmap item 2): a replace is explicit — a
+         deleteCharacter for each old character NOT in the new list
+         (an id in both gets only the upsert, never a
+         delete-then-upsert, which the server would reject as
+         tombstoned), and an upsertCharacter for each new character. */
+      if(typeof recordPartyIntent==='function'){
+        var newIds={}; list.forEach(function(nc){newIds[nc.id]=true;});
+        var oldIds={}; state.characters.forEach(function(oc){oldIds[oc.id]=true;});
+        state.characters.forEach(function(oc){if(!newIds[oc.id])recordPartyIntent({op:'deleteCharacter',id:oc.id});});
+        /* An upsert whose id was already in the roster is a whole-
+           sheet REPLACE (pruned by value, not by existence); a new
+           id is a create. The call site tags it — record time
+           cannot tell them apart (see js/intents.js). */
+        list.forEach(function(nc){recordPartyIntent({op:'upsertCharacter',character:nc,_replace:!!oldIds[nc.id]});});
+      }
+      state.characters=list;state.activeId=null;save();renderRoster();showToast("Party replaced",list.length+" character(s)","Imported from "+sourceLabel,"");
+    }},
+    {label:"Add to party",primary:true,fn:function(){
+      /* Tag a replace when the imported id is already in the
+         roster (the push below runs after the record loop, so the
+         check sees the pre-import roster); a new id is a create. */
+      if(typeof recordPartyIntent==='function')list.forEach(function(nc){var exists=false;state.characters.forEach(function(oc){if(oc.id===nc.id)exists=true;});recordPartyIntent({op:'upsertCharacter',character:nc,_replace:exists});});
+      list.forEach(function(c){state.characters.push(c);});save();renderRoster();showToast("Imported",list.length+" character(s) added","From "+sourceLabel,"");
+    }}
   ]);
 }
 $("fileFoundry").addEventListener("change",function(){
@@ -327,6 +408,10 @@ $("fileFoundrySheet").addEventListener("change",function(){
       {label:"Replace sheet",primary:true,fn:function(){
         var c=foundryParse(obj); c.id=target.id;
         for(var i=0;i<state.characters.length;i++)if(state.characters[i].id===target.id)state.characters[i]=c;
+        /* Intent: a whole-sheet replace is the genuine upsert case — the
+           full new character object goes to the server. Tagged as a
+           replace (pruned by value, not by existence). */
+        if(typeof recordPartyIntent==='function')recordPartyIntent({op:'upsertCharacter',character:c,_replace:true});
         save(); renderSheet(); showToast("Foundry import",c.name,"Abilities, skills, spells, inventory and more imported","");
       }}
     ]);
