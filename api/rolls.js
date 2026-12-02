@@ -185,3 +185,9 @@ module.exports = async (req, res) => {
     return lib.sendError(res, e, info);
   }
 };
+
+/* Exported for the test harness fake cloud (review 6153947611 minor 2):
+   the fake cloud calls the real applyOp instead of a hand-written
+   mirror, like party/combat/map. Requiring the route only defines
+   functions — no Blob call happens at load time. */
+module.exports.applyOp = applyOp;

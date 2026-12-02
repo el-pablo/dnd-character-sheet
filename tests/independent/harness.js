@@ -25,14 +25,14 @@ const vm = require('vm');
 const LOCAL_DIR = path.resolve(__dirname, '..', '..');
 
 /* The fake cloud applies ops with the REAL server code (review
-   6149655849 item 2): api/party.js, api/combat.js and api/map.js
+   6149655849 item 2, completed for rolls in review 6153947611
+   minor 2): api/party.js, api/combat.js, api/map.js and api/rolls.js
    export their applyOp(doc, op). Requiring the routes only defines
-   functions — no Blob call happens at load time. Rolls stays a
-   hand-written mirror below: api/rolls.js exports no applyOp and
-   the shared-log path is not fuzzed. */
+   functions — no Blob call happens at load time. */
 const partyApi = require(path.join(LOCAL_DIR, 'api', 'party'));
 const combatApi = require(path.join(LOCAL_DIR, 'api', 'combat'));
 const mapApi = require(path.join(LOCAL_DIR, 'api', 'map'));
+const rollsApi = require(path.join(LOCAL_DIR, 'api', 'rolls'));
 
 const TARGETS = {
   production: 'https://dnd-character-sheet-paulgthomas01-6586.vercel.app/',
@@ -849,26 +849,7 @@ function createFakeCloud() {
     if (name === 'party') return partyApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
     if (name === 'combat') return combatApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
     if (name === 'map') return mapApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
-    if (name === 'rolls') {
-      if (op.op === 'append') {
-        var re = op.entry;
-        if (!re || typeof re !== 'object' || !re.uid) { var e6 = new Error('bad roll entry'); e6.status = 400; e6.code = 'bad_op'; throw e6; }
-        /* Mirror api/rolls.js sanitizeEntry: a non-numeric total
-           400s (a cantrip entry's total is "—"). */
-        if (!isFinite(+re.total)) { var eTot = new Error('roll total must be a number'); eTot.status = 400; eTot.code = 'bad_op'; throw eTot; }
-        var seen = false;
-        doc.entries.forEach(function (x) { if (x.uid === re.uid) seen = true; });
-        if (seen) return 'rejected:duplicate';
-        var maxSeq = 0;
-        doc.entries.forEach(function (x) { if (+x.seq > maxSeq) maxSeq = +x.seq; });
-        var copy = JSON.parse(JSON.stringify(re));
-        copy.seq = maxSeq + 1;
-        doc.entries.push(copy);
-        if (doc.entries.length > 50) doc.entries = doc.entries.slice(doc.entries.length - 50);
-        return 'applied';
-      }
-      if (op.op === 'setHidden') { doc.hidden = !!op.hidden; return 'applied'; }
-    }
+    if (name === 'rolls') return rollsApi.applyOp(doc, JSON.parse(JSON.stringify(op)));
     var e7 = new Error('unknown op: ' + String(op.op)); e7.status = 400; e7.code = 'bad_op'; throw e7;
   }
   function jsonResp(status, payload) {

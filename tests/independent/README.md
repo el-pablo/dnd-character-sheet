@@ -43,7 +43,7 @@ report — a fallback run is never silently presented as live.
 
 ## Convergence fuzz (`convergence.js`, case `sync-convergence-fuzz`)
 
-Roadmap item 1 (30 Nov 2026): the test that would have caught the
+Roadmap items 1 and 2 (30 Nov 2026): the test that would have caught the
 original DM-damage-vs-roll lost update. Three simulated browsers make
 random edits with random timings against the harness fake cloud
 (party adjustHp/appendRoll/updateCharacter/upsertCharacter/
@@ -51,15 +51,27 @@ deleteCharacter; combat setScalar/addEntry/updateEntry/removeEntry;
 map moveToken/claimToken/releaseClaim/setGrid/setImage/setName/setDm/
 addToken/deleteToken), including 409s, rebases, retries and delayed
 POST races. It drives the REAL `js/sync-diff.js` diff/merge/apply
-functions and the fake cloud's op application — never a
-reimplementation — and asserts: (a) convergence (every browser's
-local state equals the server doc after a settle phase); (b) no lost
-edits — per-flush HP op vs covered intents, a merge check against the
-documented merge contract, a field ledger (last-write-wins per
-field), a dice-log ledger (every roll/drop uid present exactly once),
-an accepted-op-log replay through a fresh fake cloud, and op
-accounting (every issued op ends accepted, rejected with a documented
-reason, or superseded by a 409). Whole-HP sets (long rest, max
+functions, and the fake cloud applies ops with the REAL server code:
+`api/party.js`, `api/combat.js`, `api/map.js` and `api/rolls.js` each
+export `applyOp(doc, op)` and the fake cloud calls them directly
+(deep-cloned op) — a sign flip in the real `api/party.js` `applyOp`
+makes the fuzz fail. The commit protocol around the ops (write-id
+ring check, baseRev check, ETag CAS, `nochange`, 400
+`failedOpIndex`) is still a hand-written mirror of
+`lib/ops-store.js` `commitOps`, and `convergence.js` re-implements
+the client flush/409/adopt/reconcile loop from `js/cloud.js` — both
+are known blind spots (see below). The fuzz asserts: (a) convergence
+(every browser's local state equals the server doc after a settle
+phase); (b) no lost edits — per-flush HP op vs covered intents, a
+merge check against the documented merge contract, a field ledger
+(last-write-wins per field), a dice-log ledger (every roll/drop uid
+present exactly once), an accepted-op-log replay through a fresh fake
+cloud, and op accounting (every issued op ends accepted, rejected
+with a documented reason, or superseded by a 409). The field, HP and
+log ledgers cover party only: combat and map are checked for
+convergence only, not for correctness against a last-accepted-value
+ledger — a server bug in a combat/map op can pass the fuzz while the
+suite cases catch it. Whole-HP sets (long rest, max
 change, temp rise) win wholesale by design (SYNC_PROTOCOL.md §2a),
 so they are checked for carrying the local HP exactly, and counted
 in `stats.setOverwrites` when they overwrite a concurrent change —
@@ -85,10 +97,9 @@ node tests/independent/convergence.js [--seed N] [--steps N]
 `--demo` runs only the mini-scenario in both models. `--model old`
 runs the full fuzz against the old whole-character model and exits 0
 only when it fails with the HP signature (the demonstration working).
-Op generation lives in `produceOps()` — THE SEAM for roadmap item 2:
-today it diffs adopted → local; when intent recording lands it will
-drain the browser's recorded intents instead, and the flush/retry/
-poll machinery and every assertion stay unchanged.
+Op generation lives in `produceOps()`: it drains the browser's
+recorded intents (roadmap item 2, landed with the #3 merge) — the
+flush/retry/poll machinery and every assertion stay unchanged.
 
 Two test-only bugs the fuzzer itself found while being built (both
 fixed in the test code, not the product): the harness's
@@ -96,6 +107,22 @@ server-drop-uid counter was module-level, so a replay cloud minted
 different uids from the live cloud — it is now per-cloud (seed 1);
 the HP check applied the delta formula to whole-HP sets, which win
 wholesale by design (seed 99).
+
+Known blind spots (stated in one place, review 6153947611): (1) the
+client flush/409/adopt/reconcile loop in `convergence.js` is a model
+of `js/cloud.js`, not the shipped code — the two have diverged
+before (seed 2028, ruleset reconcile); (2) the fake cloud's commit
+protocol is a hand-written mirror of `lib/ops-store.js` `commitOps`
+(ring check before baseRev, baseRev check, ETag CAS, `nochange`, 400
+`failedOpIndex`) — only `writeVersions`, which uses the module-level
+`lib`, stops the harness driving the real function with an in-memory
+blob; (3) the fuzz has no lost-response mode; (4) the correctness
+ledgers (field, HP, log) cover party only — combat and map are
+checked for convergence only, so a last-accepted-value ledger (per
+token for `moveToken` x/y, per key for `setScalar`, per entry id for
+`updateEntry`) is an open follow-up; (5) the shared-log (rolls) path
+is not fuzzed — the fake cloud applies rolls ops with the real
+`api/rolls.js` `applyOp`, but no fuzz case drives them.
 
 ## How a case passes
 
