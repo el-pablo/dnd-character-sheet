@@ -94,12 +94,22 @@
   // carries the same state. Plain Promise.race, no AbortController, so
   // it works in the test harness VM too.
   function fetchTimeout(url, opts, ms) {
-    return Promise.race([
+    var timer = null;
+    var raced = Promise.race([
       fetch(url, opts),
       new Promise(function (_, reject) {
-        setTimeout(function () { reject(new Error('fetch timeout')); }, ms || 10000);
+        timer = setTimeout(function () { reject(new Error('fetch timeout')); }, ms || 10000);
       })
     ]);
+    /* Clear the losing timer once the race settles: Promise.race
+       never clears it, so every call left a 10s timer behind and the
+       process stayed alive ~10s after the work was done (the suite's
+       --local runs exited 10s after RESULT). The timer only exists to
+       reject the race, so clearing it after settle changes nothing
+       about the outcome; the same leak exists in real browsers, where
+       it is harmless but sloppy. */
+    raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
+    return raced;
   }
   function postJson(url, obj) {
     return fetchTimeout(url, {
