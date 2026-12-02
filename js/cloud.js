@@ -682,15 +682,23 @@
                  and localStorage still holds 51 characters until
                  the next save — a rename of the ghost sheet records
                  nothing while the status reads "Saved to cloud".
-                 Persist always; re-render the roster only when the
-                 removed character was the open one, so an edit to
-                 another character's sheet is never yanked away.
-                 (Sixth review, 6143187294.) */
+                 Persist always; re-render the roster when the
+                 removed character was the open one, or when the
+                 roster view is showing — the player may have tapped
+                 back to the roster before the 400 returned, in
+                 which case activeId is already null and the roster
+                 keeps the stale card until the next render.
+                 renderRoster() only switches to the roster view, so
+                 it never pulls anyone off an open sheet.
+                 (Sixth review, 6143187294; roster-showing case,
+                 seventh review, 6144077110.) */
               var removedPartyWasActive = state.activeId === refusedPartyId;
+              var rosterViewShowing = false;
+              try { var rosterEl = document.getElementById('viewRoster'); rosterViewShowing = !!(rosterEl && rosterEl.style.display !== 'none'); } catch (e) {}
               state.characters = state.characters.filter(function (c) { return c.id !== refusedPartyId; });
               if (state.activeId && !activeChar()) state.activeId = null;
               try { origSave(); } catch (e) {}
-              if (removedPartyWasActive) { try { renderRoster(); } catch (e) {} }
+              if (removedPartyWasActive || rosterViewShowing) { try { renderRoster(); } catch (e) {} }
             }
           }
           try { console.warn('[sync] dropped rejected party op ' + (badPartyOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}

@@ -3202,6 +3202,89 @@ async function syncIntent400DropAndReflush(ctx) {
   };
 }
 
+// 400 DROP PARTY ADD-ONLY (PR #3 seventh review, 6144077110): the
+// roster is full at 50, so A adds a 51st character and nothing else
+// — the batch [upsert] 400s with failedOpIndex 0. The fix drops the
+// upsert and removes the refused character locally, persists it and
+// re-renders: the server stays at 50 characters, rev 1, the queue
+// drains, 50 characters locally and in localStorage, and the sheet
+// no longer shows New Hero. FAILS on the 4a4b1b0 client (the removal
+// is state-only: localStorage still holds 51 characters and the sheet
+// still shows New Hero) — it pins the round-6 persist+re-render, not
+// the round-7 condition: it PASSES on the 4f2945d client, where round
+// 6 already fixed the sheet-open path. The existing add+notes case
+// does NOT cover this: the notes edit makes the re-flush adopt and
+// origSave(), so its aStoredRoster assertion passes on the old
+// client too.
+async function syncIntent400DropPartyAddOnly(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  /* The add is the ONLY op in the batch: after the 400 drop the
+     queue is empty, so no re-flush and no adopt ever saves — the
+     removal must persist and re-render in the drop itself. */
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop'); // "New Hero", the 51st character
+  /* The batch 400s (failedOpIndex 0); the fixed client drops the
+     upsert. Wait for the queue to drain, then read the view and
+     localStorage — on the old code both still show the character. */
+  try {
+    await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 8000, 'A party queue did not drain after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverP = fc.store.party || {};
+  ctx.actual = {
+    serverRoster: (serverP.characters || []).length,
+    serverRev: serverP.serverRev,
+    aQueue: a.runInCtx('partyIntents.length'),
+    aRoster: a.runInCtx('state.characters.length'),
+    aStoredRoster: a.runInCtx("(function(){ try { var s = JSON.parse(localStorage.getItem('dnd-standalone-party-v1') || 'null'); return s && s.characters ? s.characters.length : null; } catch (e) { return null; } })()"),
+    aSheetHidden: a.runInCtx("document.getElementById('viewSheet').style.display") === 'none',
+    aRosterVisible: a.runInCtx("document.getElementById('viewRoster').style.display") !== 'none',
+  };
+}
+
+// 400 DROP PARTY ADD-ONLY, BACK TO ROSTER (PR #3 seventh review,
+// 6144077110): the same add-only drop, but the player taps back to
+// the roster before the 400 returns — activeId is then null, so the
+// removed character was NOT the open one and the old code never
+// re-renders: the roster keeps showing the removed card until the
+// next render. The fix re-renders when the roster view is showing
+// too (renderRoster() only switches to the roster view, so it never
+// pulls anyone off an open sheet). FAILS on the 4f2945d client as
+// well as 4a4b1b0 (the ghost card stays on the roster and
+// localStorage still holds 51) — this is the case that pins the
+// round-7 condition itself.
+async function syncIntent400DropPartyAddOnlyRoster(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  a.runInCtx('state.activeId=null; renderRoster();');
+  a.clickById('btnAddTop'); // "New Hero", the 51st character
+  /* Tap back to the roster before the 400 returns: the sheet's
+     shBack nulls activeId, saves (resetting the 800ms flush timer)
+     and renders the roster with all 51 cards. The batch is still
+     just [upsert] — the tap back records no intent. */
+  a.clickById('shBack');
+  /* The batch 400s (failedOpIndex 0); the fixed client drops the
+     upsert and re-renders the roster because it is showing. Wait
+     for the queue to drain, then read the roster text and
+     localStorage — on the old code the ghost card stays. */
+  try {
+    await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 8000, 'A party queue did not drain after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverP = fc.store.party || {};
+  ctx.actual = {
+    serverRoster: (serverP.characters || []).length,
+    serverRev: serverP.serverRev,
+    aQueue: a.runInCtx('partyIntents.length'),
+    aRoster: a.runInCtx('state.characters.length'),
+    aStoredRoster: a.runInCtx("(function(){ try { var s = JSON.parse(localStorage.getItem('dnd-standalone-party-v1') || 'null'); return s && s.characters ? s.characters.length : null; } catch (e) { return null; } })()"),
+    aRosterShowsNewHero: a.rosterText().indexOf('New Hero') !== -1,
+  };
+}
+
 /* Toggle a character's inspiration checkbox through the sheet's own
    UI: open the sheet, switch to the combat tab, flip the checkbox
    and fire change — the [data-f] handler records the
@@ -3650,6 +3733,8 @@ var SYNC_SCENARIOS = {
   'sync-intent-spell-cast-blocks-queue': syncIntentSpellCastBlocksQueue,
   'sync-intent-409-refresh-keeps-later-edit': syncIntent409RefreshKeepsLaterEdit,
   'sync-intent-400-drop-and-reflush': syncIntent400DropAndReflush,
+  'sync-intent-400-drop-party-add-only': syncIntent400DropPartyAddOnly,
+  'sync-intent-400-drop-party-add-only-roster': syncIntent400DropPartyAddOnlyRoster,
   'sync-intent-400-drop-combat': syncIntent400DropCombat,
   'sync-intent-400-drop-combat-add-only': syncIntent400DropCombatAddOnly,
   'sync-intent-400-drop-rolls': syncIntent400DropRolls,
