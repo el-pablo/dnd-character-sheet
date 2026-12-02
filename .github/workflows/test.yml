@@ -1,0 +1,76 @@
+# Runs the test suite on every pull request and every push to main.
+#
+# What runs, and why it is safe on a throwaway runner with no secrets:
+# - The independent suite (tests/independent/run.js) drives the sheet's
+#   own code in a VM against an in-memory fake cloud. It runs with
+#   --local, which reads the checked-out tree and skips the fetch
+#   entirely — and the runner asserts the code really came from the
+#   local tree, exiting 2 otherwise. That is the whole point of this
+#   job: test this code. (An explicit live target that cannot be
+#   fetched fails hard instead of falling back to local.)
+# - Four API unit tests run the real api/*.js handlers against an
+#   in-memory fake Blob store. No network, no credentials.
+# - The suite's REPORT.md / results.json are published as the
+#   `test-report` artifact below instead of being committed: every run
+#   rewrites them with fresh random fixture ids, so committing them
+#   would be ~300 lines of churn per run. They are gitignored.
+#
+# Deliberately NOT run here:
+# - tests/cloud-harness-test.js hardcodes the production URL and its
+#   finally block POSTs an empty party to production. Never run it in
+#   CI, or anywhere, without removing that first.
+# - tests/shared-combat-test.js requires live sheet code (it throws
+#   unless the code was fetched live) and times out on staging.
+# - tests/stale-combat-test.js runs offline but fails: its private fake
+#   cloud speaks the old whole-document POST protocol, with no
+#   serverRev/writeId, so the current client never adopts through it.
+#   Both need updating to the ops protocol before they can join CI.
+# - tests/map-api-test.js, tests/map-image-api-test.js and
+#   tests/visits-test.js write to the live staging Blob store. They
+#   stay manual, run against staging only, never production.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Least privilege: the job only reads the checkout. Ten minutes is
+    # generous (a full run takes ~2-3); the default 6h cap would let a
+    # hung runner burn the queue. One run per ref: rebasing a stacked
+    # PR cancels the run for the superseded head.
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    concurrency:
+      group: tests-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          # Node 26: production already runs v26.13.1 (production
+          # /api/versions diag), so package.json engines {"node":
+          # "26.x"} changes nothing on Vercel — it only pins the same
+          # major here, so CI tests what production runs.
+          node-version: 26
+      - run: npm ci
+      - name: Independent suite (local tree)
+        run: node tests/independent/run.js --local
+      - name: API unit tests
+        run: |
+          node tests/party-api-test.js
+          node tests/combat-api-test.js
+          node tests/blob-read-test.js
+          node tests/map-sanitize-test.js
+      - name: Upload test report
+        uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: test-report
+          path: |
+            tests/independent/REPORT.md
+            tests/independent/results.json

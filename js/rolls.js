@@ -35,12 +35,18 @@ var rollsFlushWriteId = null;
 var rollsUidCounter = 0;
 var rollsStatus = "";
 function rollsFetchTimeout(url, opts, ms) {
-  return Promise.race([
+  var timer = null;
+  var raced = Promise.race([
     fetch(url, opts),
     new Promise(function (_, reject) {
-      setTimeout(function () { reject(new Error("fetch timeout")); }, ms || 10000);
+      timer = setTimeout(function () { reject(new Error("fetch timeout")); }, ms || 10000);
     })
   ]);
+  /* Clear the losing timer once the race settles: Promise.race never
+     clears it, so every call left a 10s timer behind (see the same
+     note on fetchTimeout in js/cloud.js). */
+  raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
+  return raced;
 }
 function rollsPostJson(url, obj) {
   return rollsFetchTimeout(url, {

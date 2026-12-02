@@ -133,7 +133,7 @@ function track(s) { sheets.push(s); return s; }
 
 (async () => {
   const code = await harness.loadSheetCode(target);
-  if (!code.source.startsWith('live') && !code.source.startsWith('local-fallback')) throw new Error('sheet code was not fetched: ' + code.source);
+  if (!code.source.startsWith('live')) throw new Error('sheet code was not fetched: ' + code.source);
   console.log('sheet code source:', code.source, '| target:', target);
 
   fake = makeFakeCloud();
