@@ -1,9 +1,55 @@
 "use strict";
 /* ============ Sheet bindings ============ */
+/* The handlers below close over the character object rendered at open
+   time, but a remote adopt can swap that object for a fresh clone
+   (see adoptPartyDoc in js/cloud.js — mergeParty preserves identity
+   only for characters the server did not change). A handler that
+   fires after such a swap must write to the LIVE object, or the text
+   lands in a detached copy and is silently lost: the deferred
+   re-render runs only once the deferred input commits, so the old
+   input is still in the DOM when its change fires. Resolve by id at
+   event time; fall back to the closed-over object when it is no
+   longer in the party (e.g. it was just deleted on another browser).
+   Rows are resolved the same way: every row already has an id
+   (uid() at every push site — except spells added from Reference,
+   which get 'sp' + Date.now().toString(36) in js/reference.js —
+   rendered as data-id by js/combat.js),
+   so a handler looks the row up by id in the live array instead of
+   trusting its render-time index — a remote delete or reorder would
+   otherwise send the edit to the wrong row, or throw when the row
+   is past the end. A row with no id (created before ids existed)
+   falls back to its index; a row whose id is gone was deleted on
+   another browser, and the edit is dropped — with a toast for
+   [data-arr] / [data-arrbool] and [data-atk], silently for the
+   other click handlers. */
+function liveChar(c){
+  if(!c||!c.id)return c;
+  if(typeof state!=="undefined"&&state.characters){
+    for(var i=0;i<state.characters.length;i++)if(state.characters[i].id===c.id)return state.characters[i];
+  }
+  return c;
+}
+function rowById(arr,id,idx){
+  if(!arr)return null;
+  if(id){
+    for(var i=0;i<arr.length;i++)if(arr[i]&&arr[i].id===id)return arr[i];
+    return null;
+  }
+  return arr[idx]||null;
+}
+/* Flush a deferred sheet render now that the deferred input has
+   committed (see flushSheetRender in js/cloud.js): the change
+   handler is the commit point, so the stale sheet lives only until
+   the edit lands, not until the next poll tick. No-ops when nothing
+   is pending. */
+function flushSheetRenderIfPending(){
+  try { if(window.DND_SYNC&&window.DND_SYNC.flushSheetRender)window.DND_SYNC.flushSheetRender(); } catch(e) {}
+}
 function bindSheet(c){
   var root=$("viewSheet");
   root.querySelectorAll("[data-f]").forEach(function(inp){
     inp.addEventListener("change",function(){
+      c=liveChar(c);
       var path=inp.getAttribute("data-f");
       var val=inp.type==="checkbox"?inp.checked:(inp.type==="number"?+inp.value||0:inp.value);
       if(path==="level")val=Math.max(1,Math.min(20,+val||1));
@@ -25,12 +71,23 @@ function bindSheet(c){
          mode updates live without a reload or a tab switch. The change
          event fires on blur/Enter, not on every keystroke, so typing
          is not interrupted by the re-render. */
+      flushSheetRenderIfPending();
     });
   });
   root.querySelectorAll("[data-arr]").forEach(function(inp){
     inp.addEventListener("change",function(){
+      c=liveChar(c);
       var before=(typeof syncClone==='function')?syncClone(c):null;
-      var arr=c[inp.getAttribute("data-arr")];var item=arr[+inp.getAttribute("data-i")];
+      var arr=c[inp.getAttribute("data-arr")];
+      var item=rowById(arr,inp.getAttribute("data-id"),+inp.getAttribute("data-i"));
+      if(!item){
+        /* The row was removed on another browser while this input
+           was focused: the edit has nowhere to go. Drop it with a
+           toast; the flush below re-renders the sheet without it. */
+        try{showToast("Row removed","—","That row was removed on another browser, so this edit was dropped.","");}catch(e){}
+        flushSheetRenderIfPending();
+        return;
+      }
       item[inp.getAttribute("data-k")]=inp.type==="number"?+inp.value||0:inp.value;
       /* A hand-edited attack bonus is the player's own number: stop
          auto-recalculating it from proficiency + ability. */
@@ -38,38 +95,53 @@ function bindSheet(c){
       save();
       if(inp.getAttribute("data-arr")==="inventory")renderSheet();
       if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
+      flushSheetRenderIfPending();
     });
   });
   root.querySelectorAll("[data-arrbool]").forEach(function(inp){
     inp.addEventListener("change",function(){
+      c=liveChar(c);
       var before=(typeof syncClone==='function')?syncClone(c):null;
-      var arr=c[inp.getAttribute("data-arrbool")];arr[+inp.getAttribute("data-i")][inp.getAttribute("data-k")]=inp.checked; save();
+      var arr=c[inp.getAttribute("data-arrbool")];
+      var item=rowById(arr,inp.getAttribute("data-id"),+inp.getAttribute("data-i"));
+      if(!item){
+        try{showToast("Row removed","—","That row was removed on another browser, so this edit was dropped.","");}catch(e){}
+        flushSheetRenderIfPending();
+        return;
+      }
+      item[inp.getAttribute("data-k")]=inp.checked; save();
       if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
+      flushSheetRenderIfPending();
     });
   });
   function on(sel,fn){root.querySelectorAll(sel).forEach(function(n){n.addEventListener("click",function(){fn(n);});});}
-  on("[data-roll-ability]",function(n){var k=n.getAttribute("data-roll-ability");rollCheck(c,ABILITY_FULL[k]+" check",[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}]);});
-  on("[data-roll-save]",function(n){var k=n.getAttribute("data-roll-save");var parts=[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}];if(c.saveProf[k])parts.push({label:"Proficiency",value:profBonus(c.level)});rollCheck(c,ABILITY_FULL[k]+" save",parts);});
-  on("[data-roll-skill]",function(n){var k=n.getAttribute("data-roll-skill");var nm=k,ab="str";SKILLS.forEach(function(s){if(s[0]===k){nm=s[1];ab=s[2];}});var parts=[{label:ABIL_SHORT[ab],value:mod(c.abilities[ab])}];var prof=c.skills[k]||0;if(prof===1)parts.push({label:"Proficiency",value:profBonus(c.level)});else if(prof===2)parts.push({label:"Expertise",value:2*profBonus(c.level)});rollCheck(c,nm,parts);});
-  on("[data-saveprof]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-saveprof");c.saveProf[k]=!c.saveProf[k];save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  on("[data-skillprof]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-skillprof");c.skills[k]=((c.skills[k]||0)+1)%3;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  on("[data-die]",function(n){var d=+n.getAttribute("data-die");var r=rollDie(d);var kind=d===20&&r===20?"crit":d===20&&r===1?"fumble":"";logRoll(c,"d"+d+" roll",r,"Rolled "+r+" on a d"+d,kind);save();renderSheetLogOnly();});
-  on("[data-cond]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var x=n.getAttribute("data-cond");var i=c.conditions.indexOf(x);if(i>=0)c.conditions.splice(i,1);else c.conditions.push(x);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-roll-ability]",function(n){c=liveChar(c);var k=n.getAttribute("data-roll-ability");rollCheck(c,ABILITY_FULL[k]+" check",[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}]);});
+  on("[data-roll-save]",function(n){c=liveChar(c);var k=n.getAttribute("data-roll-save");var parts=[{label:ABIL_SHORT[k],value:mod(c.abilities[k])}];if(c.saveProf[k])parts.push({label:"Proficiency",value:profBonus(c.level)});rollCheck(c,ABILITY_FULL[k]+" save",parts);});
+  on("[data-roll-skill]",function(n){c=liveChar(c);var k=n.getAttribute("data-roll-skill");var nm=k,ab="str";SKILLS.forEach(function(s){if(s[0]===k){nm=s[1];ab=s[2];}});var parts=[{label:ABIL_SHORT[ab],value:mod(c.abilities[ab])}];var prof=c.skills[k]||0;if(prof===1)parts.push({label:"Proficiency",value:profBonus(c.level)});else if(prof===2)parts.push({label:"Expertise",value:2*profBonus(c.level)});rollCheck(c,nm,parts);});
+  on("[data-saveprof]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-saveprof");c.saveProf[k]=!c.saveProf[k];save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-skillprof]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var k=n.getAttribute("data-skillprof");c.skills[k]=((c.skills[k]||0)+1)%3;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-die]",function(n){c=liveChar(c);var d=+n.getAttribute("data-die");var r=rollDie(d);var kind=d===20&&r===20?"crit":d===20&&r===1?"fumble":"";logRoll(c,"d"+d+" roll",r,"Rolled "+r+" on a d"+d,kind);save();renderSheetLogOnly();});
+  on("[data-cond]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var x=n.getAttribute("data-cond");var i=c.conditions.indexOf(x);if(i>=0)c.conditions.splice(i,1);else c.conditions.push(x);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-ds]",function(n){
+    c=liveChar(c);
     var kind=n.getAttribute("data-ds"),idx=+n.getAttribute("data-dsi");
     var before=(typeof syncClone==='function')?syncClone(c):null;
     c.deathSaves[kind]=(c.deathSaves[kind]===idx+1)?idx:idx+1; save(); renderSheet();
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
   on("[data-slot]",function(n){
+    c=liveChar(c);
     var lvl=+n.getAttribute("data-slot"),idx=+n.getAttribute("data-sloti");
     var before=(typeof syncClone==='function')?syncClone(c):null;
-    c.spellSlots[lvl].used=(idx<c.spellSlots[lvl].used)?idx:idx+1; save(); renderSheet();
+    /* Clamp to the live max: a pip rendered before a remote max
+       change could otherwise push used past max. */
+    c.spellSlots[lvl].used=Math.min((idx<c.spellSlots[lvl].used)?idx:idx+1,c.spellSlots[lvl].max); save(); renderSheet();
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
-  on("[data-slotadj]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-slotadj]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-featureuse]",function(n){
-    var f=c.limitedFeatures[+n.getAttribute("data-featureuse")]; if(!f)return;
+    c=liveChar(c);
+    var f=rowById(c.limitedFeatures,n.getAttribute("data-id"),+n.getAttribute("data-featureuse")); if(!f)return;
     var left=Math.max(0,(+f.max||0)-(+f.used||0));
     if(left<=0){showToast(f.name,"No uses left","All "+(+f.max||0)+" uses spent — rest to recover","");return;}
     var before=(typeof syncClone==='function')?syncClone(c):null;
@@ -79,14 +151,16 @@ function bindSheet(c){
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
   on("[data-featurerestore]",function(n){
-    var f=c.limitedFeatures[+n.getAttribute("data-featurerestore")]; if(!f)return;
+    c=liveChar(c);
+    var f=rowById(c.limitedFeatures,n.getAttribute("data-id"),+n.getAttribute("data-featurerestore")); if(!f)return;
     if((+f.used||0)<=0)return;
     var before=(typeof syncClone==='function')?syncClone(c):null;
     f.used=(+f.used||0)-1; save(); renderSheet();
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
-  on("[data-featuredel]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.limitedFeatures.splice(+n.getAttribute("data-featuredel"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-featuredel]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var f=rowById(c.limitedFeatures,n.getAttribute("data-id"),+n.getAttribute("data-featuredel"));if(!f)return;c.limitedFeatures.splice(c.limitedFeatures.indexOf(f),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var fpAdd=$("featurePresetAdd"); if(fpAdd)fpAdd.onclick=function(){
+    c=liveChar(c);
     var sel=$("featurePreset"); if(!sel)return;
     var pr=null; FEATURE_PRESETS.forEach(function(p){if(p.name===sel.value)pr=p;});
     if(!pr)return;
@@ -97,6 +171,7 @@ function bindSheet(c){
     showToast("Feature added",f.name,f.max+" uses, "+(f.recharge==="short"?"short rest":"long rest")+" recharge","");
   };
   var fmAdd=$("featureManualAdd"); if(fmAdd)fmAdd.onclick=function(){
+    c=liveChar(c);
     var nameEl=$("featureManualName"); var name=nameEl?String(nameEl.value||"").trim():"";
     if(!name){if(nameEl)nameEl.focus();return;}
     var mx=Math.max(1,+$("featureManualMax").value||1);
@@ -106,20 +181,24 @@ function bindSheet(c){
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     showToast("Feature added",name,mx+" uses, "+(rc==="short"?"short rest":rc==="long"?"long rest":"no recharge")+"","");
   };
-  on("[data-atk]",function(n){var a=c.attacks[+n.getAttribute("data-atk")];rollCheck(c,a.name+" attack",attackParts(c,a));});
-  on("[data-dmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-dmg")],false);});
-  on("[data-critdmg]",function(n){rollDamage(c,c.attacks[+n.getAttribute("data-critdmg")],true);});
-  on("[data-delatk]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.splice(+n.getAttribute("data-delatk"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  on("[data-cast]",function(n){castSpell(c,+n.getAttribute("data-cast"));});
-  on("[data-delspell]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.splice(+n.getAttribute("data-delspell"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  on("[data-delitem]",function(n){var before=(typeof syncClone==='function')?syncClone(c):null;c.inventory.splice(+n.getAttribute("data-delitem"),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(c);});
+  /* Rows are resolved by id (see rowById above): a remote delete or
+     reorder between render and click must not roll, cast or delete
+     the wrong row. A missing row was deleted on another browser —
+     drop the click with a toast. */
+  on("[data-atk]",function(n){c=liveChar(c);var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-atk"));if(!a){try{showToast("Attack removed","—","That attack was removed on another browser.","");}catch(e){}return;}rollCheck(c,a.name+" attack",attackParts(c,a));});
+  on("[data-dmg]",function(n){c=liveChar(c);var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-dmg"));if(!a)return;rollDamage(c,a,false);});
+  on("[data-critdmg]",function(n){c=liveChar(c);var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-critdmg"));if(!a)return;rollDamage(c,a,true);});
+  on("[data-delatk]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-delatk"));if(!a)return;c.attacks.splice(c.attacks.indexOf(a),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-cast]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-cast"));if(!sp)return;castSpell(c,c.spells.indexOf(sp));});
+  on("[data-delspell]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-delspell"));if(!sp)return;c.spells.splice(c.spells.indexOf(sp),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  on("[data-delitem]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var it=rowById(c.inventory,n.getAttribute("data-id"),+n.getAttribute("data-delitem"));if(!it)return;c.inventory.splice(c.inventory.indexOf(it),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
+  var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(liveChar(c));});
   /* Fight mode + initiative tracker. shFight / qbFight only flip the
      theme (and open Combat); rolling the party's initiative is the
      Start combat button's job, so flipping the theme never re-rolls
      anything. */
-  var shI=$("shInit"); if(shI)shI.onclick=function(){rollInitiative(c);};
-  var qbI=$("qbInit"); if(qbI)qbI.onclick=function(){rollInitiative(c);};
+  var shI=$("shInit"); if(shI)shI.onclick=function(){rollInitiative(liveChar(c));};
+  var qbI=$("qbInit"); if(qbI)qbI.onclick=function(){rollInitiative(liveChar(c));};
   function toggleFight(){
     if(fightMode){combatEnd();return;}
     setFightMode(true);
@@ -128,8 +207,8 @@ function bindSheet(c){
   var shF=$("shFight"); if(shF)shF.onclick=function(){toggleFight();};
   var qbF=$("qbFight"); if(qbF)qbF.onclick=function(){toggleFight();};
   var cs=$("combatStart"); if(cs)cs.onclick=function(){combatStart();};
-  var irn=$("initRollNow"); if(irn)irn.onclick=function(){rollInitiative(c);};
-  var cri=$("combatRollInit"); if(cri)cri.onclick=function(){rollInitiative(c);};
+  var irn=$("initRollNow"); if(irn)irn.onclick=function(){rollInitiative(liveChar(c));};
+  var cri=$("combatRollInit"); if(cri)cri.onclick=function(){rollInitiative(liveChar(c));};
   var ce=$("combatEnd"); if(ce)ce.onclick=function(){combatEnd();};
   var cet=$("combatEndTurn"); if(cet)cet.onclick=function(){combatNext();};
   var cra=$("combatRollAll"); if(cra)cra.onclick=function(){combatRollAll();renderSheet();};
@@ -140,6 +219,12 @@ function bindSheet(c){
   $("shExport").onclick=function(){exportCharacter(c.id);};
   $("shFoundry").onclick=function(){$("fileFoundrySheet").click();};
   function hpChange(amtEl,heal){
+    /* Resolve the live character first: the HP shown on screen may
+       be stale (a remote adopt deferred while the player was
+       typing), and an adjustHp delta applied to a detached copy
+       would be lost — or, worse, the flush would carry the stale
+       local HP as the new value. */
+    c=liveChar(c);
     var amt=Math.max(0,+(amtEl.value)||0); if(!amt)return;
     var before=c.hp.current;
     if(heal){ c.hp.current=Math.min(c.hp.max,c.hp.current+amt); if(c.hp.current>0)c.deathSaves={succ:0,fail:0}; }
@@ -161,6 +246,7 @@ function bindSheet(c){
   var hdC=$("hpDamageC"); if(hdC)hdC.onclick=function(){hpChange($("hpAmtC"),false);};
   var hhC=$("hpHealC"); if(hhC)hhC.onclick=function(){hpChange($("hpAmtC"),true);};
   $("rollDeath").onclick=function(){
+    c=liveChar(c);
     var before=(typeof syncClone==='function')?syncClone(c):null;
     var r=rollDie(20);
     if(r===20){c.hp.current=1;c.deathSaves={succ:0,fail:0};logRoll(c,"Death save",r,"Natural 20 — back up with 1 HP!","crit");}
@@ -175,14 +261,14 @@ function bindSheet(c){
     else if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
     save(); renderSheet();
   };
-  $("shShort").onclick=function(){shortRest(c);};
-  $("shLong").onclick=function(){longRest(c);};
-  var aa=$("addAttack"); if(aa)aa.onclick=function(){var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
-  var as=$("addSpell"); if(as)as.onclick=function(){var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
-  $("addItem").onclick=function(){openItemPicker(c);};
-  var cl=$("clearLog"); if(cl)cl.onclick=function(){c.diceLog=[];if(typeof recordPartyIntent==='function')recordPartyIntent({op:'clearDiceLog',id:c.id});save();renderSheet();};
+  $("shShort").onclick=function(){shortRest(liveChar(c));};
+  $("shLong").onclick=function(){longRest(liveChar(c));};
+  var aa=$("addAttack"); if(aa)aa.onclick=function(){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
+  var as=$("addSpell"); if(as)as.onclick=function(){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
+  $("addItem").onclick=function(){openItemPicker(liveChar(c));};
+  var cl=$("clearLog"); if(cl)cl.onclick=function(){c=liveChar(c);c.diceLog=[];if(typeof recordPartyIntent==='function')recordPartyIntent({op:'clearDiceLog',id:c.id});save();renderSheet();};
   on("[data-tabbtn]",function(n){setSheetTab(c,n.getAttribute("data-tabbtn"));});
-  on("[data-locktoggle]",function(n){toggleLock(c,n.getAttribute("data-locktoggle"),n);});
+  on("[data-locktoggle]",function(n){toggleLock(liveChar(c),n.getAttribute("data-locktoggle"),n);});
   /* Long text preview toggle: per-field Show more / Show less. The
      expanded state lives in longtextExpanded and survives re-renders;
      renderSheet() does not scroll, so toggling never moves the page. */
@@ -204,7 +290,7 @@ function bindSheet(c){
   fitTextareas();
   var qbH=$("qbHide"); if(qbH)qbH.onclick=function(){setQuickbarCollapsed(true);};
   var qbS=$("qbShow"); if(qbS)qbS.onclick=function(){setQuickbarCollapsed(false);};
-  var qbHp=$("qbHp"); if(qbHp)qbHp.onclick=function(){setSheetTab(c,"combat");};
+  var qbHp=$("qbHp"); if(qbHp)qbHp.onclick=function(){setSheetTab(liveChar(c),"combat");};
   /* Party HP strip (fight mode only): tapping a line switches to that
      character and opens their Combat tab. Switching characters is
      navigation to a new view, so scrolling to the top is intended

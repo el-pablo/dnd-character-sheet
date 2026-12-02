@@ -136,6 +136,12 @@
     return (inFight || mapOpen) ? 4000 : 15000;
   }
   function scheduleSyncTick() {
+    /* A hidden tab polls nothing — and the guard lives HERE, not
+       only in startSyncPoller: the timer callback and the show/focus
+       handlers call this directly after an async tick, so hiding
+       mid-tick would otherwise re-arm the timer (a hidden tab
+       polling indefinitely — review of PR #4, 1 Dec 2026). */
+    if (typeof document !== 'undefined' && document.hidden) return;
     /* No store configured (e.g. the harness stub, or a link whose Blob
        store was never connected): do not spin the poller. */
     if (syncStores.length && syncStores.every(function (s) { return s.knownAbsent(); })) return;
@@ -153,17 +159,51 @@
   }
   function startSyncPoller() {
     if (syncStores.length && syncStores.every(function (s) { return s.knownAbsent(); })) return;
+    /* A hidden tab polls nothing: nobody is looking at it. The
+       visibilitychange and focus handlers below tick immediately and
+       resume the loop when the tab comes back, so a returning tab
+       catches up at once. */
+    if (typeof document !== 'undefined' && document.hidden) return;
     scheduleSyncTick();
   }
   function stopSyncPoller() {
     if (syncPollTimer) { clearTimeout(syncPollTimer); syncPollTimer = null; syncPollDelay = 0; }
   }
+  var syncTickInFlight = null;
   function syncTickNow() {
+    /* Returning to a tab fires both visibilitychange and window
+       focus, and each ticks — two /api/versions reads and two
+       concurrent /api/party fetches, with the older response able
+       to land second and drag partyServerRev backwards until the
+       next tick (a flush in that window 409s and heals: churn,
+       not loss). Share one in-flight tick instead — a second
+       caller gets the same promise, and scheduleSyncTick is
+       idempotent, so the loop is armed once (review of PR #4,
+       1 Dec 2026). The shared promise resolves only once every
+       store's fetchIfMoved has settled (syncTickNowRun waits for
+       them below), so a second tick that starts after /api/versions
+       returns but before the party GET lands still shares the
+       in-flight tick instead of issuing a second GET (review
+       6143093160, 2 Dec 2026). */
+    if (syncTickInFlight) return syncTickInFlight;
+    syncTickInFlight = syncTickNowRun().then(function (v) { syncTickInFlight = null; return v; }, function (e) { syncTickInFlight = null; throw e; });
+    return syncTickInFlight;
+  }
+  function syncTickNowRun() {
     /* A deferred render (someone was typing when a remote state
        arrived) runs now that focus has moved. */
     if (typeof combatRenderPending !== 'undefined' && combatRenderPending && !isTyping()) {
       combatRenderPending = false;
       try { refreshCombat(); } catch (e) {}
+    }
+    /* Same for a deferred sheet render — but only while a sheet is
+       still open: renderSheet() shows the sheet view, so flushing
+       after the player navigated back to the roster would yank them
+       out of it. flushSheetRender() drops the pending render in
+       that case (and when the player opened a different character
+       meanwhile); the roster already shows the adopted state. */
+    if (typeof sheetRenderPending !== 'undefined' && sheetRenderPending && !isTyping()) {
+      try { flushSheetRender(); } catch (e) {}
     }
     /* Inits first: a store that has not read the server yet may not
        be polled, and may not write. */
@@ -176,6 +216,49 @@
       stopSyncPoller();
       return Promise.resolve(false);
     }
+    /* Wait for every store's fetch to settle before the tick
+       resolves: syncTickNow's in-flight guard is the only thing
+       stopping a second tick from issuing a second concurrent
+       GET /api/party while the first is still in flight (review
+       6143093160, 2 Dec 2026). Each fetchIfMoved already swallows
+       its own failures, but guard the call itself too, so a
+       synchronous throw cannot reject the tick. */
+    function fetchAllStores(revs) {
+      return Promise.all(syncStores.map(function (s) {
+        if (s.knownAbsent()) return false;
+        try {
+          var p = s.fetchIfMoved(revs);
+          return (p && typeof p.catch === 'function') ? p.catch(function () { return false; }) : p;
+        } catch (e) { return false; }
+      }));
+    }
+    /* A stalled response BODY stops all polling: fetchTimeout races
+       only fetch(), so a body that never arrives leaves
+       syncTickInFlight set forever and every later tick returns the
+       same pending promise. Race the whole store round against its
+       own timeout (12 s in production) — on a timeout the tick
+       resolves and the guard clears, so the next tick can run; the
+       hung read is abandoned (a late adopt, if it ever lands, is
+       guarded the same as any delayed response). The timeout is
+       overridable via window.DND_SYNC._storeRoundTimeoutMs so the
+       suite can pin the behaviour without waiting 12 s (review
+       6145098172, 2 Dec 2026). */
+    function storeRoundTimeoutMs() {
+      try {
+        if (typeof window !== 'undefined' && window.DND_SYNC && window.DND_SYNC._storeRoundTimeoutMs) return window.DND_SYNC._storeRoundTimeoutMs;
+      } catch (e) {}
+      return 12000;
+    }
+    function fetchAllStoresTimed(revs) {
+      var timerId = null;
+      var timeout = new Promise(function (resolve) {
+        timerId = setTimeout(function () { resolve(false); }, storeRoundTimeoutMs());
+      });
+      return Promise.race([fetchAllStores(revs), timeout]).then(function (v) {
+        if (timerId) clearTimeout(timerId);
+        return v;
+      });
+    }
     noteVersionsPoll();
     return fetchTimeout('/api/versions').then(function (r) { return r.json(); }).then(function (v) {
       if (!v || v.error) {
@@ -186,14 +269,11 @@
         }
         /* Versions unreadable: fall back to fetching each document
            directly (safe, one tick). */
-        syncStores.forEach(function (s) { if (!s.knownAbsent()) s.fetchIfMoved(null); });
-        return false;
+        return fetchAllStoresTimed(null).then(function () { return false; });
       }
-      syncStores.forEach(function (s) { if (!s.knownAbsent()) s.fetchIfMoved(v); });
-      return true;
+      return fetchAllStoresTimed(v).then(function () { return true; });
     }).catch(function () {
-      syncStores.forEach(function (s) { if (!s.knownAbsent()) s.fetchIfMoved(null); });
-      return false;
+      return fetchAllStoresTimed(null).then(function () { return false; });
     });
   }
   function flushAllBeacon() {
@@ -214,6 +294,15 @@
          is dirty (so the beacon guard and the retry logic see the
          pending work) and the debounced flush is queued. */
       markPartyDirty: function () { partyPending = true; partyFlushStreak = 0; queueCloudSave(); },
+      /* Flush a pending sheet render NOW (js/bindings.js calls this
+         when the deferred input commits, so the stale sheet lives
+         only until the edit lands, not until the next poll tick).
+         clearSheetRenderPending is called by renderSheet() itself:
+         a render by any other path already shows the latest state,
+         so the pending flag (and its toast) must not fire again on
+         the next tick. */
+      flushSheetRender: function () { try { return flushSheetRender(); } catch (e) { return false; } },
+      clearSheetRenderPending: function () { sheetRenderPending = false; sheetRenderPendingName = ''; sheetRenderPendingId = null; },
       stats: function () {
         return {
           versionsPolls: syncStats.versionsPolls,
@@ -764,8 +853,18 @@
        refreshes under the player is explained, not mysterious. */
     var activeAfter = state.activeId ? activeChar() : null;
     if (activeBefore && activeAfter && activeBefore !== activeAfter) {
-      try { renderSheet(); } catch (e) {}
-      try { showToast('Sheet refreshed', '—', activeAfter.name + ' was updated on another browser, so this sheet now shows the latest version.', ''); } catch (e) {}
+      /* A remote edit must not yank the sheet out from under someone
+         typing: the sheet's inputs only commit on change, and
+         replacing the DOM mid-edit drops the uncommitted text without
+         firing change. Defer the re-render — and the toast, which
+         would otherwise claim a refresh that has not happened — until
+         the deferred input commits (flushSheetRender, called from
+         the bound change handlers) or the next poll tick, once focus
+         has moved; the change handler then runs first and commits
+         the text to the live object (js/bindings.js resolves the
+         character — and each row — by id at event time). The same
+         deferral as requestCombatRender, below. */
+      try { requestSheetRender(activeAfter.name, activeAfter.id); } catch (e) {}
     } else if (activeBefore && !activeAfter) {
       /* The open character was deleted on another browser. */
       try { renderRoster(); } catch (e) {}
@@ -898,13 +997,18 @@
         /* Catch-up: the poller skips fetches while a flush is in
            flight, so a response delayed long enough for another
            browser to land a newer doc leaves this client a rev
-           behind once its own 200 arrives. Re-poll the party now
+           behind once its own 200 arrives. Run one sync tick now
            so the newer doc is adopted promptly instead of waiting
-           up to a full poll interval. partyFetchIfMoved's own
-           in-flight guard skips this when a chained flush is
-           already in flight; that flush's own 200 catches up in
-           turn. */
-        try { if (typeof partyFetchIfMoved === 'function') partyFetchIfMoved(null); } catch (e) {}
+           up to a full poll interval. The tick is one versions
+           read plus a conditional GET per moved store — the party
+           GET is skipped when the versions say the party has not
+           moved since this flush's adopt (review 6153571900: the
+           old partyFetchIfMoved(null) call fetched unconditionally,
+           one extra party GET per out-of-combat save). syncTickNow
+           shares a tick already in flight, and the tick's own
+           in-flight guard and round timeout cover the round; a
+           chained flush's own 200 catches up in turn. */
+        try { syncTickNow(); } catch (e) {}
         return true;
       }
       if (res.status === 409 && j && (j.error === 'conflict' || j.error === 'stale_client')) {
@@ -1138,15 +1242,18 @@
     });
   }
   function partyFetchIfMoved(revs) {
-    /* While a fight is running, character HP is shared state too: if
-       another browser saved the party, pick it up so the HP strip
-       shows live HP. Outside a fight the party is not polled. */
+    /* Character HP is shared state in and out of a fight: if another
+       browser saved the party, pick it up. The {rev, writeId} check
+       below means a fetch happens only on ticks where the party
+       actually moved, so an idle tab reads nothing extra. (Before
+       1 Dec 2026 the party was only polled during a fight, which left
+       out-of-combat DM damage invisible on other browsers until a
+       reload — the 60-90s lag seen in the 1 Dec live proof.) */
     if (!partyInitDone || partyKnownAbsent) return Promise.resolve(false);
-    if (!(combat.active || fightMode)) return Promise.resolve(false);
     /* Never poll while our own POST is in flight: the poll's adopt
-       would prune the landed head of the queue, and the 200
-       handler's drain would then delete intents recorded during
-       the flight. The next tick picks the write up. */
+       would prune the landed head of the queue before the 200
+       arrives. The next tick picks the write up. (Pinned by
+       sync-intent-splice-after-prune.) */
     if (partyInFlight) return Promise.resolve(false);
     if (revs) {
       var r = revs.party;
@@ -1284,7 +1391,15 @@
       var ae = document.activeElement;
       if (!ae || !ae.tagName) return false;
       var tag = String(ae.tagName).toLowerCase();
-      return tag === 'input' || tag === 'textarea' || tag === 'select';
+      /* Only text entry counts as typing: a focused checkbox, radio
+         or select must not defer a re-render — after ticking "Prep"
+         or any [data-f] checkbox the player would otherwise watch
+         stale HP (including remote damage) until focus lands
+         somewhere other than an input. */
+      if (tag === 'textarea') return true;
+      if (tag !== 'input') return false;
+      var t = String(ae.type || 'text').toLowerCase();
+      return t !== 'checkbox' && t !== 'radio' && t !== 'button' && t !== 'submit' && t !== 'file' && t !== 'range' && t !== 'color' && t !== 'hidden';
     } catch (e) { return false; }
   }
   function requestCombatRender() {
@@ -1294,6 +1409,80 @@
     if (isTyping()) { combatRenderPending = true; return; }
     combatRenderPending = false;
     try { refreshCombat(); } catch (e) {}
+  }
+  var sheetRenderPending = false;
+  var sheetRenderPendingName = '';
+  var sheetRenderPendingId = null;
+  function requestSheetRender(name, id) {
+    // Never yank the sheet out from under someone typing (e.g. notes
+    // or backstory in a long-text field): the re-render replaces the
+    // DOM, and an input removed mid-edit never fires change, so the
+    // uncommitted text is dropped silently. Defer — with the toast,
+    // which must not claim a refresh that has not happened — until
+    // the deferred input commits (flushSheetRender, called from the
+    // bound change handlers) or the next poll tick, once focus has
+    // moved. Called with no name it flushes a pending render; the
+    // stored name says whose sheet refreshed. The id is stored
+    // alongside so a flush after the player opened a different
+    // character drops the pending render instead of toasting the
+    // previous character's name.
+    if (isTyping()) { sheetRenderPending = true; if (name) sheetRenderPendingName = name; if (id) sheetRenderPendingId = id; return; }
+    /* Not typing: render now. The flag must be set first —
+       flushSheetRender() is the single render+toast path and it
+       no-ops when nothing is pending. */
+    sheetRenderPending = true;
+    if (name) sheetRenderPendingName = name;
+    if (id) sheetRenderPendingId = id;
+    flushSheetRender();
+  }
+  function flushSheetRender() {
+    // Flush a pending sheet render NOW, even if focus has moved to
+    // another input: the newly focused field has no uncommitted text
+    // yet, and waiting for the next tick would leave the stale sheet
+    // (pre-adopt HP, pre-adopt array rows) writable for up to 15s,
+    // which is how a typed HP number wipes another browser's damage.
+    // Drops the pending render silently when no sheet is open or the
+    // player opened a different character meanwhile. renderSheet()
+    // replaces the sheet DOM, so a field focused while the render
+    // was pending (e.g. tabbing from one field to the next — the
+    // commit handler flushes while the next field is focused) loses
+    // focus when the flush lands; restore it by data-f / data-id
+    // (or data-i when the row has no id — the index fallback
+    // rowById already uses) afterwards so the tab keeps working
+    // (review of PR #4, 1 Dec 2026; data-i fix review 6143093160,
+    // 2 Dec 2026). A field whose row was deleted meanwhile has no match
+    // and is left unfocused, silently.
+    if (!sheetRenderPending) return false;
+    sheetRenderPending = false;
+    var toastName = sheetRenderPendingName || 'This character';
+    var pendingId = sheetRenderPendingId;
+    sheetRenderPendingName = '';
+    sheetRenderPendingId = null;
+    if (!state.activeId || !activeChar()) return false;
+    if (pendingId && state.activeId !== pendingId) return false;
+    var focusSel = null;
+    try {
+      var ae = (typeof document !== 'undefined') ? document.activeElement : null;
+      if (ae && ae.getAttribute) {
+        var f = ae.getAttribute('data-f');
+        var arr = ae.getAttribute('data-arr') || ae.getAttribute('data-arrbool');
+        var arrAttr = ae.getAttribute('data-arr') ? 'data-arr' : 'data-arrbool';
+        var kid = ae.getAttribute('data-id');
+        var k = ae.getAttribute('data-k');
+        var idx = ae.getAttribute('data-i');
+        if (f) focusSel = "[data-f='" + f + "']";
+        else if (arr) focusSel = '[' + arrAttr + "='" + arr + "'][data-k='" + k + "']" + (kid ? "[data-id='" + kid + "']" : (idx !== null && idx !== '' ? "[data-i='" + idx + "']" : ''));
+      }
+    } catch (e) {}
+    try { renderSheet(); } catch (e) {}
+    if (focusSel) {
+      try {
+        var fresh = document.querySelector(focusSel);
+        if (fresh && fresh.focus) fresh.focus();
+      } catch (e) {}
+    }
+    try { showToast('Sheet refreshed', '—', toastName + ' was updated on another browser, so this sheet now shows the latest version.', ''); } catch (e) {}
+    return true;
   }
   function combatDocFrom(j) {
     return {
@@ -1780,13 +1969,13 @@
   }
   if (typeof document !== 'undefined' && document.addEventListener) {
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && typeof combat !== 'undefined') syncTickNow();
-      if (document.hidden) flushAllBeacon();
+      if (!document.hidden && typeof combat !== 'undefined') syncTickNow().then(function () { scheduleSyncTick(); });
+      if (document.hidden) { stopSyncPoller(); flushAllBeacon(); }
     });
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('focus', function () {
-      if (typeof combat !== 'undefined') syncTickNow();
+      if (typeof combat !== 'undefined') syncTickNow().then(function () { scheduleSyncTick(); });
     });
     window.addEventListener('beforeunload', function () { flushAllBeacon(); });
   }
