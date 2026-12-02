@@ -220,7 +220,24 @@ class Node {
     if (this.tag === 'textarea') return this.children.map(function (c) { return c.textContent; }).join('');
     return this.attrs.value !== undefined ? this.attrs.value : '';
   }
-  set value(v) { this._value = String(v); }
+  set value(v) {
+    if (this.tag === 'select') {
+      // A real select selects the matching option (and unselects
+      // the rest); the getter reads _selected, so mirror that here —
+      // otherwise `pick.value = '5e2024'` silently would not take
+      // and a change handler would read the old value back.
+      var found = false;
+      this.children.forEach(function (c) {
+        if (c.tag !== 'option') return;
+        var match = (c.attrs.value !== undefined ? c.attrs.value : c.textContent.trim()) === String(v);
+        c._selected = match;
+        if (match) found = true;
+      });
+      if (!found) this._value = String(v);
+      return;
+    }
+    this._value = String(v);
+  }
   get checked() {
     if (this._checked !== undefined) return this._checked;
     return this.attrs.checked !== undefined;

@@ -269,6 +269,12 @@
      id alive, adoptPartyDoc rebases it — mergeParty(baseline,
      serverDoc, snapshot) — so it keeps describing exactly the
      state the frozen ops produce against the newly adopted doc.
+     The ruleset is rebased by the same rule (review 6141964384
+     fix 1): snapshot == baseline means the frozen ops didn't
+     change it, so it takes the server's; otherwise it keeps the
+     snapshot's (my frozen change) — keeping the mint-time
+     ruleset unconditionally let a ring-landed adopt read the
+     other writer's later ruleset change as my own and revert it.
      Refreshing it to the post-adopt local state instead (the
      6138270326 refinement) folded edits made during the POST
      flight into the snapshot, so they vanished with "Saved to
@@ -439,11 +445,18 @@
            POST as a local diff. Refreshing it to the post-adopt
            local state instead (the 6138270326 refinement) folded
            those edits INTO the snapshot, so they vanished with
-           "Saved to cloud" when the frozen retry ring-landed. On
+           "Saved to cloud" when the frozen retry ring-landed. The
+           ruleset is rebased by the same rule (review 6141964384
+           fix 1): if the snapshot's ruleset equals the baseline's,
+           the frozen ops didn't change it, so it takes the
+           server's; otherwise it keeps the snapshot's (my frozen
+           change). Keeping the mint-time ruleset unconditionally
+           let a ring-landed adopt read the other writer's later
+           ruleset change as my own and revert it. On
            alreadyMine the snapshot is left alone: the doc already
            contains my edits, so nothing moved underneath it. */
         if (partyFlushWriteId && partyFlushSnapshot) {
-          partyFlushSnapshot = { characters: mergeParty(baseline, serverDoc, syncClone(partyFlushSnapshot.characters)), ruleset: partyFlushSnapshot.ruleset };
+          partyFlushSnapshot = { characters: mergeParty(baseline, serverDoc, syncClone(partyFlushSnapshot.characters)), ruleset: ((partyFlushSnapshot.ruleset || '5e2014') === (baseline.ruleset || '5e2014') && serverDoc.ruleset) ? serverDoc.ruleset : partyFlushSnapshot.ruleset };
         }
         state.characters = mergeParty(baseline, serverDoc, state.characters);
       }

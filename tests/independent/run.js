@@ -1591,6 +1591,16 @@ function syncServerChars(ctx, name) {
   return found;
 }
 
+// Change the ruleset through the More-menu picker, the way a player
+// does: set the select value and fire its 'change' handlers, so both
+// the reference.js handler (state.ruleset + save) and the bindings.js
+// handler (close the menu) run. The harness's minimal DOM has no
+// dispatchEvent/createEvent, so pick.dispatch('change') is its
+// equivalent (the same method el.click() uses).
+function syncSetRuleset(s, ruleset) {
+  s.runInCtx("(function () { var pick = document.getElementById('rulesetPick'); if (!pick) throw new Error('no rulesetPick'); pick.value = '" + ruleset + "'; pick.dispatch('change'); })()");
+}
+
 // Damage a party member from the DM view's Party HP panel, through
 // the sheet's own UI. No combat needs to be running: the panel is
 // part of renderDM unconditionally.
@@ -3063,6 +3073,90 @@ async function syncFieldWriteidRebaseMintSnapshotPoll(ctx) {
   };
 }
 
+// Review 6141964384 fix 1 — the rebased snapshot kept the mint-time
+// ruleset, so a ring-landed adopt could revert another browser's
+// ruleset change. A deals 7 (POST application delayed 4s), B sets
+// 5e2024 (rev 2), A's fight-mode tickNow() takes a plain merge, so
+// local becomes 5e2024 while the snapshot stays 5e2014 on the old
+// code. A's POST 409s and its retry lands rev 3 (response delayed
+// 8s), B sets 5e2014 (rev 4), A's tickNow() ring-lands rev 4. On
+// the old code the ring-landed adopt reads local 5e2024 != snapshot
+// 5e2014 as "this session changed the ruleset", keeps local, and
+// diffParty emits setRuleset — server ends 5e2024, rev 5. With the
+// fix the plain-merge adopt rebases the snapshot's ruleset to
+// 5e2024, so local == snapshot and B's 5e2014 stands — server ends
+// 5e2014, rev 4. HP is 37 in both.
+async function syncFieldWriteidRebaseMintSnapshotRuleset(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so A's poll fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE A's damage: A's POST is the next party
+  // POST, and its application lands 4s later.
+  fc.delayNextPost('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's delayed flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B sets 5e2024 while A's POST is still in flight: B lands
+  // cleanly at rev 2 (the 800ms save debounce, then the POST).
+  syncSetRuleset(b, '5e2024');
+  try {
+    await waitFor(function () {
+      var p = fc.store.party;
+      return p && p.serverRev >= 2 && p.ruleset === '5e2024' ? true : null;
+    }, 10000, "B's ruleset change to land at rev 2");
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick: A adopts B's rev 2 doc (plain merge) before A's
+  // own POST applies — local becomes 5e2024.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  // Arm the response delay for A's retry: the next party POST is
+  // the retry, and its response resolves 8s after it lands — so
+  // the ring-landing tick below happens while the flush id is
+  // still alive.
+  fc.delayNextResponse('party', 8000);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 12000, "A's retry to land at rev 3");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B sets 5e2014 back: B's POST 409s against rev 3, rebases and
+  // retries, landing rev 4.
+  syncSetRuleset(b, '5e2014');
+  try {
+    await waitFor(function () {
+      var p = fc.store.party;
+      return p && p.serverRev >= 4 && p.ruleset === '5e2014' ? true : null;
+    }, 12000, "B's ruleset change to land at rev 4");
+  } catch (e) { /* fall through to the actuals below */ }
+  // The ring-landing tick: A adopts rev 4 while its retry's
+  // response is still delayed.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the ring-landed adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRuleset: fc.store.party ? fc.store.party.ruleset : null,
+    aRuleset: a.T.state.ruleset,
+    bRuleset: b.T.state.ruleset,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
 // Review 6131907752 minor (c) — newCharacter() keys must be a subset
 // of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
 // field the sheet carries but the sync whitelist omits cannot
@@ -3120,6 +3214,7 @@ var SYNC_SCENARIOS = {
   'sync-field-writeid-monotonic-adopt': syncFieldWriteidMonotonicAdopt,
   'sync-field-writeid-rebase-mint-snapshot-409': syncFieldWriteidRebaseMintSnapshot409,
   'sync-field-writeid-rebase-mint-snapshot-poll': syncFieldWriteidRebaseMintSnapshotPoll,
+  'sync-field-writeid-rebase-mint-snapshot-ruleset': syncFieldWriteidRebaseMintSnapshotRuleset,
   'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 

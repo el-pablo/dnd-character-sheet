@@ -581,14 +581,25 @@ for is still covered: the rebase keeps the snapshot's delta
 exactly the frozen ops, so the retry's 200 merges against the
 rebased snapshot instead of the mint-time one (the suite's
 monotonic-adopt case first caught the un-refreshed form as server
-25, rev 4, 4 POSTs). (The server rejects an upsert for a
+25, rev 4, 4 POSTs). The ruleset is rebased by the same rule
+(1 Dec 2026, review 6141964384 fix 1): if the snapshot's ruleset
+equals the baseline's, the frozen ops didn't change it, so it takes
+the server's; otherwise it keeps the snapshot's. Keeping the
+mint-time ruleset unconditionally reintroduced a lost update for
+ruleset — on a plain-merge adopt local takes the server's ruleset,
+so at the next ring-landed adopt local != snapshot reads as "this
+session changed the ruleset" and the other writer's later change is
+overwritten. (The server rejects an upsert for a
 tombstoned id, so a frozen op can never resurrect a character
 another browser deleted while the attempt was uncertain.) Pinned
 by suite cases `sync-field-writeid-frozen-attempt` (fails on the
 old code as server 37, A 37, where 34 is expected),
 `sync-field-writeid-rebase-mint-snapshot-409` and
 `sync-field-writeid-rebase-mint-snapshot-poll` (both fail on the
-old code as server 32, A 32, where 29 is expected). Second, a poll
+old code as server 32, A 32, where 29 is expected) and
+`sync-field-writeid-rebase-mint-snapshot-ruleset` (fails on the
+old code as server `5e2024`, rev 5, where `5e2014`, rev 4 is
+expected). Second, a poll
 that adopts a newer doc before the delayed 200 arrives
 double-applies the other writer's delta: A's POST lands at rev 2
 but its response is slow, B lands at rev 3 (32), A's poll adopts
