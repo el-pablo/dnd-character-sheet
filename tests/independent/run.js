@@ -3252,9 +3252,10 @@ async function syncIntent400DropPartyAddOnly(ctx) {
 // next render. The fix re-renders when the roster view is showing
 // too (renderRoster() only switches to the roster view, so it never
 // pulls anyone off an open sheet). FAILS on the 4f2945d client as
-// well as 4a4b1b0 (the ghost card stays on the roster and
-// localStorage still holds 51) — this is the case that pins the
-// round-7 condition itself.
+// well as 4a4b1b0 (the ghost card stays on the roster; on 4a4b1b0
+// localStorage still holds 51 too, but on 4f2945d the round-6 unconditional
+// origSave() already persists 50, so only the ghost-card assertion fails
+// there) — this is the case that pins the round-7 condition itself.
 async function syncIntent400DropPartyAddOnlyRoster(ctx) {
   var fc = ctx.fc;
   var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
