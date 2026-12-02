@@ -697,14 +697,10 @@ if (typeof window !== "undefined" && window.DND_SYNC && window.DND_SYNC.register
     fetchIfMoved: mapFetchIfMoved, flushBeacon: mapFlushBeacon
   });
 }
-if (typeof document !== "undefined" && document.addEventListener) {
-  document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) mapPollNow();
-  });
-}
-if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("focus", function () { mapPollNow(); });
-}
+/* No visibilitychange / focus handlers here: the shared poller in
+   js/cloud.js owns those and ticks all four stores together
+   (visibilitychange → tick + reschedule, focus → tick + reschedule).
+   A map-only handler would double-tick the map store. */
 window.DND_MAP_SYNC = {
   init: mapInit,
   pollNow: mapPollNow,

@@ -580,6 +580,11 @@ function renderDM(){
 }
 
 function renderSheet(){
+  /* A render by any path already shows the latest state, so a
+     pending deferred render (and its toast) must not fire again on
+     the next tick — clear the flag first. (The flag lives in
+     js/cloud.js; guard for the sync module being absent.) */
+  try { if(window.DND_SYNC&&window.DND_SYNC.clearSheetRenderPending)window.DND_SYNC.clearSheetRenderPending(); } catch (e) {}
   applyFightMode();
   dmView=false;
   $("viewDM").style.display="none";
@@ -805,11 +810,11 @@ function renderSheet(){
   if(c.attacks.length){
     attacksHtml+="<table><thead><tr><th>Name</th><th>Atk bonus</th><th>Damage</th><th>Type</th><th></th></tr></thead><tbody>";
     c.attacks.forEach(function(a,i){
-      attacksHtml+="<tr><td><input data-arr='attacks' data-i='"+i+"' data-k='name' value='"+esc(a.name)+"'"+(atLocked?" readonly":"")+"></td>"+
-      "<td><input type='number' data-arr='attacks' data-i='"+i+"' data-k='bonus' value='"+a.bonus+"' style='max-width:76px'"+(atLocked?" readonly":"")+"></td>"+
-      "<td><input data-arr='attacks' data-i='"+i+"' data-k='damage' value='"+esc(a.damage)+"' style='max-width:110px'"+(atLocked?" readonly":"")+"></td>"+
-      "<td><input data-arr='attacks' data-i='"+i+"' data-k='damageType' value='"+esc(a.damageType||"")+"' style='max-width:100px'"+(atLocked?" readonly":"")+"></td>"+
-      "<td style='white-space:nowrap'><button class='small primary' data-atk='"+i+"'>Attack</button> <button class='small' data-dmg='"+i+"'>Damage</button> <button class='small' data-critdmg='"+i+"'>Crit damage</button>"+(atLocked?"":" <button class='small danger' data-delatk='"+i+"' aria-label='Delete attack'>✕</button>")+"</td></tr>";
+      attacksHtml+="<tr><td><input data-arr='attacks' data-i='"+i+"' data-id='"+esc(a.id||"")+"' data-k='name' value='"+esc(a.name)+"'"+(atLocked?" readonly":"")+"></td>"+
+      "<td><input type='number' data-arr='attacks' data-i='"+i+"' data-id='"+esc(a.id||"")+"' data-k='bonus' value='"+a.bonus+"' style='max-width:76px'"+(atLocked?" readonly":"")+"></td>"+
+      "<td><input data-arr='attacks' data-i='"+i+"' data-id='"+esc(a.id||"")+"' data-k='damage' value='"+esc(a.damage)+"' style='max-width:110px'"+(atLocked?" readonly":"")+"></td>"+
+      "<td><input data-arr='attacks' data-i='"+i+"' data-id='"+esc(a.id||"")+"' data-k='damageType' value='"+esc(a.damageType||"")+"' style='max-width:100px'"+(atLocked?" readonly":"")+"></td>"+
+      "<td style='white-space:nowrap'><button class='small primary' data-atk='"+i+"' data-id='"+esc(a.id||"")+"'>Attack</button> <button class='small' data-dmg='"+i+"' data-id='"+esc(a.id||"")+"'>Damage</button> <button class='small' data-critdmg='"+i+"' data-id='"+esc(a.id||"")+"'>Crit damage</button>"+(atLocked?"":" <button class='small danger' data-delatk='"+i+"' data-id='"+esc(a.id||"")+"' aria-label='Delete attack'>✕</button>")+"</td></tr>";
     });
     attacksHtml+="</tbody></table>";
   } else attacksHtml+="<p class='muted small-txt'>No attacks yet — add a weapon below, or import from Foundry.</p>";
@@ -838,10 +843,10 @@ function renderSheet(){
       byLevel[lv].forEach(function(row){
         var sp=row.sp,i=row.i;
         spellsHtml+="<div class='spell-row'>"+
-        "<input data-arr='spells' data-i='"+i+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
-        "<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">"+
-        "<label class='spell-prep' title='Prepared'><input type='checkbox' data-arrbool='spells' data-i='"+i+"' data-k='prepared' "+(sp.prepared?"checked":"")+"> <span>Prep</span></label>"+
-        "<button class='small primary' data-cast='"+i+"'>Cast</button>"+(spLocked?"":" <button class='small danger' data-delspell='"+i+"' aria-label='Delete spell'>✕</button>")+
+        "<input data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
+        "<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">"+
+        "<label class='spell-prep' title='Prepared'><input type='checkbox' data-arrbool='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='prepared' "+(sp.prepared?"checked":"")+"> <span>Prep</span></label>"+
+        "<button class='small primary' data-cast='"+i+"' data-id='"+esc(sp.id||"")+"'>Cast</button>"+(spLocked?"":" <button class='small danger' data-delspell='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Delete spell'>✕</button>")+
         "</div>"+
         (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"");
       });
@@ -868,10 +873,10 @@ function renderSheet(){
   if(c.inventory.length){
     invHtml+="<table><thead><tr><th>Item</th><th>Qty</th><th>Weight (lb)</th><th></th></tr></thead><tbody>";
     c.inventory.forEach(function(it,i){
-      invHtml+="<tr><td><input data-arr='inventory' data-i='"+i+"' data-k='name' value='"+esc(it.name)+"'></td>"+
-      "<td><input type='number' min='0' data-arr='inventory' data-i='"+i+"' data-k='qty' value='"+it.qty+"' style='max-width:70px'></td>"+
-      "<td><input type='number' min='0' step='0.1' data-arr='inventory' data-i='"+i+"' data-k='weight' value='"+it.weight+"' style='max-width:80px'></td>"+
-      "<td><button class='small danger' data-delitem='"+i+"' aria-label='Delete item'>✕</button></td></tr>";
+      invHtml+="<tr><td><input data-arr='inventory' data-i='"+i+"' data-id='"+esc(it.id||"")+"' data-k='name' value='"+esc(it.name)+"'></td>"+
+      "<td><input type='number' min='0' data-arr='inventory' data-i='"+i+"' data-id='"+esc(it.id||"")+"' data-k='qty' value='"+it.qty+"' style='max-width:70px'></td>"+
+      "<td><input type='number' min='0' step='0.1' data-arr='inventory' data-i='"+i+"' data-id='"+esc(it.id||"")+"' data-k='weight' value='"+it.weight+"' style='max-width:80px'></td>"+
+      "<td><button class='small danger' data-delitem='"+i+"' data-id='"+esc(it.id||"")+"' aria-label='Delete item'>✕</button></td></tr>";
     });
     invHtml+="</tbody></table>";
   } else invHtml+="<p class='muted small-txt'>Inventory is empty.</p>";
@@ -891,7 +896,7 @@ function renderSheet(){
     c.limitedFeatures.forEach(function(f,i){
       var left=Math.max(0,(+f.max||0)-(+f.used||0));
       lfHtml+="<tr><td><strong>"+esc(f.name)+"</strong></td><td>"+left+" / "+(+f.max||0)+"</td><td>"+esc(f.recharge==="short"?"Short rest":f.recharge==="long"?"Long rest":"—")+"</td>"+
-      "<td style='white-space:nowrap'><button class='small primary' data-featureuse='"+i+"'"+(left<=0?" disabled":"")+">Use</button> <button class='small' data-featurerestore='"+i+"'"+((+f.used||0)<=0?" disabled":"")+">+1 back</button>"+(lfLocked?"":" <button class='small danger' data-featuredel='"+i+"' aria-label='Delete feature'>✕</button>")+"</td></tr>";
+      "<td style='white-space:nowrap'><button class='small primary' data-featureuse='"+i+"' data-id='"+esc(f.id||"")+"'"+(left<=0?" disabled":"")+">Use</button> <button class='small' data-featurerestore='"+i+"' data-id='"+esc(f.id||"")+"'"+((+f.used||0)<=0?" disabled":"")+">+1 back</button>"+(lfLocked?"":" <button class='small danger' data-featuredel='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Delete feature'>✕</button>")+"</td></tr>";
     });
     lfHtml+="</tbody></table>";
   } else lfHtml+="<p class='muted small-txt'>No limited-use features tracked yet — add Rage, Bladesong or your own below.</p>";

@@ -210,6 +210,12 @@ class Node {
     if (this.tag === 'textarea') return 'textarea';
     return this.attrs.type || 'text';
   }
+  // Browsers report tagName upper-cased ('INPUT', 'TEXTAREA'); the
+  // sheet's isTyping() lower-cases it. Text nodes have none.
+  get tagName() {
+    if (this.tag === '#text') return undefined;
+    return this.tag.toUpperCase();
+  }
   get id() { return this.attrs.id || ''; }
   set id(v) { this.attrs.id = v; }
   get className() { return this.attrs.class || ''; }
@@ -312,7 +318,23 @@ class Node {
     return ev;
   }
   click() { this.dispatch('click'); }
-  focus() {}
+  // Focus moves document.activeElement, as in a browser (the sheet's
+  // isTyping() reads it to defer re-renders while the player types).
+  // The focused node is stored on the document root, which focus()
+  // reaches by walking up the parent chain; a detached node's focus
+  // lands on itself and is harmless. blur() clears it, and a real
+  // browser fires change on blur — the harness dispatches change
+  // explicitly instead (see the sync typing case).
+  focus() {
+    var n = this;
+    while (n.parent) n = n.parent;
+    n._activeElement = this;
+  }
+  blur() {
+    var n = this;
+    while (n.parent) n = n.parent;
+    if (n._activeElement === this) n._activeElement = null;
+  }
   contains(other) {
     var n = other;
     while (n) { if (n === this) return true; n = n.parent; }
@@ -344,6 +366,21 @@ class Document {
     this.documentElement = this._root;
     this.readyState = 'complete';
     this._listeners = {};
+    this._root._activeElement = null;
+  }
+  // The focused element (null when nothing is focused). Stored on
+  // the root node so Node.focus() can reach it without a back-pointer
+  // to the Document.
+  get activeElement() { return this._root._activeElement || null; }
+  set activeElement(v) { this._root._activeElement = v || null; }
+  // Dispatch an event on the document itself (visibilitychange, used
+  // by the hidden-pause case to exercise the real wiring instead of
+  // calling the poller by hand).
+  dispatch(type, event) {
+    var ev = event || { type: type, target: this, stopPropagation: function () {}, preventDefault: function () {} };
+    ev.currentTarget = this;
+    (this._listeners[type] || []).slice().forEach(function (fn) { fn.call(this, ev); }, this);
+    return ev;
   }
   getElementById(id) {
     var found = null;
@@ -772,6 +809,11 @@ function createFakeCloud() {
        as normal, then answered 409 with the live doc — the client's
        409 handler must see its own write id in the doc's ring and
        treat it as a flushed adopt instead of merging and re-sending.
+     - stallNextGetBody(name): the GET resolves (headers arrive) but
+       the body never does — the response's .json() is a promise that
+       never settles, so a client that only times out fetch() hangs
+       on the body read (the stalled-body polling stall, review
+       6145098172). One-shot: consumed by the next GET to that store.
      - applyThenFailPost(name, on): the POST is validated and
        applied (the write LANDS, rev +1), but the response is lost
        — the returned promise rejects, as if the connection dropped
@@ -783,6 +825,7 @@ function createFakeCloud() {
   var postDelays = {};
   var postResponseDelays = {};
   var getDelays = {};
+  var stallBodies = {};
   var failPosts = {};
   var loseNextResponses = {};
   var delayNextResponses = {};
@@ -791,6 +834,7 @@ function createFakeCloud() {
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextPostResponse(name, ms) { postResponseDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
+  function stallNextGetBody(name) { stallBodies[name] = true; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function loseNextPostResponse(name) { loseNextResponses[name] = true; }
   function delayNextResponse(name, ms) { delayNextResponses[name] = ms; }
@@ -877,6 +921,14 @@ function createFakeCloud() {
           delete getDelays[name];
           return new Promise(function (resolve) {
             setTimeout(function () { resolve(jsonResp(200, getDoc(name))); }, gd);
+          });
+        }
+        if (stallBodies[name]) {
+          delete stallBodies[name];
+          return Promise.resolve({
+            ok: true, status: 200,
+            json: function () { return new Promise(function () {}); },
+            text: function () { return new Promise(function () {}); },
           });
         }
         return jsonResp(200, getDoc(name));
@@ -1046,7 +1098,7 @@ function createFakeCloud() {
      local state, with the server's semantics (temp absorption,
      death-save clear on heal, uid dedupe) — the same function the
      fake cloud's POST path applies. */
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };
