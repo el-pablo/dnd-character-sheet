@@ -1,13 +1,20 @@
 // run.js — independent test runner for the D&D character sheet.
 //
-// Usage: node run.js [--target production|staging]
+// Usage: node run.js [--target production|staging|local] [--local]
 //   --target staging (default): fetch the live staging sheet.
 //   --target production: fetch the live production sheet instead.
+//   --target local, or --local, or SHEET_SOURCE=local: read the sheet
+//     from the checked-out local tree, skipping the fetch entirely.
+//     The runner asserts the code really came from the local tree and
+//     exits 2 otherwise — this is the mode CI uses, so a run can never
+//     silently test the wrong code. An explicit live target that cannot
+//     be fetched fails hard (exit 2) instead of falling back to local.
 //   --only <substring>: run only the cases whose id contains it
 //     (e.g. --only sync-field, for iterating on one area; the report
 //     then covers only those cases, and says so).
 //   SHEET_URL env var: fetch from a custom URL instead of a named target
 //   (e.g. a preview deployment). The URL must end with a slash.
+//   (--local wins over SHEET_URL: if you mean the local tree, say so.)
 //
 // For every case in cases.js the runner:
 //   1. Creates a FRESH sandboxed copy of the live sheet (fresh VM, fresh
@@ -29,7 +36,10 @@
 // with expected vs actual, and are never hidden.
 //
 // Exit code: 0 if every non-gap case passes (and the suite is
-// self-consistent), 1 otherwise. Writes REPORT.md and results.json.
+// self-consistent), 1 otherwise, 2 if the sheet could not be loaded at
+// all (including an explicit live target that cannot be fetched, or a
+// --local run whose code did not come from the local tree). Writes
+// REPORT.md and results.json.
 
 'use strict';
 const fs = require('fs');
@@ -48,8 +58,13 @@ for (let i = 0; i < args.length; i++) {
   if (args[i].startsWith('--target=')) target = args[i].slice('--target='.length);
   if (args[i] === '--only' && args[i + 1]) onlyFilter = args[i + 1];
   if (args[i].startsWith('--only=')) onlyFilter = args[i].slice('--only='.length);
+  if (args[i] === '--local') target = 'local';
 }
-if (process.env.SHEET_URL) target = 'custom';
+// Explicit local mode wins over everything else: --local, --target
+// local, or SHEET_SOURCE=local. Otherwise SHEET_URL points at a custom
+// (live) deployment.
+if (target !== 'local' && process.env.SHEET_SOURCE === 'local') target = 'local';
+if (target !== 'local' && process.env.SHEET_URL) target = 'custom';
 
 function getPath(obj, p) {
   var cur = obj;
@@ -358,12 +373,19 @@ function mapRulerFeet(s) {
   return m ? parseInt(m[1], 10) : null;
 }
 
-// Stop the map poller/sync timers a fake-cloud case started, so the
-// VM's rescheduling timeouts do not keep the runner's process alive
-// after the case finishes.
-function stopMapTimers(s) {
+// Stop every timer a case's sheet started, so the VM's rescheduling
+// timeouts do not keep the runner's process alive after the case
+// finishes. Two families:
+// - the map poller/sync timers a fake-cloud case started;
+// - the unified sync poller: every sheet arms it at store-init (a 15s
+//   setTimeout chain while idle), and without this the process stayed
+//   alive ~10s after RESULT: ALL PASSING waiting for the last sheets'
+//   timers to fire. Stopping here, after the assertions have been read,
+//   cannot affect a case: the init .then() that arms the poller has long
+//   since run by then, and no case reads anything after this point.
+function stopSheetTimers(s) {
   try {
-    s.runInCtx('try { stopMapPoller(); } catch (e) {} try { if (typeof mapSyncTimer !== "undefined" && mapSyncTimer) clearTimeout(mapSyncTimer); } catch (e) {} try { if (typeof mapPollTimer !== "undefined" && mapPollTimer) clearTimeout(mapPollTimer); } catch (e) {}');
+    s.runInCtx('try { if (window.DND_SYNC) window.DND_SYNC.stopPoller(); } catch (e) {} try { stopMapPoller(); } catch (e) {} try { if (typeof mapSyncTimer !== "undefined" && mapSyncTimer) clearTimeout(mapSyncTimer); } catch (e) {} try { if (typeof mapPollTimer !== "undefined" && mapPollTimer) clearTimeout(mapPollTimer); } catch (e) {}');
   } catch (e) { /* the sheet is gone; nothing to stop */ }
 }
 
@@ -1545,8 +1567,8 @@ async function runTwoBrowserCase(code, c) {
     result.failures.push('ERROR performing action: ' + err.message);
     return result;
   } finally {
-    if (sheetA) stopMapTimers(sheetA);
-    if (sheetB) stopMapTimers(sheetB);
+    if (sheetA) stopSheetTimers(sheetA);
+    if (sheetB) stopSheetTimers(sheetB);
   }
   if (result.failures.length) result.status = 'FAIL';
   return result;
@@ -1573,7 +1595,7 @@ function syncSheet(ctx, key, visitorId) {
 }
 
 function stopAllSyncTimers(ctx) {
-  Object.keys(ctx.sheets).forEach(function (k) { stopMapTimers(ctx.sheets[k]); });
+  Object.keys(ctx.sheets).forEach(function (k) { stopSheetTimers(ctx.sheets[k]); });
 }
 
 function syncStatus(s) {
@@ -5550,7 +5572,7 @@ async function runCase(code, c) {
     } else await doAction(s, c, { fakeCloud: fc });
     if (c.action.type && c.action.type.indexOf('reference-') === 0) s.T.renderSheet();
   } catch (e) {
-    if (fc) stopMapTimers(s);
+    stopSheetTimers(s);
     result.status = 'ERROR';
     result.failures.push('ERROR performing action: ' + e.message);
     return result;
@@ -5569,7 +5591,7 @@ async function runCase(code, c) {
     }
     try { result.actual.map = s.runInCtx('globalThis.__mapCase || {}'); } catch (e) { /* no map state */ }
     result.failures.push('GAP: ' + (c.gapNote || 'sheet does not compute this (recorded, not a failure)'));
-    if (fc) stopMapTimers(s);
+    stopSheetTimers(s);
     return result;
   }
 
@@ -5816,7 +5838,7 @@ async function runCase(code, c) {
     try { runCaseGuardCheck(s, fc, fail); } catch (e) { fail('divergence guard (runCase): guard could not run: ' + e.message); }
   }
 
-  if (fc) stopMapTimers(s);
+  stopSheetTimers(s);
   if (result.failures.length) result.status = 'FAIL';
   return result;
 }
@@ -5824,12 +5846,20 @@ async function runCase(code, c) {
 // ---- Main ------------------------------------------------------------------
 async function main() {
   console.log('Independent D&D character sheet test suite');
-  console.log('Target: ' + target + ' (' + harness.TARGETS[target] + ')');
+  console.log('Target: ' + target + ' (' + (target === 'local' ? 'local tree, no fetch' : harness.TARGETS[target]) + ')');
   var code;
   try {
     code = await harness.loadSheetCode(target);
   } catch (e) {
     console.error('FATAL: could not load the sheet: ' + e.message);
+    process.exit(2);
+  }
+  // Local mode asserts its own premise: the code must really have come
+  // from the local tree. loadSheetCode('local') never fetches, so this
+  // can only fail if the loader changes under us — but CI's whole point
+  // is testing this code, so check it rather than assume it.
+  if (target === 'local' && code.source !== 'local') {
+    console.error('FATAL: --local run did not load the local tree (source: ' + code.source + ')');
     process.exit(2);
   }
   console.log('Sheet source: ' + code.source);
@@ -5868,7 +5898,7 @@ async function main() {
   var report = [];
   report.push('# Independent test suite — report');
   report.push('');
-  report.push('Target: ' + target + ' (' + harness.TARGETS[target] + ')');
+  report.push('Target: ' + target + ' (' + (target === 'local' ? 'local tree, no fetch' : harness.TARGETS[target]) + ')');
   report.push('Sheet source: ' + code.source);
   report.push('Run at: ' + new Date().toISOString());
   report.push('Cases: ' + total + ' — ' + pass + ' passed, ' + fail + ' failed, ' + gap + ' gaps, ' + err + ' errors, ' + suiteErr + ' suite-errors.');

@@ -1,10 +1,15 @@
-// harness.js — loads the LIVE sheet in a sandboxed VM with a minimal DOM.
+// harness.js — loads the sheet in a sandboxed VM with a minimal DOM.
 //
 // The sheet is fetched live from the target URL (production by default,
-// staging with --target staging). Every <script src="..."> in the page,
-// in document order (data/srd.js, the js/* modules, js/cloud.js,
-// js/reference.js), plus any inline <script> blocks, is run in a Node vm
-// context against a small, purpose-built DOM implementation below.
+// staging with --target staging) — or read from the local tree with
+// --target local (run.js --local), which skips the fetch entirely and
+// asserts the code really came from the local tree. An explicit live
+// target that cannot be fetched fails hard instead of silently testing
+// the local tree: a network blip must never present a local run as a
+// live one. Every <script src="..."> in the page, in document order
+// (data/srd.js, the js/* modules, js/cloud.js, js/reference.js), plus
+// any inline <script> blocks, is run in a Node vm context against a
+// small, purpose-built DOM implementation below.
 // Nothing from the sheet's own code is imported into the test logic: the
 // harness only provides browser-shaped objects (document, localStorage,
 // fetch, Math.random) and drives the sheet through its own rendered
@@ -445,37 +450,46 @@ function bodyHtmlOf(html) {
   return bodyMatch ? bodyMatch[1].replace(/<script[\s\S]*?<\/script>/g, '') : '';
 }
 
+// The local tree, read straight from disk — no fetch at all. This is
+// what --target local / run.js --local uses, so CI can assert the suite
+// really tested the checked-out code instead of relying on an
+// unreachable URL plus a silent fallback.
+function loadLocalSheetCode() {
+  var htmlLocal = fs.readFileSync(path.join(LOCAL_DIR, 'index.html'), 'utf8');
+  var tagsLocal = scriptTags(htmlLocal);
+  if (!tagsLocal.length) throw new Error('no <script> tags found in local index.html');
+  var scriptsLocal = tagsLocal.map(function (tag) {
+    if (tag.src) return { name: tag.src, code: fs.readFileSync(path.join(LOCAL_DIR, tag.src), 'utf8') };
+    return { name: 'inline', code: tag.inline };
+  });
+  return {
+    scripts: scriptsLocal,
+    bodyHtml: bodyHtmlOf(htmlLocal),
+    source: 'local',
+    base: null,
+  };
+}
+
 async function loadSheetCode(target) {
+  // Explicit local mode: skip the fetch entirely.
+  if (target === 'local') return loadLocalSheetCode();
   var base = TARGETS[target];
-  if (!base) throw new Error('unknown target ' + target + ' (use production|staging)');
-  try {
-    var got = await getText(base);
-    var html = got.text;
-    var scripts = [];
-    var tags = scriptTags(html);
-    for (var i = 0; i < tags.length; i++) {
-      if (tags[i].src) scripts.push({ name: tags[i].src, code: (await getText(new URL(tags[i].src, base).toString())).text });
-      else scripts.push({ name: 'inline', code: tags[i].inline });
-    }
-    if (!scripts.length) throw new Error('no <script> tags found in live HTML');
-    return { scripts: scripts, bodyHtml: bodyHtmlOf(html), source: 'live (via ' + got.via + ')', base: base };
-  } catch (e) {
-    // Offline fallback: the local copy of the same source tree. Marked in
-    // the report so a run is never silently presented as live.
-    var htmlLocal = fs.readFileSync(path.join(LOCAL_DIR, 'index.html'), 'utf8');
-    var tagsLocal = scriptTags(htmlLocal);
-    if (!tagsLocal.length) throw e;
-    var scriptsLocal = tagsLocal.map(function (tag) {
-      if (tag.src) return { name: tag.src, code: fs.readFileSync(path.join(LOCAL_DIR, tag.src), 'utf8') };
-      return { name: 'inline', code: tag.inline };
-    });
-    return {
-      scripts: scriptsLocal,
-      bodyHtml: bodyHtmlOf(htmlLocal),
-      source: 'local-fallback (' + e.message + ')',
-      base: base,
-    };
+  if (!base) throw new Error('unknown target ' + target + ' (use production|staging|local)');
+  // An explicit live target that cannot be fetched fails hard (the
+  // caller exits 2). There used to be a catch-all fallback to the local
+  // tree here; it silently presented a local run as a live one when a
+  // live target hit a network blip, so it was removed. Use --target
+  // local when the local tree is what you mean to test.
+  var got = await getText(base);
+  var html = got.text;
+  var scripts = [];
+  var tags = scriptTags(html);
+  for (var i = 0; i < tags.length; i++) {
+    if (tags[i].src) scripts.push({ name: tags[i].src, code: (await getText(new URL(tags[i].src, base).toString())).text });
+    else scripts.push({ name: 'inline', code: tags[i].inline });
   }
+  if (!scripts.length) throw new Error('no <script> tags found in live HTML');
+  return { scripts: scripts, bodyHtml: bodyHtmlOf(html), source: 'live (via ' + got.via + ')', base: base };
 }
 
 // Create a fresh VM context with the sheet loaded. Returns the driver.
