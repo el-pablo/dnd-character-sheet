@@ -67,6 +67,11 @@ var mapConflictAttempts = 0;
 var mapRetryTimer = null;
 var mapRetryDelay = 2000;
 var mapFlushStreak = 0;
+/* This flush's write id (SYNC_PROTOCOL.md §5): one per flush, kept
+   across retries so a lost response re-POSTs the same id. Cleared
+   when the flush resolves, when the op list empties, or when an
+   adopt leaves nothing dirty. */
+var mapFlushWriteId = null;
 /* The map as loaded from localStorage, before any edit this session:
    the baseline a first adopt merges against when this session already
    made edits. */
@@ -225,6 +230,9 @@ function adoptMapDoc(j, rejected) {
   mapWriteId = serverDoc.writeId;
   var d = diffMap(mapAdopted, map);
   mapDirty = d.ops.length > 0;
+  /* See partyFlushWriteId in js/cloud.js: the pending flush id dies
+     with the pending ops, so a later flush mints a fresh one. */
+  if (!mapDirty) mapFlushWriteId = null;
   saveMapLocal();
   setMapStatus(MAP_SHARED);
   startMapPoller();
@@ -259,16 +267,23 @@ function flushMapOps(chained) {
   }
   if (!d.ops.length) {
     mapDirty = false;
+    mapFlushWriteId = null;
     setMapStatus(MAP_SHARED);
     return Promise.resolve(true);
   }
   mapDirty = true;
   mapSaving = true;
   setMapStatus("Saving map…");
-  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: d.ops }).then(function (res) {
+  if (!mapFlushWriteId) mapFlushWriteId = newWriteId();
+  return mapPostJson("/api/map", { baseRev: mapServerRev, ops: d.ops, writeId: mapFlushWriteId }).then(function (res) {
     mapSaving = false;
     var j = res.j;
-    if (j && j.ok) {
+    /* A 409 whose document ring contains this flush's write id
+       means the flush already landed and its response was lost:
+       treat it like a 200 — adopt, do NOT merge and re-send. */
+    var ringHit = res.status === 409 && j && j.error === "conflict" &&
+      mapFlushWriteId && Array.isArray(j.writeIds) && j.writeIds.indexOf(mapFlushWriteId) !== -1;
+    if ((j && j.ok) || ringHit) {
       mapCloudConfigured = true;
       mapConflict = false;
       mapConflictAttempts = 0;
@@ -277,6 +292,7 @@ function flushMapOps(chained) {
          reverted by the adopt below, so the flags are spent. */
       mapForceClaims = {};
       adoptMapDoc(j, j.rejected);
+      mapFlushWriteId = null;
       mapNoteSaved();
       if (mapDirty) {
         var d2 = diffMap(mapAdopted, map, mapForceClaims);
@@ -464,7 +480,8 @@ function mapFlushBeacon() {
   if (!mapInitDone || mapCloudKnownAbsent || !mapDirty || !mapAdopted) return false;
   var d = diffMap(mapAdopted, map, mapForceClaims);
   if (!d.ops.length) return false;
-  return mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: d.ops });
+  if (!mapFlushWriteId) mapFlushWriteId = newWriteId();
+  return mapSendBeaconJson("/api/map", { baseRev: mapServerRev, ops: d.ops, writeId: mapFlushWriteId });
 }
 /* After a successful init, if the map view is already open (the user
    opened it while the first read was in flight), create the missing

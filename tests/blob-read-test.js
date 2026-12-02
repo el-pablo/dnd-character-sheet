@@ -17,8 +17,16 @@ const PARTY = {
   updatedAt: '2026-11-27T12:00:00.000Z'
 };
 
-// In-memory fake Blob store, keyed by pathname.
+// In-memory fake Blob store, keyed by pathname: { body, etag }.
+// Models the @vercel/blob v2 conditional-write semantics the server
+// now relies on (SYNC_PROTOCOL.md §5): every stored blob carries an
+// ETag, fresh per put; a put with a stale ifMatch throws
+// BlobPreconditionFailedError; a put with allowOverwrite:false on an
+// existing key throws BlobUnknownError — the real SDK's lossy mapping
+// of the API's `already_exists` code.
 const store = new Map();
+let etagCounter = 0;
+function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
 
 function webStreamOf(text) {
   // Response.body is a web ReadableStream — the same shape undici's fetch
@@ -28,19 +36,37 @@ function webStreamOf(text) {
 
 const blobPath = require.resolve('@vercel/blob');
 const fakeBlob = {
-  put: async (key, body) => {
-    store.set(key, typeof body === 'string' ? body : String(body));
-    return { url: 'https://example.blob/party.json', pathname: key };
+  put: async (key, body, options) => {
+    var opts = options || {};
+    if (opts.ifMatch !== undefined) {
+      var cur = store.get(key);
+      if (!cur || cur.etag !== opts.ifMatch) {
+        var e1 = new Error('Vercel Blob: Precondition failed: ETag mismatch.');
+        e1.name = 'BlobPreconditionFailedError';
+        throw e1;
+      }
+    } else if (opts.allowOverwrite === false) {
+      if (store.has(key)) {
+        var e2 = new Error('Vercel Blob: Unknown error, please visit https://vercel.com/help.');
+        e2.name = 'BlobUnknownError';
+        throw e2;
+      }
+    }
+    var etag = nextEtag();
+    store.set(key, { body: typeof body === 'string' ? body : String(body), etag: etag });
+    return { url: 'https://example.blob/party.json', pathname: key, etag: etag };
   },
   get: async (key, options) => {
     assert.strictEqual(options && options.access, 'private', 'get must use private access');
     if (!store.has(key)) return null; // SDK v2 returns null on 404
+    var rec = store.get(key);
     return {
       statusCode: 200,
-      stream: webStreamOf(store.get(key)),
+      stream: webStreamOf(rec.body),
       headers: new Headers({ 'content-type': 'application/json' }),
       // Metadata only — no .text() method, exactly like the real SDK.
-      blob: { url: 'https://example.blob/party.json', pathname: key, size: store.get(key).length, contentType: 'application/json' }
+      /* get() serves the etag WEAK (W/...) — see party-api-test.js. */
+      blob: { url: 'https://example.blob/party.json', pathname: key, size: rec.body.length, contentType: 'application/json', etag: 'W/' + rec.etag }
     };
   }
 };
@@ -83,19 +109,20 @@ async function call(method, body) {
   assert.deepStrictEqual(r.json.characters, [], 'GET empty should return []');
   assert.strictEqual(r.json.blobConfigured, false, 'no store id in test env -> not configured');
 
-  // 2. POST a party, then GET it back through the web-stream reader.
-  r = await call('POST', JSON.stringify({ characters: PARTY.characters, ruleset: '5e2014' }));
+  // 2. POST a party as ops (upsertCharacter), then GET it back through
+  // the web-stream reader.
+  r = await call('POST', JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: PARTY.characters[0] }] }));
   assert.strictEqual(r.status, 200, 'POST should be 200');
   assert.strictEqual(r.json.ok, true, 'POST should return ok');
-  assert.strictEqual(r.json.count, 1, 'POST count should be 1');
+  assert.strictEqual(r.json.characters.length, 1, 'POST should return 1 character');
 
   r = await call('GET');
   assert.strictEqual(r.status, 200, 'GET after POST should be 200, not 500');
   assert.strictEqual(r.json.characters.length, 1, 'GET should return the saved character');
   assert.strictEqual(r.json.characters[0].name, 'Gubbo Test — delete me', 'GET should return the exact character');
 
-  // 3. POST an empty party (cleanup), then GET -> [] again.
-  r = await call('POST', JSON.stringify({ characters: [] }));
+  // 3. POST an empty party (cleanup via deleteCharacter), then GET -> [] again.
+  r = await call('POST', JSON.stringify({ baseRev: 1, ops: [{ op: 'deleteCharacter', id: 'test-1' }] }));
   assert.strictEqual(r.status, 200, 'cleanup POST should be 200');
   r = await call('GET');
   assert.strictEqual(r.status, 200, 'GET after cleanup should be 200');

@@ -138,6 +138,14 @@ function applyOp(doc, op) {
   throw badOp('unknown op: ' + String(op.op));
 }
 
+async function readCombatDoc() {
+  var r = await lib.readJsonBlob(KEY);
+  var doc = (r && r.doc) || emptyCombat();
+  if (!Array.isArray(doc.entries)) doc.entries = [];
+  if (!Array.isArray(doc.deletedEntries)) doc.deletedEntries = [];
+  return { doc: doc, etag: r ? r.etag : null };
+}
+
 module.exports = async (req, res) => {
   lib.corsHeaders(res);
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -146,9 +154,10 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const combat = await lib.readJsonBlob(KEY);
+      const r = await lib.readJsonBlob(KEY);
+      const combat = r ? r.doc : null;
       if (!combat) {
-        return res.status(200).json(Object.assign(emptyCombat(), { blobConfigured: info.blobConfigured, diag: info.diag }));
+        return res.status(200).json(Object.assign(emptyCombat(), { rev: 0, blobConfigured: info.blobConfigured, diag: info.diag }));
       }
       return res.status(200).json({
         serverRev: ops.serverRevOf(combat),
@@ -171,40 +180,28 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var cur0 = (await lib.readJsonBlob(KEY)) || emptyCombat();
+          var r0 = await lib.readJsonBlob(KEY);
+          var cur0 = (r0 && r0.doc) || emptyCombat();
           return ops.conflictDoc(res, cur0, 'stale_client');
         }
         return res.status(parsed.status || 400).json({ error: parsed.error });
       }
-      var doc = (await lib.readJsonBlob(KEY)) || emptyCombat();
-      if (!Array.isArray(doc.entries)) doc.entries = [];
-      if (!Array.isArray(doc.deletedEntries)) doc.deletedEntries = [];
-      if (parsed.baseRev !== ops.serverRevOf(doc)) {
-        return ops.conflictDoc(res, doc, 'conflict');
+      /* Conditional write (ops.commitOps): 409 when the rev moved
+         between the client's read and this write. */
+      var result = await ops.commitOps(lib, KEY, {
+        store: 'combat', baseRev: parsed.baseRev, ops: parsed.ops, writeId: parsed.writeId,
+        readDoc: readCombatDoc, applyOp: applyOp
+      });
+      if (result.status === 'conflict') {
+        return ops.conflictDoc(res, result.doc, 'conflict');
       }
-      var applied = [], rejected = [];
-      for (var i = 0; i < parsed.ops.length; i++) {
-        var r;
-        try { r = applyOp(doc, parsed.ops[i]); } catch (e) {
-          if (e && e.status) return res.status(e.status).json({ error: e.code || 'bad_op', detail: String(e.message || '').slice(0, 200) });
-          throw e;
-        }
-        if (r === 'applied') applied.push(parsed.ops[i].op);
-        else rejected.push(ops.rejectedOp(parsed.ops[i], String(r).replace('rejected:', '')));
+      if (result.status === 'bad') {
+        return res.status(400).json({ error: result.error, detail: result.detail });
       }
-      if (!applied.length) {
-        return res.status(200).json(Object.assign({}, doc, {
-          ok: true, serverRev: ops.serverRevOf(doc), writeId: doc.writeId || null,
-          rev: ops.serverRevOf(doc),
-          applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
-        }));
-      }
-      ops.stampDoc(doc);
-      await lib.putJson(KEY, doc);
-      await ops.writeVersions('combat', doc.serverRev, doc.writeId);
+      var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {
-        ok: true, rev: doc.serverRev,
-        applied: applied, rejected: rejected, blobConfigured: info.blobConfigured
+        ok: true, rev: ops.serverRevOf(doc),
+        applied: result.applied, rejected: result.rejected, duplicate: result.duplicate, blobConfigured: info.blobConfigured
       }));
     }
 

@@ -26,6 +26,12 @@ var rollsPendingAppends = [];
 var rollsInFlight = false;
 var rollsRetryTimer = null;
 var rollsRetryDelay = 2000;
+/* This flush's write id (SYNC_PROTOCOL.md §5): one per flush, kept
+   across retries so a lost response re-POSTs the same id. Cleared
+   when the flush resolves or the queue empties. Appends are also
+   uid-deduped server-side, so a double-send is harmless either way;
+   the ring still saves the wasted rebase-and-retry. */
+var rollsFlushWriteId = null;
 var rollsUidCounter = 0;
 var rollsStatus = "";
 function rollsFetchTimeout(url, opts, ms) {
@@ -80,24 +86,39 @@ function scheduleRollsRetry() {
    conflicts semantically, so the rebase is just a new baseRev. */
 function flushRollsQueue(attempts) {
   if (!rollsInitDone || rollsKnownAbsent || rollsInFlight) return Promise.resolve(false);
-  if (!rollsPendingAppends.length) return Promise.resolve(true);
+  if (!rollsPendingAppends.length) { rollsFlushWriteId = null; return Promise.resolve(true); }
   var batch = rollsPendingAppends.slice();
   rollsInFlight = true;
   rollsStatus = "Saving…";
   refreshSharedLogPanel();
+  if (!rollsFlushWriteId) rollsFlushWriteId = newWriteId();
   return rollsPostJson("/api/rolls", {
     baseRev: rollsServerRev,
+    writeId: rollsFlushWriteId,
     ops: batch.map(function (e) { return { op: "append", entry: e }; })
   }).then(function (res) {
     rollsInFlight = false;
     var j = res.j;
-    if (j && j.ok) {
+    /* A 409 whose document ring contains this flush's write id
+       means the flush already landed and its response was lost:
+       treat it like a 200 — the entries are in the doc, so the
+       uid-drop below clears the queue. */
+    var ringHit = res.status === 409 && j && j.error === "conflict" &&
+      rollsFlushWriteId && Array.isArray(j.writeIds) && j.writeIds.indexOf(rollsFlushWriteId) !== -1;
+    if ((j && j.ok) || ringHit) {
       adoptRollsDoc(j);
       /* Drop every queued entry the server now holds (applied or
          duplicate-deduped) — what is left is genuinely unsent. */
       var held = {};
       (j.entries || []).forEach(function (x) { if (x.uid) held[x.uid] = true; });
       rollsPendingAppends = rollsPendingAppends.filter(function (e) { return !held[e.uid]; });
+      /* The flush's id is spent whether or not more rolls queued
+         while it was in flight: those are NEW appends, which must
+         go under a fresh id — reusing this one would ring-hit and
+         answer 200 without applying them (review 6136620670 fix 1).
+         The other three stores clear unconditionally after a 200;
+         rolls now does the same. */
+      rollsFlushWriteId = null;
       rollsRetryDelay = 2000;
       rollsNoteSaved();
       if (rollsPendingAppends.length) scheduleRollsRetry();
@@ -147,18 +168,24 @@ function appendSharedRoll(entry) {
   if (rollsInitDone) flushRollsQueue(0);
 }
 /* The DM hide toggle (DM Combat view). Immediate POST, no debounce;
-   a 409 refetches and retries once. */
-function setRollsHidden(hidden, attempts) {
+   a 409 refetches and retries once. The write id is threaded through
+   the recursion so the retry re-sends the same id (SYNC_PROTOCOL
+   §5); a fresh toggle mints a fresh one. */
+function setRollsHidden(hidden, attempts, writeId) {
   if (!rollsInitDone || rollsKnownAbsent) return Promise.resolve(false);
+  if (!writeId) writeId = newWriteId();
   return rollsPostJson("/api/rolls", {
     baseRev: rollsServerRev,
+    writeId: writeId,
     ops: [{ op: "setHidden", hidden: !!hidden }]
   }).then(function (res) {
     var j = res.j;
-    if (j && j.ok) { adoptRollsDoc(j); rollsNoteSaved(); return true; }
+    var ringHit = res.status === 409 && j && j.error === "conflict" &&
+      Array.isArray(j.writeIds) && j.writeIds.indexOf(writeId) !== -1;
+    if ((j && j.ok) || ringHit) { adoptRollsDoc(j); rollsNoteSaved(); return true; }
     if (res.status === 409 && j && (j.error === "conflict" || j.error === "stale_client")) {
       adoptRollsDoc(j);
-      if ((attempts || 0) < 2) return setRollsHidden(hidden, (attempts || 0) + 1);
+      if ((attempts || 0) < 2) return setRollsHidden(hidden, (attempts || 0) + 1, writeId);
       return false;
     }
     if (j && j.error === "blob_not_configured") { rollsKnownAbsent = true; return false; }
@@ -284,8 +311,10 @@ function rollsFlushBeacon() {
   if (!rollsInitDone || rollsKnownAbsent || !rollsPendingAppends.length || !rollsAdopted) return false;
   try {
     if (typeof navigator !== "undefined" && navigator.sendBeacon) {
+      if (!rollsFlushWriteId) rollsFlushWriteId = newWriteId();
       var blob = new Blob([JSON.stringify({
         baseRev: rollsServerRev,
+        writeId: rollsFlushWriteId,
         ops: rollsPendingAppends.map(function (e) { return { op: "append", entry: e }; })
       })], { type: "application/json" });
       return navigator.sendBeacon("/api/rolls", blob);

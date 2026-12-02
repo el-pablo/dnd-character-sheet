@@ -220,7 +220,24 @@ class Node {
     if (this.tag === 'textarea') return this.children.map(function (c) { return c.textContent; }).join('');
     return this.attrs.value !== undefined ? this.attrs.value : '';
   }
-  set value(v) { this._value = String(v); }
+  set value(v) {
+    if (this.tag === 'select') {
+      // A real select selects the matching option (and unselects
+      // the rest); the getter reads _selected, so mirror that here —
+      // otherwise `pick.value = '5e2024'` silently would not take
+      // and a change handler would read the old value back.
+      var found = false;
+      this.children.forEach(function (c) {
+        if (c.tag !== 'option') return;
+        var match = (c.attrs.value !== undefined ? c.attrs.value : c.textContent.trim()) === String(v);
+        c._selected = match;
+        if (match) found = true;
+      });
+      if (!found) this._value = String(v);
+      return;
+    }
+    this._value = String(v);
+  }
   get checked() {
     if (this._checked !== undefined) return this._checked;
     return this.attrs.checked !== undefined;
@@ -635,11 +652,23 @@ function createSheet(code, opts) {
 // per accepted write — the concurrent-write tiebreaker), 409 on a
 // baseRev mismatch (with the current document), 409 stale_client for
 // a whole-document POST, tombstones for deletes, first-claim-wins
-// for tokens, uid dedupe for roll appends. Deep copies both ways, so
-// the two sheets in a two-browser case can only meet through this
-// store, never through a shared object reference. Nothing here
-// replicates the server's sanitising — that is the api/*.js routes'
-// job, tested at the API level.
+// for tokens, uid dedupe for roll appends.
+// ETags (SYNC_PROTOCOL.md §5): every stored document carries an ETag,
+// fresh per accepted write, tracked alongside the store (never inside
+// the document JSON — the client never sees it). A POST captures its
+// read (document + ETag) when it ARRIVES, then commits through a
+// conditional put after any delay: ifMatch the captured ETag, or a
+// create-only put when the store was empty at arrival. A stale ETag
+// (another writer landed in between) or an already-created key is a
+// 409 conflict with the current document — the same decision the
+// real server's Blob ifMatch / allowOverwrite:false put makes.
+// A doc seeded directly into the store (cloudSeed) gets its ETag
+// lazily on first access, so a seeded doc is never mistaken for a
+// first write. Deep copies both ways, so the two sheets in a
+// two-browser case can only meet through this store, never through a
+// shared object reference. Nothing here replicates the server's
+// sanitising — that is the api/*.js routes' job, tested at the API
+// level.
 // The store is inspectable (fc.store.map etc.) so a case can assert
 // what the "server" holds independently of what either browser thinks.
 // fc.calls counts GETs per document (versions reads included, under
@@ -683,8 +712,65 @@ function fakeWriteCounter() {
   fakeWriteCounter.n = (fakeWriteCounter.n || 0) + 1;
   return 'w-fake-' + fakeWriteCounter.n;
 }
+/* Server-generated uids for the 0 HP drop entries adjustHp appends
+   (SYNC_PROTOCOL §2): the client cannot know the outcome from stale
+   HP, so the op produces the log entry — same shape as logRoll in
+   js/dice.js, newest-first, capped at 60. */
+function fakeLogCounter() {
+  fakeLogCounter.n = (fakeLogCounter.n || 0) + 1;
+  return 'l-fake-' + fakeLogCounter.n;
+}
+/* The updateCharacter field whitelist, mirroring api/party.js: the
+   top-level fields the sheet mutates independently. hp is a set (a
+   whole-object replacement, e.g. a max change or a long rest); hp
+   changes from damage/healing go through adjustHp instead. diceLog
+   is never in the whitelist: new entries go through appendRoll, a
+   full clear through clearDiceLog. */
+var PARTY_UPDATE_FIELDS = ['name', 'level', 'race', 'className', 'background', 'alignment', 'player', 'xp', 'speed', 'ac', 'abilities', 'saveProf', 'skills', 'initMisc', 'hitDice', 'deathSaves', 'conditions', 'inspiration', 'attacks', 'spells', 'spellSlots', 'spellcastingAbility', 'inventory', 'coins', 'features', 'proficiencies', 'notes', 'story', 'limitedFeatures', 'autoFeatures', 'appliedRaceASI', 'autoAC', 'hp'];
+/* Relative HP change, mirroring dmPartyHp (js/combat.js) and
+   api/party.js: temp HP absorbs first, current floors at 0, healing
+   caps at max and clears death saves when current goes above 0. */
+function fakeAdjustHp(ch, delta) {
+  if (!ch.hp || typeof ch.hp !== 'object') ch.hp = { current: 0, max: 1, temp: 0 };
+  var before = Math.max(0, +ch.hp.current || 0);
+  var max = Math.max(1, +ch.hp.max || 1);
+  var temp = Math.max(0, +ch.hp.temp || 0);
+  if (delta > 0) {
+    ch.hp.current = Math.min(max, before + delta);
+    if (ch.hp.current > 0) ch.deathSaves = { succ: 0, fail: 0 };
+  } else {
+    var amt = -delta;
+    var absorbed = Math.min(temp, amt);
+    ch.hp.temp = temp - absorbed;
+    ch.hp.current = Math.max(0, before - (amt - absorbed));
+    if (before > 0 && ch.hp.current === 0) {
+      if (!Array.isArray(ch.diceLog)) ch.diceLog = [];
+      /* The dealing browser logged the drop locally and its appendRoll
+         lands before this op in the same batch — a newest entry that
+         already is the drop means the entry exists; do not add a
+         second one. (Same rule as api/party.js.) */
+      var newest = ch.diceLog[0];
+      if (!newest || newest.label !== ch.name + ' drops to 0 HP' || +newest.total !== 0) {
+        ch.diceLog.unshift({ uid: fakeLogCounter(), t: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), label: ch.name + ' drops to 0 HP', total: 0, detail: 'Unconscious — death saves begin', kind: '' });
+        if (ch.diceLog.length > 60) ch.diceLog.length = 60;
+      }
+    }
+  }
+  ch.hp.max = max;
+}
 function createFakeCloud() {
   var store = { party: null, combat: null, map: null, rolls: null };
+  /* ETags, one per store (null = no document stored yet). Assigned
+     lazily: a doc seeded directly into the store gets its ETag on
+     first access, so seeding never looks like a first write. */
+  var etags = { party: null, combat: null, map: null, rolls: null };
+  var etagCounter = 0;
+  function nextEtag() { etagCounter++; return 'etag-' + etagCounter; }
+  function etagOf(name) {
+    if (!store[name]) return null;
+    if (!etags[name]) etags[name] = nextEtag();
+    return etags[name];
+  }
   var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0 };
   var posts = { party: 0, combat: 0, map: 0, rolls: 0 };
   /* Test-only fault injection (sync-protocol cases). One-shot delays
@@ -698,13 +784,34 @@ function createFakeCloud() {
        the GET is in flight is visible in the response (R4 init-race).
      - setFailPost(name, on): POSTs to that store answer 500 with
        nothing applied, until cleared — the client's retry loop must
-       pick the op up once the store recovers (R6). */
+       pick the op up once the store recovers (R6).
+     - loseNextPostResponse(name): the next POST is applied exactly
+       as normal, then its response is LOST (the promise rejects) —
+       the client's retry must re-POST the same write id and the
+       server must ring-hit it (review 6134129556 fix 1).
+     - delayNextResponse(name, ms): the next POST is applied exactly
+       as normal, then its response is RESOLVED after ms — the
+       write lands at once but the browser does not learn it for
+       ms, so a poll in the meantime can adopt a newer doc first
+       (review 6138270326 fix 2). Unlike delayNextPost, the
+       application is not deferred: the baseRev race is already
+       decided when the POST lands.
+     - forceConflictNextPost(name): the next POST is applied exactly
+       as normal, then answered 409 with the live doc — the client's
+       409 handler must see its own write id in the doc's ring and
+       treat it as a flushed adopt instead of merging and re-sending. */
   var postDelays = {};
   var getDelays = {};
   var failPosts = {};
+  var loseNextResponses = {};
+  var delayNextResponses = {};
+  var forceNextConflicts = {};
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
+  function loseNextPostResponse(name) { loseNextResponses[name] = true; }
+  function delayNextResponse(name, ms) { delayNextResponses[name] = ms; }
+  function forceConflictNextPost(name) { forceNextConflicts[name] = true; }
   function emptyFor(name) {
     if (name === 'party') return emptyPartyPayload();
     if (name === 'combat') return emptyCombatPayload();
@@ -721,6 +828,7 @@ function createFakeCloud() {
       doc.serverRev = Math.max(0, +doc.rev || 0);
     }
     if (doc.writeId === undefined) doc.writeId = null;
+    if (!Array.isArray(doc.writeIds)) doc.writeIds = [];
     doc.rev = doc.serverRev;
     return doc;
   }
@@ -750,6 +858,98 @@ function createFakeCloud() {
       var e0 = new Error('malformed op'); e0.status = 400; e0.code = 'bad_op'; throw e0;
     }
     if (name === 'party') {
+      if (op.op === 'adjustHp') {
+        var ach = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) ach = x; });
+        if (!ach) return 'rejected:not-found';
+        if (typeof op.delta !== 'number' || !isFinite(op.delta) || Math.floor(op.delta) !== op.delta || op.delta === 0) {
+          var eA = new Error('adjustHp needs a non-zero integer delta'); eA.status = 400; eA.code = 'bad_op'; throw eA;
+        }
+        fakeAdjustHp(ach, op.delta);
+        return 'applied';
+      }
+      if (op.op === 'appendRoll') {
+        var rch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) rch = x; });
+        if (!rch) return 'rejected:not-found';
+        var rent = op.entry;
+        if (!rent || typeof rent !== 'object' || !rent.uid || typeof rent.uid !== 'string' || !isFinite(+rent.total)) {
+          var eR = new Error('appendRoll needs a valid entry with a uid'); eR.status = 400; eR.code = 'bad_op'; throw eR;
+        }
+        if (!Array.isArray(rch.diceLog)) rch.diceLog = [];
+        var rseen = false;
+        rch.diceLog.forEach(function (x) { if (x && x.uid === rent.uid) rseen = true; });
+        if (rseen) return 'rejected:duplicate';
+        rch.diceLog.unshift({
+          uid: String(rent.uid).slice(0, 80),
+          t: typeof rent.t === 'string' ? rent.t : '',
+          label: String(rent.label || '').slice(0, 200),
+          total: +rent.total,
+          detail: String(rent.detail || '').slice(0, 500),
+          kind: (rent.kind === 'crit' || rent.kind === 'fumble') ? rent.kind : ''
+        });
+        if (rch.diceLog.length > 60) rch.diceLog.length = 60;
+        return 'applied';
+      }
+      if (op.op === 'updateCharacter') {
+        var uch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) uch = x; });
+        if (!uch) return 'rejected:not-found';
+        if (!op.fields || typeof op.fields !== 'object' || !Object.keys(op.fields).length) {
+          var eU = new Error('updateCharacter needs non-empty fields'); eU.status = 400; eU.code = 'bad_op'; throw eU;
+        }
+        var badField = null;
+        Object.keys(op.fields).forEach(function (f) { if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) badField = f; });
+        if (badField) {
+          var eU2 = new Error('updateCharacter field not whitelisted: ' + badField); eU2.status = 400; eU2.code = 'bad_op'; throw eU2;
+        }
+        Object.keys(op.fields).forEach(function (f) {
+          if (f === 'hp' && op.fields.hp && typeof op.fields.hp === 'object') {
+            var nhp = {
+              current: Math.max(0, +op.fields.hp.current || 0),
+              max: Math.max(1, +op.fields.hp.max || 1),
+              temp: Math.max(0, +op.fields.hp.temp || 0)
+            };
+            nhp.current = Math.min(nhp.max, nhp.current);
+            uch.hp = nhp;
+          } else if (f === 'deathSaves' && op.fields.deathSaves && typeof op.fields.deathSaves === 'object') {
+            uch.deathSaves = {
+              succ: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.succ || 0))),
+              fail: Math.max(0, Math.min(3, Math.floor(+op.fields.deathSaves.fail || 0)))
+            };
+          } else {
+            uch[f] = JSON.parse(JSON.stringify(op.fields[f]));
+          }
+        });
+        return 'applied';
+      }
+      if (op.op === 'clearDiceLog') {
+        var cch = null;
+        doc.characters.forEach(function (x) { if (x && x.id === op.id) cch = x; });
+        if (!cch) return 'rejected:not-found';
+        if (!Array.isArray(cch.diceLog)) cch.diceLog = [];
+        if (!op.uids && !op.legacy) {
+          /* Old client (no seen-set on the op): the previous
+             whole-log clear. Mirrors api/party.js. */
+          cch.diceLog = [];
+          return 'applied';
+        }
+        /* Scoped clear, mirroring api/party.js: only entries this
+           client had seen — uids in op.uids, legacy entries matching
+           one in op.legacy by label/total/time/detail/kind. */
+        var fUids = {};
+        (Array.isArray(op.uids) ? op.uids : []).forEach(function (u) { if (typeof u === 'string') fUids[u] = true; });
+        var fLegacy = {};
+        (Array.isArray(op.legacy) ? op.legacy : []).forEach(function (e) {
+          if (e && typeof e === 'object') fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')] = true;
+        });
+        cch.diceLog = cch.diceLog.filter(function (e) {
+          if (!e) return false;
+          if (e.uid) return !fUids[e.uid];
+          return !fLegacy[[e.label || '', e.total || 0, e.t || '', e.detail || '', e.kind || ''].join('|')];
+        });
+        return 'applied';
+      }
       if (op.op === 'upsertCharacter') {
         var c = op.character;
         if (!c || typeof c !== 'object' || !c.id) { var e1 = new Error('bad upsert'); e1.status = 400; e1.code = 'bad_op'; throw e1; }
@@ -912,30 +1112,56 @@ function createFakeCloud() {
         var bodyText = (opts && opts.body) || '{}';
         var pd = postDelays[name];
         if (pd) delete postDelays[name];
-        /* The whole POST is processed by processPost, either now or
-           when a one-shot delay expires — the baseRev check runs
-           against the server state at landing time. */
+        /* The read happens when the POST ARRIVES, like the real
+           server reading at request time: the document and its ETag
+           are captured now, and the conditional commit below runs
+           when the POST is processed (immediately, or when a
+           one-shot delay expires). A writer whose delay spans
+           another writer's landing put therefore commits against a
+           stale ETag and 409s — it does not silently overwrite. */
+        var readDoc = getDoc(name);
+        var readEtag = etagOf(name);
+        function conflictResp() {
+          var live = getDoc(name);
+          live.ok = false; live.error = 'conflict';
+          return jsonResp(409, live);
+        }
         var parsed;
         function processPost() {
           try { parsed = JSON.parse(bodyText); } catch (e) {
             return jsonResp(400, { error: 'invalid_json' });
           }
-          var cur = normStored(name) || emptyFor(name);
           if (!Array.isArray(parsed.ops)) {
             /* Whole-document POST from an old client: fail closed. */
-            var stale = JSON.parse(JSON.stringify(cur));
+            var stale = getDoc(name);
             stale.ok = false; stale.error = 'stale_client';
             return jsonResp(409, stale);
           }
-          if (parsed.baseRev !== cur.serverRev) {
-            var conf = JSON.parse(JSON.stringify(cur));
-            conf.ok = false; conf.error = 'conflict';
-            return jsonResp(409, conf);
+          /* Write-id validation, mirroring lib/ops-store.js
+             parseOpsBody: a present-but-invalid id is a 400. */
+          if (parsed.writeId !== undefined && parsed.writeId !== null &&
+              (typeof parsed.writeId !== 'string' || parsed.writeId.length < 1 ||
+               parsed.writeId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(parsed.writeId))) {
+            return jsonResp(400, { error: 'bad_write_id' });
+          }
+          /* Duplicate flush? The POST's write id is already in the
+             stored doc's ring: this batch landed on an earlier
+             attempt and its response was lost. Answer 200 with the
+             current doc and apply nothing twice — checked before
+             baseRev, because the retry's baseRev is stale by design. */
+          if (parsed.writeId && Array.isArray(readDoc.writeIds) &&
+              readDoc.writeIds.indexOf(parsed.writeId) !== -1) {
+            var dup = getDoc(name);
+            dup.ok = true; dup.applied = []; dup.rejected = []; dup.duplicate = true;
+            return jsonResp(200, dup);
+          }
+          if (parsed.baseRev !== readDoc.serverRev) {
+            return conflictResp();
           }
           var applied = [], rejected = [];
           for (var i = 0; i < parsed.ops.length; i++) {
             var r;
-            try { r = applyOp(name, cur, parsed.ops[i]); } catch (e) {
+            try { r = applyOp(name, readDoc, parsed.ops[i]); } catch (e) {
               if (e && e.status) return jsonResp(e.status, { error: e.code || 'bad_op', detail: String(e.message || '') });
               throw e;
             }
@@ -951,15 +1177,54 @@ function createFakeCloud() {
             }
           }
           if (applied.length) {
-            cur.serverRev = cur.serverRev + 1;
-            cur.writeId = fakeWriteCounter();
-            cur.rev = cur.serverRev;
-            cur.updatedAt = new Date().toISOString();
-            store[name] = cur;
+            /* Conditional commit (the ifMatch / allowOverwrite:false
+               put): the captured ETag must still be current, or —
+               for a first write — the key must still be absent.
+               Anything else is a lost race: 409 with the live doc,
+               and the applied ops are discarded with the copy. */
+            if (readEtag === null) {
+              if (etagOf(name) !== null) return conflictResp();
+            } else if (etagOf(name) !== readEtag) {
+              return conflictResp();
+            }
+            readDoc.serverRev = readDoc.serverRev + 1;
+            /* The flush's own write id is stamped (validated above)
+               or a fake one is minted; the ring keeps the last 10. */
+            var stampedId = (parsed.writeId && typeof parsed.writeId === 'string') ? parsed.writeId : fakeWriteCounter();
+            readDoc.writeId = stampedId;
+            readDoc.writeIds = [stampedId].concat(Array.isArray(readDoc.writeIds) ? readDoc.writeIds : []).slice(0, 10);
+            readDoc.rev = readDoc.serverRev;
+            readDoc.updatedAt = new Date().toISOString();
+            store[name] = readDoc;
+            etags[name] = nextEtag();
           }
-          var out = JSON.parse(JSON.stringify(cur));
+          var out = getDoc(name);
           out.ok = true; out.applied = applied; out.rejected = rejected;
           return jsonResp(200, out);
+        }
+        /* Fault injection for the lost-response tests (review
+           6134129556 fix 1): the POST is applied exactly as normal,
+           then the response is lost (lose) or replaced by a 409
+           carrying the live doc (forceConflict). The client must
+           recover via the write-id ring, not by re-applying. */
+        if (loseNextResponses[name]) {
+          delete loseNextResponses[name];
+          processPost();
+          return Promise.reject(new Error('fake lost response'));
+        }
+        if (forceNextConflicts[name]) {
+          delete forceNextConflicts[name];
+          processPost();
+          return conflictResp();
+        }
+        /* Delayed response (review 6138270326 fix 2): the POST is
+           applied NOW, but the response resolves after the delay —
+           so a poll in the meantime can adopt a newer doc first. */
+        if (delayNextResponses[name]) {
+          var rd = delayNextResponses[name];
+          delete delayNextResponses[name];
+          var resp = processPost();
+          return new Promise(function (resolve) { setTimeout(function () { resolve(resp); }, rd); });
         }
         if (pd) {
           return new Promise(function (resolve) {
@@ -977,7 +1242,7 @@ function createFakeCloud() {
       text: function () { return Promise.resolve(''); },
     });
   }
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, delayNextPost: delayNextPost, delayNextGet: delayNextGet, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

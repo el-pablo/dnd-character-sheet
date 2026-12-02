@@ -3,6 +3,9 @@
 // Usage: node run.js [--target production|staging]
 //   --target staging (default): fetch the live staging sheet.
 //   --target production: fetch the live production sheet instead.
+//   --only <substring>: run only the cases whose id contains it
+//     (e.g. --only sync-field, for iterating on one area; the report
+//     then covers only those cases, and says so).
 //   SHEET_URL env var: fetch from a custom URL instead of a named target
 //   (e.g. a preview deployment). The URL must end with a slash.
 //
@@ -38,9 +41,12 @@ const harness = require('./harness.js');
 const OUT_DIR = __dirname;
 const args = process.argv.slice(2);
 let target = 'staging';
+let onlyFilter = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--target' && args[i + 1]) target = args[i + 1];
   if (args[i].startsWith('--target=')) target = args[i].slice('--target='.length);
+  if (args[i] === '--only' && args[i + 1]) onlyFilter = args[i + 1];
+  if (args[i].startsWith('--only=')) onlyFilter = args[i].slice('--only='.length);
 }
 if (process.env.SHEET_URL) target = 'custom';
 
@@ -1585,6 +1591,34 @@ function syncServerChars(ctx, name) {
   return found;
 }
 
+// Change the ruleset through the More-menu picker, the way a player
+// does: set the select value and fire its 'change' handlers, so both
+// the reference.js handler (state.ruleset + save) and the bindings.js
+// handler (close the menu) run. The harness's minimal DOM has no
+// dispatchEvent/createEvent, so pick.dispatch('change') is its
+// equivalent (the same method el.click() uses).
+function syncSetRuleset(s, ruleset) {
+  s.runInCtx("(function () { var pick = document.getElementById('rulesetPick'); if (!pick) throw new Error('no rulesetPick'); pick.value = '" + ruleset + "'; pick.dispatch('change'); })()");
+}
+
+// Damage a party member from the DM view's Party HP panel, through
+// the sheet's own UI. No combat needs to be running: the panel is
+// part of renderDM unconditionally.
+function syncDmDamage(s, name, amount) {
+  openDMView(s);
+  var id = partyCharId(s, name);
+  s.setInputValue('dmPartyAmt-' + id, amount);
+  s.clickData('data-dmparty-dmg', id);
+}
+
+// Toggle one condition on a character's Combat tab, through the
+// sheet's own UI.
+function syncToggleCondition(s, name, cond) {
+  syncOpenSheet(s, name);
+  s.switchTab('combat');
+  s.clickData('data-cond', cond);
+}
+
 // R1 — party wipe (SYNC_DESIGN F1): B loads the party (2 chars), A
 // joins and adds a third, B edits without polling since. B's flush
 // must 409, rebase onto A's character, and retry — not wipe it.
@@ -2349,6 +2383,799 @@ async function syncLastRollAdopt(ctx) {
   };
 }
 
+// Field-level party sync (30 Nov 2026): the DM-damage-vs-roll
+// lost-update regression and the three new party ops. The two
+// UI-driven cases drive both browsers through the sheet's own UI;
+// the op-level cases POST the ops directly, the way
+// sync-rolls-dedupe and sync-claim-rejected do — no UI path sends
+// those ops, by design.
+async function syncFieldDmDamageVsRoll(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A (DM) deals 7 damage to the Fighter (44 -> 37) and saves.
+  syncDmDamage(a, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold the DM damage (Fighter 37 HP)');
+  // B has not polled since: B rolls on the Fighter. Hold B's party
+  // POST in flight so the 409/rebase path is exercised: B's save is
+  // rejected, B adopts A's version, merges field by field, retries.
+  fc.delayNextPost('party', 1500);
+  syncOpenSheet(b, 'Test Fighter');
+  syncRollAbility(b, 'str', 15); // 15 + 3 = 18
+  // On the old code this never settles (the retry upserts B's whole
+  // local copy, hp back to 44, and the damage is gone), so record the
+  // actual state instead of timing out: the comparison below fails
+  // with the numbers, which is the regression evidence.
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 37 && f.diceLog && f.diceLog.length === 1 ? true : null;
+    }, 10000, 'server party to hold the damage AND the roll');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current, serverTemp: (serverF.hp || {}).temp,
+    serverRolls: ((serverF.diceLog) || []).length,
+    serverRollTotal: (((serverF.diceLog) || [])[0] || {}).total,
+    bHp: (bF.hp || {}).current, bRolls: ((bF.diceLog) || []).length,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Two concurrent adjustHp (-7 and -7) both count.
+async function syncFieldConcurrentAdjustHp(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  syncDmDamage(a, 'Test Fighter', 7);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 37 ? true : null;
+  }, 8000, 'server party to hold the first -7 (Fighter 37 HP)');
+  // B deals 7 of its own from the same stale baseline (44): B's POST
+  // 409s, B rebases its -7 delta onto the server's 37, retries.
+  fc.delayNextPost('party', 1500);
+  syncDmDamage(b, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 30 ? true : null;
+    }, 10000, 'server party to hold both -7 damages (Fighter 30 HP)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current, serverTemp: (serverF.hp || {}).temp,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// appendRoll dedupe (op-level, mirrors sync-rolls-dedupe).
+async function syncFieldAppendRollDedupe(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var fighterId = syncCharByName(a, 'Test Fighter').id;
+  var entry = { uid: 'u-field-dedupe-1', t: '08:41', label: 'Strength check', total: 18, detail: 'd20 15 + 3', kind: '' };
+  var res1 = await fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: fc.store.party.serverRev, ops: [{ op: 'appendRoll', id: fighterId, entry: entry }] }) });
+  var j1 = await res1.json();
+  var rev1 = fc.store.party.serverRev;
+  var res2 = await fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: rev1, ops: [{ op: 'appendRoll', id: fighterId, entry: entry }] }) });
+  var j2 = await res2.json();
+  ctx.actual = {
+    firstApplied: (j1.applied || []).indexOf('appendRoll') !== -1,
+    firstRev: rev1,
+    entriesAfterFirst: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    secondRejected: (j2.rejected || []).some(function (r) { return r.reason === 'duplicate'; }),
+    entriesAfterSecond: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
+    secondRev: fc.store.party.serverRev,
+  };
+}
+
+// updateCharacter same-field clash: last-write-wins per field.
+async function syncFieldUpdateCharacterClash(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  syncToggleCondition(a, 'Test Fighter', 'Poisoned');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.conditions && f.conditions.indexOf('Poisoned') !== -1 ? true : null;
+  }, 8000, 'server party to hold Poisoned');
+  // B sets Prone from the same stale baseline: B's POST 409s, B
+  // rebases (its conditions change wins for that field), retries.
+  syncToggleCondition(b, 'Test Fighter', 'Prone');
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.conditions && f.conditions.length === 1 && f.conditions[0] === 'Prone' ? true : null;
+    }, 10000, 'server party to hold Prone (last write wins)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverConditions: (serverF.conditions || []).join(','),
+    bConditions: (bF.conditions || []).join(','),
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// ifMatch CAS (op-level): two writers, same baseRev, exactly one 409.
+async function syncFieldIfmatchCas(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var fighterId = syncCharByName(a, 'Test Fighter').id;
+  var baseRev = fc.store.party.serverRev;
+  // A's POST is held in flight; B's lands first. A's must 409 on
+  // landing, not silently overwrite B.
+  fc.delayNextPost('party', 150);
+  var pA = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var pB = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var res = await Promise.all([pA, pB]);
+  var statuses = [res[0].status, res[1].status].sort().join(',');
+  var f = syncServerChars(ctx, 'Test Fighter');
+  ctx.actual = {
+    statuses: statuses,
+    serverRev: fc.store.party.serverRev,
+    serverHp: (f.hp || {}).current,
+  };
+}
+
+// Racing first writes: two writers POST baseRev 0 against an EMPTY
+// party store. A's create-only put is held in flight; B's lands
+// first and creates the key. A's put must then 409 as a conflict
+// (not 500, and not a silent overwrite) — the server re-reads after
+// the already-exists failure to tell the race from a real failure.
+async function syncFieldFirstWriteRace(ctx) {
+  var fc = ctx.fc;
+  var firstA = { id: 'ch-first-a', name: 'First A', level: 5, race: 'Human', className: 'Fighter', hp: { current: 44, max: 44, temp: 0 }, ac: 16, deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false, diceLog: [] };
+  var firstB = { id: 'ch-first-b', name: 'First B', level: 5, race: 'Tiefling', className: 'Warlock', hp: { current: 32, max: 38, temp: 5 }, ac: 12, deathSaves: { succ: 0, fail: 0 }, conditions: [], inspiration: false, diceLog: [] };
+  fc.delayNextPost('party', 150);
+  var pA = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: firstA }] }) });
+  var pB = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: 0, ops: [{ op: 'upsertCharacter', character: firstB }] }) });
+  var res = await Promise.all([pA, pB]);
+  var statuses = [res[0].status, res[1].status].sort().join(',');
+  var doc = fc.store.party;
+  ctx.actual = {
+    statuses: statuses,
+    serverRev: doc ? doc.serverRev : 0,
+    characters: doc ? doc.characters.length : 0,
+  };
+}
+
+// Review 6131907752 fix 1a — a server-generated "drops to 0 HP"
+// entry must survive the browser that caused it. A deals lethal
+// damage from a stale baseline: its flush 409s, A rebases, retries,
+// and the server adds the drop entry to the response. The flushed
+// adopt must pull that entry into the local log, or the next diff
+// emits clearDiceLog and deletes it from the server.
+async function syncFieldDropEntrySurvivesFlushedAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B deals 41 non-lethal damage (44 -> 3). No drop entry: the
+  // Fighter's log stays empty on both sides.
+  syncDmDamage(b, 'Test Fighter', 41);
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 3 ? true : null;
+  }, 8000, 'server party to hold the first damage (Fighter 3 HP)');
+  // A deals 5 from the stale 44 baseline (local 39): A's POST
+  // 409s, A rebases -5 onto the server's 3, retries with
+  // adjustHp -3, and the server takes the Fighter to 0 and adds
+  // the drop entry. On the old code A's flushed adopt dropped the
+  // entry, and the chained flush then sent clearDiceLog and deleted
+  // it from the server (rev 4, log empty).
+  fc.delayNextPost('party', 1500);
+  syncDmDamage(a, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 0 && f.diceLog && f.diceLog.length === 1 ? true : null;
+    }, 10000, 'server party to hold the drop entry (Fighter 0 HP, 1 log entry)');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    serverRolls: ((serverF.diceLog) || []).length,
+    serverRollLabel: (((serverF.diceLog) || [])[0] || {}).label,
+    aHp: (aF.hp || {}).current,
+    aRolls: ((aF.diceLog) || []).length,
+    aRollLabel: (((aF.diceLog) || [])[0] || {}).label,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
+// Review 6134129556 fix 1a — a flush that lands but whose response
+// is lost must NOT double-apply on retry. A deals 7 (44 -> 37); the
+// flush POST lands on the server, then its response is lost (the
+// promise rejects). The retry re-POSTs the SAME write id with the
+// stale baseRev: the server must ring-hit and answer 200 with the
+// current doc. On the old code the retry 409s, the client merges its
+// -7 delta onto the server's 37 and re-sends it — server ends at 30
+// (rev 3, 3 POSTs) instead of 37 (rev 2, 2 POSTs).
+async function syncFieldWriteidLostResponseRetry(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 2 ? true : null;
+    }, 10000, 'the lost flush and its retry to both be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6134129556 fix 1b — a 409 whose document ring contains the
+// pending flush's write id is a flushed adopt, not a conflict. B
+// deals 7 from a current baseline (44 -> 37); the server applies the
+// flush, then answers 409 with the live doc instead of 200. The
+// client's 409 handler must see its own id in the ring and adopt as
+// flushed, with no retry. On the old code the 409 merges the -7
+// delta onto the server's 37 and re-sends it — server ends at 30
+// (rev 3, 2 POSTs) instead of 37 (rev 2, 1 POST).
+async function syncFieldWriteid409RingIsFlushed(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is B's
+  // debounced flush, and it must be the one answered 409.
+  fc.forceConflictNextPost('party');
+  syncDmDamage(b, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(b).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the ring-hit adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6134129556 fix 1c — a genuine loser (a write id that is NOT
+// in the ring, against a doc another writer has moved) still 409s.
+// Two writers POST the same baseRev with different write ids:
+// exactly one 200s, the other 409s, and only the winner's -7 lands.
+// (A guard test: it passes on the old code too — its value is
+// pinning the boundary so the ring cannot over-match and swallow a
+// real conflict. It fails if the server ever answers 200-duplicate
+// for an id it never stamped.)
+async function syncFieldWriteidGenuineLoser409s(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var fighterId = syncCharByName(a, 'Test Fighter').id;
+  var baseRev = fc.store.party.serverRev;
+  var pA = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, writeId: 'w-genuine-a', ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var pB = fc.fetch('/api/party', { method: 'POST', body: JSON.stringify({ baseRev: baseRev, writeId: 'w-genuine-b', ops: [{ op: 'adjustHp', id: fighterId, delta: -7 }] }) });
+  var res = await Promise.all([pA, pB]);
+  var statuses = [res[0].status, res[1].status].sort().join(',');
+  var f = syncServerChars(ctx, 'Test Fighter');
+  ctx.actual = {
+    statuses: statuses,
+    serverRev: fc.store.party.serverRev,
+    serverHp: (f.hp || {}).current,
+  };
+}
+
+// Review 6136246335 fix 1 — a poll that lands in the lost-response
+// retry window must NOT double-apply. A deals 7 (44 -> 37); the
+// flush POST lands on the server, then its response is lost. In
+// combat the poller runs every 4s and has no pending-id gate, so a
+// tick before the 2s retry fetches the doc that already contains
+// the -7. On the old code the poll merges the -7 delta onto the
+// server's 37 (local 30), the retry ring-hits and keeps 30, and the
+// re-diff sends adjustHp -7 again — server ends at 30 (rev 3, 3
+// POSTs) instead of 37 (rev 2, 1 POST). The poller is stopped and
+// the tick is driven by hand so the timing is deterministic.
+async function syncFieldWriteidPollDoubleApply(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so the poller fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick before the 2s retry fires: the versions poll sees
+  // the moved rev and partyFetchIfMoved adopts the landed doc.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the poll adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6136246335 fix 2 — a ring hit can revert another browser's
+// write. A deals 7 (44 -> 37); the flush POST lands on the server,
+// then its response is lost. B deals 5 from the same baseline:
+// B's flush 409s (genuine conflict), rebases onto A's 37 and
+// retries, landing at 32 (rev 3). A's retry then re-POSTs the SAME
+// write id: the server ring-hits and answers 200 with the doc at
+// 32. On the old code the flushed adopt keeps A at 37 and the
+// re-diff sends adjustHp +5 — server ends at 37 (rev 4, 5 POSTs),
+// B's damage gone with no warning. The fix merges against the
+// POST-time snapshot, so A adopts 32 and sends nothing more.
+async function syncFieldWriteidRingHitKeepsOtherWriter(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'A\'s lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // B deals 5 before A's 2s retry fires: B's flush 409s on the
+  // moved rev, rebases and retries onto 32.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 10000, 'B\'s rebased write to land at rev 3');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after A\'s retry ring-hits');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6136620670 fix 1 — a roll made while a rolls POST is in
+// flight must still land. Flush X carries [r1]; r2 is rolled while X
+// is in flight (1s response delay). The 200 drops r1, so r2 is still
+// queued: on the old code the flush id is only cleared when the queue
+// empties, so the retry re-sends r2 under the same id X, the server
+// ring-hits it with 200 and applies nothing, and r2 re-POSTs every
+// 2s until the id falls out of the ring. The fix clears the id
+// unconditionally after a 200, so the retry mints a fresh id and r2
+// lands: the server ends with both rolls at rev 2 after exactly
+// 2 POSTs, and nothing is left pending.
+async function syncFieldWriteidRollsMidflight(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // Wait for the rolls init to settle first: the timing is the whole
+  // point, and a roll made before init completes would queue without
+  // starting a POST, so r2 could land in the same flush as r1 and
+  // the case would pass on the old code too.
+  await waitFor(function () { return a.runInCtx('rollsInitDone') === true; }, 8000, 'rolls init to complete');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.rolls;
+  // Arm the delay BEFORE the first roll: the next rolls POST is the
+  // flush carrying r1, and its application lands 1s later.
+  fc.delayNextPost('rolls', 1000);
+  syncOpenSheet(a, 'Test Fighter');
+  syncRollAbility(a, 'str', 14); // Strength check, 14 + 3 = 17
+  await sleep(200); // r1's POST is in flight; roll r2 mid-flight
+  syncRollAbility(a, 'dex', 12); // Dexterity check, 12 + 2 = 14
+  try {
+    await waitFor(function () {
+      var r = fc.store.rolls;
+      return r && r.entries && r.entries.length === 2 ? true : null;
+    }, 8000, 'server rolls to hold both rolls');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var entries = (fc.store.rolls && fc.store.rolls.entries) || [];
+  ctx.actual = {
+    serverRolls: entries.length,
+    serverTotals: entries.map(function (e) { return e.total; }).join(','),
+    serverRev: fc.store.rolls ? fc.store.rolls.serverRev : null,
+    rollsPosts: fc.posts.rolls - postsBefore,
+    pending: a.runInCtx('rollsPendingAppends.length'),
+  };
+}
+
+// Review 6138270326 fix 1 — an edit made between a lost attempt and
+// its retry must NOT be silently lost. A deals 7 (44 -> 37); the
+// flush lands but its response is lost. A then deals 3 more (local
+// 34): the debounced flush (or the 2s retry) re-POSTs id X. On the
+// old code the retry recomputes the diff (adjustHp -10) and
+// refreshes the snapshot to S2 (34); the server ring-hits X (the -7
+// already landed) and answers duplicate 200 with the doc at 37, and
+// the ring-landed merge against S2 sees no local diff — server ends
+// at 37, A at 37, the -3 gone with "Saved to cloud". The fix freezes
+// the op list and snapshot when the id is minted: the retry re-sends
+// [-7] against S1 (37), the merge keeps the -3, and the chained
+// flush lands it under a fresh id — server ends at 34 (rev 3,
+// 3 POSTs). The poller is stopped so no background tick moves
+// anything under the assertions.
+async function syncFieldWriteidFrozenAttempt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  var postsBefore = fc.posts.party;
+  // Arm the fault BEFORE the damage: the next party POST is the
+  // debounced flush, and it must be the one that loses its response.
+  fc.loseNextPostResponse('party');
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, 'the lost flush to be attempted');
+  } catch (e) { /* fall through to the actuals below */ }
+  // The meanwhile edit: local 34, still inside the lost attempt's
+  // retry window. Its debounced flush is the retry.
+  syncDmDamage(a, 'Test Fighter', 3);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 34 ? true : null;
+    }, 10000, 'server to hold the meanwhile edit at 34');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6138270326 fix 2 — a poll that adopts a newer doc before my
+// own delayed 200 must NOT double-apply the other writer's delta. A
+// deals 7; the POST lands at rev 2 but its response is delayed 4s.
+// B deals 5 and lands at rev 3 (32). A's combat poll fetches rev 3
+// and ring-lands correctly (A goes to 32, id cleared). A's own 200
+// then arrives carrying the rev 2 doc (37). On the old code the id
+// is gone, so it takes the flushed/alreadyMine path: partyAdopted
+// regresses to rev 2, local 32 diffed against 37 gives adjustHp -5,
+// that 409s, rebases and lands — server ends at 27 (rev 4, 5 POSTs),
+// B's damage applied twice. The fix makes the adopt monotonic: a
+// doc older than the adopted rev is ignored (rejected handling
+// aside), so the delayed 200 changes nothing — server stays at 32
+// (rev 3, 3 POSTs). The poller is stopped and the tick is driven by
+// hand so the timing is deterministic.
+async function syncFieldWriteidMonotonicAdopt(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so A's poll fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE the damage: A's POST applies at once but
+  // its response resolves 4s later.
+  fc.delayNextResponse('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's delayed flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B deals 5 while A's response is still in flight: B's flush 409s
+  // on the moved rev, rebases and retries onto 32.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 10000, "B's rebased write to land at rev 3");
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick: A adopts the rev 3 doc before its own delayed
+  // 200 arrives.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the poll adopt');
+  // Wait out the 4s response delay (from A's POST) plus the old
+  // code's chained re-flush, so the actuals settle either way.
+  await sleep(5000);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6140222628 fix 1 — an edit made during an in-flight POST
+// that then rebases must NOT be silently lost. B lands -5 (44 -> 39)
+// first, so A's POST has a stale baseRev and 409s; its response is
+// delayed 4s, and A deals 3 during the flight (local 34). The 409
+// adopt merges local to 29. On the old code the snapshot was
+// refreshed to the post-adopt local state (29), so the frozen [-7]
+// retry landed at 32 and the ring-landed merge against 29 saw no
+// local diff — server 32, A 32, rev 3, 2 POSTs, the -3 gone with
+// "Saved to cloud". The fix rebases the mint snapshot instead (32),
+// so the ring-landed merge keeps the -3 and the chained flush lands
+// it under a fresh id — server ends at 29 (rev 4, 3 POSTs).
+async function syncFieldWriteidRebaseMintSnapshot409(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // B lands -5 first, so A's POST has a stale baseRev and 409s.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 2 ? true : null;
+    }, 10000, "B's write to land at rev 2");
+  } catch (e) { /* fall through to the actuals below */ }
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE A's damage: A's POST is the next party
+  // POST, and its 409 response resolves 4s later.
+  fc.delayNextResponse('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's 409-bound flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // The meanwhile edit: local 34, made while the 409 response is
+  // still in flight. Its debounced flush finds a POST in flight
+  // and waits.
+  syncDmDamage(a, 'Test Fighter', 3);
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 29 ? true : null;
+    }, 12000, 'server to hold the meanwhile edit at 29');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry and chained flush');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6140222628 fix 1, poll path — the same lost update through
+// a poll adopt instead of a genuine 409. A's POST is in flight with
+// its application delayed 4s; B lands -5, A deals 3, and a fight-mode
+// tickNow() adopts B's doc before A's POST applies. On the old code
+// the poll adopt refreshed the snapshot to the post-adopt local
+// state (29), so when A's delayed POST then 409s and the frozen [-7]
+// retry lands at 32, the ring-landed merge saw no local diff —
+// server 32, A 32, rev 3, 3 POSTs. The fix rebases the mint snapshot
+// on the poll adopt (32), so the -3 survives the retry and the
+// chained flush lands it — server ends at 29 (rev 4, 4 POSTs).
+async function syncFieldWriteidRebaseMintSnapshotPoll(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so A's poll fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE A's damage: A's POST is the next party
+  // POST, and its application lands 4s later.
+  fc.delayNextPost('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's delayed flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B lands -5 while A's POST is still in flight: A's POST has not
+  // applied yet, so the server is still at rev 1 and B lands
+  // cleanly at rev 2.
+  syncDmDamage(b, 'Test Fighter', 5);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 2 ? true : null;
+    }, 10000, "B's write to land at rev 2");
+  } catch (e) { /* fall through to the actuals below */ }
+  // The meanwhile edit: local 34.
+  syncDmDamage(a, 'Test Fighter', 3);
+  // One poll tick: A adopts B's rev 2 doc before A's own POST
+  // applies.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  try {
+    await waitFor(function () {
+      var f = syncServerChars(ctx, 'Test Fighter');
+      return f && f.hp && f.hp.current === 29 ? true : null;
+    }, 12000, 'server to hold the meanwhile edit at 29');
+  } catch (e) { /* fall through to the actuals below */ }
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 5000, 'status to show saved after the retry and chained flush');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6141964384 fix 1 — the rebased snapshot kept the mint-time
+// ruleset, so a ring-landed adopt could revert another browser's
+// ruleset change. A deals 7 (POST application delayed 4s), B sets
+// 5e2024 (rev 2), A's fight-mode tickNow() takes a plain merge, so
+// local becomes 5e2024 while the snapshot stays 5e2014 on the old
+// code. A's POST 409s and its retry lands rev 3 (response delayed
+// 8s), B sets 5e2014 (rev 4), A's tickNow() ring-lands rev 4. On
+// the old code the ring-landed adopt reads local 5e2024 != snapshot
+// 5e2014 as "this session changed the ruleset", keeps local, and
+// diffParty emits setRuleset — server ends 5e2024, rev 5. With the
+// fix the plain-merge adopt rebases the snapshot's ruleset to
+// 5e2024, so local == snapshot and B's 5e2014 stands — server ends
+// 5e2014, rev 4. HP is 37 in both.
+async function syncFieldWriteidRebaseMintSnapshotRuleset(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // Fight mode, so A's poll fetches the party on a tick.
+  a.runInCtx('setFightMode(true)');
+  var postsBefore = fc.posts.party;
+  // Arm the delay BEFORE A's damage: A's POST is the next party
+  // POST, and its application lands 4s later.
+  fc.delayNextPost('party', 4000);
+  syncDmDamage(a, 'Test Fighter', 7);
+  try {
+    await waitFor(function () {
+      return fc.posts.party >= postsBefore + 1 ? true : null;
+    }, 10000, "A's delayed flush to be attempted");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B sets 5e2024 while A's POST is still in flight: B lands
+  // cleanly at rev 2 (the 800ms save debounce, then the POST).
+  syncSetRuleset(b, '5e2024');
+  try {
+    await waitFor(function () {
+      var p = fc.store.party;
+      return p && p.serverRev >= 2 && p.ruleset === '5e2024' ? true : null;
+    }, 10000, "B's ruleset change to land at rev 2");
+  } catch (e) { /* fall through to the actuals below */ }
+  // One poll tick: A adopts B's rev 2 doc (plain merge) before A's
+  // own POST applies — local becomes 5e2024.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  // Arm the response delay for A's retry: the next party POST is
+  // the retry, and its response resolves 8s after it lands — so
+  // the ring-landing tick below happens while the flush id is
+  // still alive.
+  fc.delayNextResponse('party', 8000);
+  try {
+    await waitFor(function () {
+      return fc.store.party && fc.store.party.serverRev >= 3 ? true : null;
+    }, 12000, "A's retry to land at rev 3");
+  } catch (e) { /* fall through to the actuals below */ }
+  // B sets 5e2014 back: B's POST 409s against rev 3, rebases and
+  // retries, landing rev 4.
+  syncSetRuleset(b, '5e2014');
+  try {
+    await waitFor(function () {
+      var p = fc.store.party;
+      return p && p.serverRev >= 4 && p.ruleset === '5e2014' ? true : null;
+    }, 12000, "B's ruleset change to land at rev 4");
+  } catch (e) { /* fall through to the actuals below */ }
+  // The ring-landing tick: A adopts rev 4 while its retry's
+  // response is still delayed.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () {
+    return syncStatus(a).indexOf('Saved to cloud') !== -1 ? true : null;
+  }, 8000, 'status to show saved after the ring-landed adopt');
+  await sleep(500);
+  var serverF = syncServerChars(ctx, 'Test Fighter') || {};
+  var aF = syncCharByName(a, 'Test Fighter') || {};
+  var bF = syncCharByName(b, 'Test Fighter') || {};
+  ctx.actual = {
+    serverHp: (serverF.hp || {}).current,
+    aHp: (aF.hp || {}).current,
+    bHp: (bF.hp || {}).current,
+    serverRuleset: fc.store.party ? fc.store.party.ruleset : null,
+    aRuleset: a.T.state.ruleset,
+    bRuleset: b.T.state.ruleset,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    partyPosts: fc.posts.party - postsBefore,
+  };
+}
+
+// Review 6131907752 minor (c) — newCharacter() keys must be a subset
+// of the PARTY_UPDATE_FIELDS whitelist plus id and diceLog, so a
+// field the sheet carries but the sync whitelist omits cannot
+// silently never sync.
+async function syncWhitelistNewcharacter(ctx) {
+  var s = syncSheet(ctx, 'whitelist');
+  // The sheet's store inits fetch the (empty) fake cloud and, on
+  // completion, call startSyncPoller — so the poller must be stopped
+  // AFTER init settles, not synchronously after createSheet: an
+  // immediate stop is re-armed by the init .then() and the 15s poll
+  // timer then keeps the runner's process alive forever (vm timers
+  // do not show up in the host's active-handles list, which made
+  // this look like a hang with no handles at all).
+  await sleep(500);
+  s.runInCtx('window.DND_SYNC.stopPoller()');
+  var extra = s.runInCtx("(function () { var allowed = PARTY_UPDATE_FIELDS.concat(['id', 'diceLog']); return Object.keys(newCharacter('Whitelist Probe')).filter(function (k) { return allowed.indexOf(k) === -1; }); })()");
+  ctx.actual = { extraKeys: extra.join(','), extraCount: extra.length };
+}
+
 var SYNC_SCENARIOS = {
   'sync-r1': syncR1,
   'sync-r2': syncR2,
@@ -2370,6 +3197,25 @@ var SYNC_SCENARIOS = {
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
   'sync-last-roll-adopt': syncLastRollAdopt,
+  'sync-field-dm-damage-vs-roll': syncFieldDmDamageVsRoll,
+  'sync-field-concurrent-adjusthp': syncFieldConcurrentAdjustHp,
+  'sync-field-appendroll-dedupe': syncFieldAppendRollDedupe,
+  'sync-field-updatecharacter-clash': syncFieldUpdateCharacterClash,
+  'sync-field-ifmatch-cas': syncFieldIfmatchCas,
+  'sync-field-first-write-race': syncFieldFirstWriteRace,
+  'sync-field-drop-entry-survives-flushed-adopt': syncFieldDropEntrySurvivesFlushedAdopt,
+  'sync-field-writeid-lost-response-retry': syncFieldWriteidLostResponseRetry,
+  'sync-field-writeid-409-ring-is-flushed': syncFieldWriteid409RingIsFlushed,
+  'sync-field-writeid-genuine-loser-409s': syncFieldWriteidGenuineLoser409s,
+  'sync-field-writeid-poll-double-apply': syncFieldWriteidPollDoubleApply,
+  'sync-field-writeid-ring-hit-keeps-other-writer': syncFieldWriteidRingHitKeepsOtherWriter,
+  'sync-field-writeid-rolls-midflight': syncFieldWriteidRollsMidflight,
+  'sync-field-writeid-frozen-attempt': syncFieldWriteidFrozenAttempt,
+  'sync-field-writeid-monotonic-adopt': syncFieldWriteidMonotonicAdopt,
+  'sync-field-writeid-rebase-mint-snapshot-409': syncFieldWriteidRebaseMintSnapshot409,
+  'sync-field-writeid-rebase-mint-snapshot-poll': syncFieldWriteidRebaseMintSnapshotPoll,
+  'sync-field-writeid-rebase-mint-snapshot-ruleset': syncFieldWriteidRebaseMintSnapshotRuleset,
+  'sync-whitelist-newcharacter': syncWhitelistNewcharacter,
 };
 
 async function runSyncCase(code, c) {
@@ -2764,10 +3610,12 @@ async function main() {
     process.exit(2);
   }
   console.log('Sheet source: ' + code.source);
-  console.log('Cases: ' + CASES.length + '\n');
+  var runCases = onlyFilter ? CASES.filter(function (c) { return c.id.indexOf(onlyFilter) !== -1; }) : CASES;
+  if (onlyFilter) console.log('Only: cases whose id contains "' + onlyFilter + '" (' + runCases.length + ' of ' + CASES.length + ')');
+  console.log('Cases: ' + runCases.length + '\n');
 
   var results = [];
-  for (var i = 0; i < CASES.length; i++) results.push(await runCase(code, CASES[i]));
+  for (var i = 0; i < runCases.length; i++) results.push(await runCase(code, runCases[i]));
 
   var groups = {};
   results.forEach(function (r) { (groups[r.group] = groups[r.group] || []).push(r); });
@@ -2801,6 +3649,7 @@ async function main() {
   report.push('Sheet source: ' + code.source);
   report.push('Run at: ' + new Date().toISOString());
   report.push('Cases: ' + total + ' — ' + pass + ' passed, ' + fail + ' failed, ' + gap + ' gaps, ' + err + ' errors, ' + suiteErr + ' suite-errors.');
+  if (onlyFilter) report.push('Filtered run: only cases whose id contains "' + onlyFilter + '" (' + total + ' of ' + CASES.length + ' cases in the suite).');
   report.push('');
   report.push('How it works: each case builds a fixture through the sheet\'s own character factory, performs the action through the sheet\'s own UI buttons/inputs with seeded dice, and reads the result from the sheet\'s own dice log, toast, character state and rendered text. Expected values are hand-written in cases.js and cross-checked against rules.js, an independent re-implementation of the SRD 5.1 rules. A case passes only if the UI shows the expected roll and result.');
   report.push('');

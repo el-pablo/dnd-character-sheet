@@ -77,7 +77,7 @@ async function postJson(path, body) {
 
   // 5. Bad action: anything that is not upload/delete is rejected.
   const badAction = await postJson('/api/map-image', { action: 'explode' });
-  check('unknown action rejected', badAction.status === 400 && badAction.json && badAction.error,
+  check('unknown action rejected', badAction.status === 400 && badAction.json && badAction.json.error,
     'got ' + badAction.status + ' ' + JSON.stringify(badAction.json));
 
   console.log(failures.length ? ('\n' + failures.length + ' FAILURES') : '\nALL MAP-IMAGE API CHECKS PASSED');

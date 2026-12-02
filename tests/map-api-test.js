@@ -1,18 +1,25 @@
 /* API-level tests for /api/map (staging only, never production).
-   These are the server-side halves of the 28 Nov 2026 map bug fixes:
+   Rewritten 30 Nov 2026 to the ops protocol (SYNC_PROTOCOL.md §2):
+   whole-document POSTs now fail closed with 409 stale_client, so
+   every check goes through { baseRev, ops: [...] } instead. These
+   are the server-side halves of the 28 Nov 2026 map bug fixes:
    - oversized POSTs must answer 413, never 500 (fix #7);
-   - the reserved templates / pings / fog slots must be strictly
-     validated, never store arbitrary JSON (fix #8);
    - movedBy must survive a round-trip (fix #9);
    - a token's whole footprint must be clamped onto the map's real
      bounds (fix #5);
    - deletedTokens must survive a round-trip (fix #4);
-   - ruler must never be published, and unknown fields must be
-     dropped.
-   The test POSTs one valid map state to live staging (approved by
-   Paul 28 Nov 2026 for this re-test), verifies it by GET, then
-   restores the map exactly as it found it, so staging is left as it
-   was. Target is staging only:
+   - ruler must never be published, and a whole-document POST must
+     fail closed as stale_client.
+   The reserved-slot sanitisation (templates / pings / fog, fix #8)
+   and unknown-field dropping can no longer be exercised through the
+   API — no op writes those slots — so they moved to the mocked unit
+   test tests/map-sanitize-test.js, which seeds a dirty stored doc
+   and asserts the GET sanitises it.
+   The test adds one token to the live staging map, verifies it, then
+   removes it and clears the tombstone, so staging is left as it was
+   (the serverRev moves — one bump per accepted write batch — but the
+   tokens, name, grid and image are restored exactly).
+   Target is staging only:
    https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/
    Exits non-zero on any failure. */
 'use strict';
@@ -44,12 +51,25 @@ async function getJson(path) {
   try { json = await res.json(); } catch (e) { /* non-JSON */ }
   return { status: res.status, json: json };
 }
+function tokenKey(t) { return (t.id || '') + '@' + t.x + ',' + t.y + ':' + (t.name || ''); }
 
 (async function main() {
   // 0. Read the current staging map first, so it can be restored.
   const before = await getJson('/api/map');
   check('GET /api/map is 200', before.status === 200, 'got ' + before.status);
   const original = before.json || null;
+  if (!original) { console.log('\nNO ORIGINAL MAP TO RESTORE — aborting'); process.exit(1); }
+  let rev = original.serverRev || 0;
+
+  // Defensive pre-clean: a previous interrupted run may have left
+  // the test token behind. Remove it (and its tombstone) first.
+  if ((original.tokens || []).some(function (t) { return t.id === 'tok-api-1'; })) {
+    const clean1 = await postJson('/api/map', { baseRev: rev, ops: [{ op: 'deleteToken', tokenId: 'tok-api-1' }] });
+    if (clean1.status === 200) rev = clean1.json.serverRev;
+    const clean2 = await postJson('/api/map', { baseRev: rev, ops: [{ op: 'clearDeletedTokens' }] });
+    if (clean2.status === 200) rev = clean2.json.serverRev;
+    console.log('pre-cleaned a leftover test token, rev now ' + rev);
+  }
 
   // 1. Invalid JSON is 400, never 500.
   const badJson = await postRaw('/api/map', '{not json');
@@ -58,101 +78,100 @@ async function getJson(path) {
 
   // 2. Oversized POST (>256 KB) is 413 body_too_large, never 500.
   const big = await postJson('/api/map', {
-    version: 1, rev: 1, name: 'x'.repeat(300 * 1024),
-    map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
-    tokens: [], ruler: null,
+    baseRev: rev, ops: [{ op: 'setName', name: 'x'.repeat(300 * 1024) }],
   });
   check('oversized POST rejected as 413 body_too_large', big.status === 413 && big.json && big.json.error === 'body_too_large',
     'got ' + big.status + ' ' + JSON.stringify(big.json));
 
-  // 3. A map with garbage in the reserved slots, an out-of-bounds
-  // token, a movedBy, deletedTokens and a ruler: accepted, then the
-  // GET must show every sanitisation applied.
-  const testMap = {
+  // 3. A whole-document POST fails closed with 409 stale_client.
+  const wholeDoc = await postJson('/api/map', {
     version: 1, rev: 42, name: 'API test map',
-    map: {
-      image: { url: 'https://example.com/maps/tavern.jpg', blobKey: null, width: 1200, height: 900, bytes: 0, format: 'jpg' },
-      grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true }
-    },
-    tokens: [{
+    map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
+    tokens: [], ruler: null,
+  });
+  check('whole-document POST rejected as 409 stale_client',
+    wholeDoc.status === 409 && wholeDoc.json && wholeDoc.json.error === 'stale_client',
+    'got ' + wholeDoc.status + ' ' + JSON.stringify(wholeDoc.json));
+
+  // 4. addToken via ops: an out-of-bounds size-4 token is clamped to
+  // the map's real bounds, and movedBy survives the round-trip.
+  // Bounds from the live image/grid (currently 1200x900 at 40px, so
+  // a size-4 token at (100,100) clamps to (26,18)).
+  const img = (original.map && original.map.image) || {};
+  const grid = (original.map && original.map.grid) || {};
+  const sizePx = Math.max(5, Math.min(400, +grid.sizePx || 40));
+  const cols = img.width ? Math.max(1, Math.floor(img.width / sizePx)) : 201;
+  const rows = img.height ? Math.max(1, Math.floor(img.height / sizePx)) : 201;
+  const expX = Math.max(0, Math.min(cols - 4, 100));
+  const expY = Math.max(0, Math.min(rows - 4, 100));
+  const add = await postJson('/api/map', {
+    baseRev: rev,
+    ops: [{ op: 'addToken', token: {
       id: 'tok-api-1', kind: 'character', charId: 'char-api-1', foeId: null,
       name: 'Api Fighter', x: 100, y: 100, size: 4, color: '#2e7d32', initials: 'AF',
       ownerVisitorId: 'v-api-test',
       movedBy: { visitorId: 'v-api-test', at: '2026-11-28T20:00:00.000Z' },
       hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true
-    }],
-    deletedTokens: ['char-deleted-1'],
-    ruler: { from: { x: 0, y: 0 }, to: { x: 5, y: 5 } },
-    dm: { visitorId: null, claimedAt: null },
-    fog: { enabled: false, revealed: [
-      { id: 'f1', shape: 'rect', points: [[0, 0], [5, 5]] },
-      { id: 'bad-shape', shape: 'circle', points: [[0, 0], [1, 1]] },
-      { id: 'bad-points', shape: 'polygon', points: [[0, 0], [1, 1]] },
-      { shape: 'rect', points: [[0, 0], [1, 1]] },
-      'not-an-object'
-    ] },
-    combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false },
-    templates: [
-      { id: 't1', kind: 'circle', origin: { x: 5, y: 5 }, size: 10, rotation: 0, color: '#f00', by: 'v-api-test' },
-      { id: 'bad-kind', kind: 'triangle', origin: { x: 1, y: 1 }, size: 5 },
-      { id: 'bad-origin', kind: 'circle', origin: { x: 'nope', y: 1 }, size: 5 },
-      { id: 'bad-size', kind: 'circle', origin: { x: 1, y: 1 }, size: 999 },
-      { kind: 'circle', origin: { x: 1, y: 1 }, size: 5 },
-      'not-an-object'
-    ],
-    pings: [
-      { id: 'p1', x: 3, y: 4, by: 'v-api-test', at: '2026-11-28T20:00:00.000Z', expiresAt: '2026-11-28T20:01:00.000Z' },
-      { id: 'bad-ping', x: 'nope', y: 1 },
-      { x: 1, y: 1 }
-    ],
-    evil: 'must-be-dropped'
-  };
-  const put = await postJson('/api/map', testMap);
-  check('valid test map POST is 200 ok', put.status === 200 && put.json && put.json.ok === true,
-    'got ' + put.status + ' ' + JSON.stringify(put.json));
+    } }],
+  });
+  check('addToken via ops is 200 ok', add.status === 200 && add.json && add.json.ok === true,
+    'got ' + add.status + ' ' + JSON.stringify(add.json));
+  if (add.status === 200) rev = add.json.serverRev;
+  check('addToken applied list holds the op',
+    add.json && Array.isArray(add.json.applied) && add.json.applied.indexOf('addToken') !== -1,
+    'got ' + JSON.stringify(add.json && add.json.applied));
 
   const after = await getJson('/api/map');
-  check('GET after POST is 200', after.status === 200, 'got ' + after.status);
+  check('GET after addToken is 200', after.status === 200, 'got ' + after.status);
   const m = after.json || {};
-  const tok = (m.tokens || [])[0] || {};
-  check('size-4 token at (100,100) clamped to the map bounds (26,18)',
-    tok.x === 26 && tok.y === 18, 'got ' + tok.x + ',' + tok.y);
+  const tok = (m.tokens || []).find(function (t) { return t.id === 'tok-api-1'; }) || {};
+  check('size-4 token at (100,100) clamped to the map bounds (' + expX + ',' + expY + ')',
+    tok.x === expX && tok.y === expY, 'got ' + tok.x + ',' + tok.y);
   check('movedBy survives the round-trip',
     tok.movedBy && tok.movedBy.visitorId === 'v-api-test' && tok.movedBy.at === '2026-11-28T20:00:00.000Z',
     'got ' + JSON.stringify(tok.movedBy));
-  check('deletedTokens survives the round-trip',
-    Array.isArray(m.deletedTokens) && m.deletedTokens.length === 1 && m.deletedTokens[0] === 'char-deleted-1',
-    'got ' + JSON.stringify(m.deletedTokens));
   check('ruler is never published (null in shared state)', m.ruler === null, 'got ' + JSON.stringify(m.ruler));
-  check('unknown top-level fields are dropped', !('evil' in m), 'evil field survived');
-  check('templates: only the well-formed circle survives',
-    Array.isArray(m.templates) && m.templates.length === 1 && m.templates[0].id === 't1' && m.templates[0].kind === 'circle',
-    'got ' + JSON.stringify(m.templates));
-  check('pings: only the well-formed ping survives',
-    Array.isArray(m.pings) && m.pings.length === 1 && m.pings[0].id === 'p1' && m.pings[0].x === 3 && m.pings[0].y === 4,
-    'got ' + JSON.stringify(m.pings));
-  check('fog.revealed: only the well-formed rect survives',
-    m.fog && Array.isArray(m.fog.revealed) && m.fog.revealed.length === 1 && m.fog.revealed[0].id === 'f1' && m.fog.revealed[0].shape === 'rect',
-    'got ' + JSON.stringify(m.fog && m.fog.revealed));
 
-  // 4. Restore the map exactly as it was found.
-  if (original) {
-    const restore = await postJson('/api/map', {
-      version: original.version || 1, rev: original.rev || 0, name: original.name || '',
-      map: original.map || { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } },
-      tokens: original.tokens || [], deletedTokens: original.deletedTokens || [], ruler: null,
-      dm: original.dm || { visitorId: null, claimedAt: null },
-      fog: original.fog || { enabled: false, revealed: [] },
-      combat: original.combat || { linked: false, encounterId: null, turnTokenId: null, showHpBars: false },
-      templates: original.templates || [], pings: original.pings || []
-    });
-    check('staging map restored to its pre-test state', restore.status === 200 && restore.json && restore.json.ok === true,
-      'got ' + restore.status + ' ' + JSON.stringify(restore.json));
-    const verify = await getJson('/api/map');
-    check('restored map reads back with the original rev',
-      verify.status === 200 && verify.json && verify.json.rev === (original.rev || 0),
-      'got rev ' + (verify.json && verify.json.rev) + ', expected ' + (original.rev || 0));
-  }
+  // 5. deleteToken via ops: the token goes, its charId is tombstoned.
+  const del = await postJson('/api/map', {
+    baseRev: rev, ops: [{ op: 'deleteToken', tokenId: 'tok-api-1' }],
+  });
+  check('deleteToken via ops is 200 ok', del.status === 200 && del.json && del.json.ok === true,
+    'got ' + del.status + ' ' + JSON.stringify(del.json));
+  if (del.status === 200) rev = del.json.serverRev;
+  const afterDel = await getJson('/api/map');
+  const m2 = afterDel.json || {};
+  check('token is gone after deleteToken',
+    !(m2.tokens || []).some(function (t) { return t.id === 'tok-api-1'; }),
+    'got ' + JSON.stringify((m2.tokens || []).map(function (t) { return t.id; })));
+  check('deletedTokens holds the token\'s charId',
+    Array.isArray(m2.deletedTokens) && m2.deletedTokens.indexOf('char-api-1') !== -1,
+    'got ' + JSON.stringify(m2.deletedTokens));
+
+  // 6. Restore: clear the tombstone, then verify the map is exactly
+  // as it was found (tokens, deletedTokens, name, grid, image). The
+  // serverRev has moved — one bump per accepted write batch — so the
+  // restore asserts content, not the rev.
+  const clear = await postJson('/api/map', {
+    baseRev: rev, ops: [{ op: 'clearDeletedTokens' }],
+  });
+  check('clearDeletedTokens via ops is 200 ok', clear.status === 200 && clear.json && clear.json.ok === true,
+    'got ' + clear.status + ' ' + JSON.stringify(clear.json));
+  const verify = await getJson('/api/map');
+  const mv = verify.json || {};
+  const origKeys = (original.tokens || []).map(tokenKey).sort().join('|');
+  const nowKeys = (mv.tokens || []).map(tokenKey).sort().join('|');
+  check('staging map restored: same tokens in the same squares',
+    verify.status === 200 && origKeys === nowKeys,
+    'got ' + nowKeys + ', expected ' + origKeys);
+  check('staging map restored: deletedTokens back to the original',
+    JSON.stringify(mv.deletedTokens || []) === JSON.stringify(original.deletedTokens || []),
+    'got ' + JSON.stringify(mv.deletedTokens));
+  check('staging map restored: name, grid and image unchanged',
+    mv.name === original.name &&
+    JSON.stringify(mv.map && mv.map.grid) === JSON.stringify(original.map && original.map.grid) &&
+    JSON.stringify(mv.map && mv.map.image) === JSON.stringify(original.map && original.map.image),
+    'got name ' + JSON.stringify(mv.name) + ' grid ' + JSON.stringify(mv.map && mv.map.grid));
 
   console.log(failures.length ? ('\n' + failures.length + ' FAILURES') : '\nALL MAP API CHECKS PASSED');
   process.exit(failures.length ? 1 : 0);
