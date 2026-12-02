@@ -166,7 +166,16 @@ function logRoll(c,label,total,detail,kind){
      Last roll pill uses to tell a this-session roll from an old one. */
   sessionRollCounter++;
   var entryUid = 'l-' + Date.now().toString(36) + '-' + sessionRollCounter;
-  c.diceLog.unshift({uid: entryUid, t:new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}),label:label,total:total,detail:detail,kind:kind||""});
+  var entry = {uid: entryUid, t:new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}),label:label,total:total,detail:detail,kind:kind||""};
+  c.diceLog.unshift(entry);
+  /* The entry is the dice-log write for this roll: record the
+     appendRoll intent at the moment the roll is made (roadmap
+     item 2), so the flush sends it instead of inferring it from a
+     log diff. Every roll path goes through here (rollCheck,
+     rollDamage, castSpell, rollDeath, short/long rest, dmPartyHp
+     and hpChange drops, rollInitiative) — and no other path calls
+     this function, so the record is action-only. */
+  if (typeof recordPartyIntent === 'function') recordPartyIntent({ op: 'appendRoll', id: c.id, entry: entry });
   sessionRollIds['uid:' + entryUid] = true;
   if(c.diceLog.length>60)c.diceLog.length=60;
   showToast(label,total,detail,kind);

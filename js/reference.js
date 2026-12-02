@@ -47,6 +47,20 @@
     return c;
   }
 
+  /* Record exactly the fields a Reference action changed (roadmap
+     item 2). Reference handlers do not re-render, so the three
+     recomputes that renderSheet() normally runs are applied here
+     first — cheap and idempotent — so a derived change (auto
+     attacks from a race ASI, auto AC from armour, inventory
+     weights) is captured with the action that caused it. */
+  function recordRefChange(c, before) {
+    if (!before) return;
+    try { if (typeof fixInventoryWeights === 'function') fixInventoryWeights(c); } catch (e) {}
+    try { if (typeof recalcAutoAttacks === 'function') recalcAutoAttacks(c); } catch (e) {}
+    try { if (typeof recomputeAutoAC === 'function') recomputeAutoAC(c); } catch (e) {}
+    if (typeof recordCharacterFieldChanges === 'function') recordCharacterFieldChanges(c.id, before, c, false);
+  }
+
   // Append one line to the character's Features & traits, without duplicates.
   function addFeatureLine(c, line) {
     var lines = (c.features || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
@@ -305,7 +319,9 @@
       b.addEventListener('click', function () {
         var c = activeChar();
         if (!c) { showToast('No character open', '—', 'Open a character sheet first, then add the spell to it', ''); return; }
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         c.spells.push({ id: 'sp' + Date.now().toString(36), name: b.getAttribute('data-spellname'), level: +b.getAttribute('data-spelllevel'), prepared: false, notes: '' });
+        recordRefChange(c, before);
         save(); showToast('Spell added', b.getAttribute('data-spellname'), 'Added to ' + c.name + "'s spell list", '');
       });
     });
@@ -318,6 +334,7 @@
         if (!c) return;
         var cls = D.CLASSES.filter(function (x) { return x.name === b.getAttribute('data-setclass'); })[0];
         if (!cls) return;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         c.className = cls.name;
         c.hitDice.die = cls.hitDie;
         var map = saveMap();
@@ -327,6 +344,7 @@
         // Replace the previous class line, don't append: switching
         // Barbarian -> Fighter must not leave Berserker in Features.
         setAutoFeatureLine(c, 'classLine', 'Subclass (' + cls.name + '): ' + subs);
+        recordRefChange(c, before);
         save();
         showToast('Class set: ' + cls.name, '', 'Hit die d' + cls.hitDie + ', saves: ' + cls.saves.join(', ') + ' — set on ' + c.name, '');
       });
@@ -335,6 +353,7 @@
       b.addEventListener('click', function () {
         var c = requireChar('the race');
         if (!c) return;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         var name = b.getAttribute('data-setrace');
         var rc = (ruleset() === '5e2024'
           ? D.SPECIES_2024.filter(function (x) { return x.name === name; })[0]
@@ -357,6 +376,7 @@
           if (rc.name === 'Half-Elf') detail += ' (pick your other two +1s on the sheet)';
           if (rc.subraces && rc.subraces.length) detail += ' — base race ASI only, subrace not chosen';
         }
+        recordRefChange(c, before);
         save();
         showToast('Race set: ' + rc.name, '', detail, '');
       });
@@ -368,7 +388,9 @@
         var name = b.getAttribute('data-addfeat');
         var hbF = hbByName('feats', name);
         var line = 'Feat: ' + name + (hbF && hbF.description ? ' — ' + hbF.description : '');
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         if (!addFeatureLine(c, line)) { showToast('Feat already added: ' + name, '', name + ' is already on ' + c.name + "'s sheet", ''); return; }
+        recordRefChange(c, before);
         save();
         showToast('Feat added: ' + name, '', 'Added to ' + c.name + "'s features", '');
       });
@@ -379,7 +401,9 @@
         if (!c) return;
         var g = hbByName('gear', b.getAttribute('data-addgear'));
         if (!g) return;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         c.inventory.push({ id: uid(), name: g.name, qty: 1, weight: (g.weight == null ? 0 : +g.weight) });
+        recordRefChange(c, before);
         save();
         showToast('Gear added: ' + g.name, '', 'Added to ' + c.name + "'s inventory", '');
       });
@@ -403,6 +427,7 @@
         if (!c) return;
         var w = D.WEAPONS.filter(function (x) { return x.name === b.getAttribute('data-addweapon'); })[0] || hbByName('weapons', b.getAttribute('data-addweapon'));
         if (!w) return;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         // Attack bonus = proficiency (by level) + the weapon's ability
         // modifier (Str melee, Dex ranged, higher of the two for finesse).
         // autoBonus means the sheet recomputes it when level/abilities
@@ -429,6 +454,7 @@
           c.attacks.push({ id: uid(), name: w.name, bonus: atkBonus, ability: atkAbility, autoBonus: true, damage: dmgStr, damageType: w.type, notes: '' });
         }
         if (!c.inventory.some(function (i) { return i.name === w.name; })) c.inventory.push({ id: uid(), name: w.name, qty: 1, weight: (w.weight !== undefined ? w.weight : 0) });
+        recordRefChange(c, before);
         save();
         showToast('Weapon added: ' + w.name, '', dmgStr + ' ' + w.type + ', attack ' + (atkBonus >= 0 ? '+' : '') + atkBonus + ' — added to ' + c.name + "'s attacks and inventory", '');
       });
@@ -439,6 +465,7 @@
         if (!c) return;
         var a = D.ARMOUR.filter(function (x) { return x.name === b.getAttribute('data-addarmour'); })[0] || hbByName('armour', b.getAttribute('data-addarmour'));
         if (!a) return;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         if (!c.inventory.some(function (i) { return i.name === a.name; })) c.inventory.push({ id: uid(), name: a.name, qty: 1, weight: (a.weight !== undefined ? a.weight : 0) });
         /* AC from the armour (Light: base + full Dex; Medium: base +
            Dex capped at +2; Heavy: flat; Shield: +2 on top). The AC is
@@ -449,6 +476,7 @@
         else if (/^\d+$/.test(a.ac)) { c.ac = parseInt(a.ac, 10); detail = 'AC set to ' + a.ac + ' on ' + c.name; }
         else if (a.ac === '+2') { c.ac = (+c.ac || 10) + 2; detail = 'AC increased by 2 to ' + c.ac + ' on ' + c.name; }
         else { detail = 'AC is "' + a.ac + '" — set your AC manually on ' + c.name; }
+        recordRefChange(c, before);
         save();
         showToast('Armour added: ' + a.name, '', detail, '');
       });
@@ -460,7 +488,9 @@
         var name = b.getAttribute('data-applycond');
         var i = c.conditions.indexOf(name);
         var applied;
+        var before=(typeof syncClone==='function')?syncClone(c):null;
         if (i >= 0) { c.conditions.splice(i, 1); applied = false; } else { c.conditions.push(name); applied = true; }
+        recordRefChange(c, before);
         save();
         renderReference();
         showToast(applied ? 'Condition applied: ' + name : 'Condition removed: ' + name, '', applied ? name + ' added to ' + c.name : name + ' removed from ' + c.name, '');
@@ -586,6 +616,8 @@
       pick.value = ruleset();
       pick.addEventListener('change', function () {
         state.ruleset = pick.value;
+        /* Intent: the ruleset change is an explicit setRuleset. */
+        if (typeof recordPartyIntent === 'function') recordPartyIntent({ op: 'setRuleset', ruleset: pick.value });
         save();
         updateDatalists();
         if (document.getElementById('viewRef').style.display !== 'none') renderReference();

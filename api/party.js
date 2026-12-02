@@ -322,7 +322,7 @@ module.exports = async (req, res) => {
         return ops.conflictDoc(res, result.doc, 'conflict');
       }
       if (result.status === 'bad') {
-        return res.status(400).json({ error: result.error, detail: result.detail });
+        return res.status(400).json({ error: result.error, detail: result.detail, failedOpIndex: result.failedOpIndex });
       }
       var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {
@@ -340,3 +340,7 @@ module.exports = async (req, res) => {
 /* Exposed for the whitelist test (tests/party-api-test.js): the
    updateCharacter whitelist must agree with js/sync-diff.js's copy. */
 module.exports.PARTY_UPDATE_FIELDS = PARTY_UPDATE_FIELDS;
+/* Exposed for the test harness (tests/independent/harness.js): the
+   fake cloud applies ops with the real server code, so the fuzz
+   tests what ships (review 6149655849 item 2). */
+module.exports.applyOp = applyOp;

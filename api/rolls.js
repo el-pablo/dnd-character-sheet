@@ -172,7 +172,7 @@ module.exports = async (req, res) => {
         return ops.conflictDoc(res, result.doc, 'conflict');
       }
       if (result.status === 'bad') {
-        return res.status(400).json({ error: result.error, detail: result.detail });
+        return res.status(400).json({ error: result.error, detail: result.detail, failedOpIndex: result.failedOpIndex });
       }
       var doc = result.doc;
       return res.status(200).json(Object.assign({}, doc, {
@@ -185,3 +185,9 @@ module.exports = async (req, res) => {
     return lib.sendError(res, e, info);
   }
 };
+
+/* Exported for the test harness fake cloud (review 6153947611 minor 2):
+   the fake cloud calls the real applyOp instead of a hand-written
+   mirror, like party/combat/map. Requiring the route only defines
+   functions — no Blob call happens at load time. */
+module.exports.applyOp = applyOp;
