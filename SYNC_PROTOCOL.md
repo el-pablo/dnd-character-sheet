@@ -303,7 +303,10 @@ exact beforeunload window and was accepted rather than risking a
 double-apply by re-sending), and the drained ops leave the
 unconfirmed set too (`resolve*` in the beacon drain) — an op from
 an earlier lost batch drained by a beacon would otherwise sit in
-the set forever.
+the set forever. A beacon batch that contains an op that slipped
+past record-time validation still loses the whole batch, because a
+beacon can't read `failedOpIndex` (there is no response to inspect
+on unload) — the 400 drop-and-reflush only runs on a live POST.
 A poll (`partyFetchIfMoved` / `combatFetchIfMoved` /
 `mapFetchIfMoved`) is skipped while that store has a flush in
 flight, so the versions check cannot fire in the gap between our

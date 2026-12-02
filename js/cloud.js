@@ -650,6 +650,24 @@
           if (typeof partyIntents !== 'undefined') {
             partyIntents = partyIntents.filter(function (op) { return op !== badPartyOp; });
           }
+          /* A refused upsert leaves a local-only character: the server
+             never had it, so it looks saved but its later edits are
+             silently rejected (not-found). Remove it locally the way
+             adoptPartyDoc already handles rejected upserts — but only
+             when the id is not in the adopted doc, so a replace of an
+             existing character is never removed. (Fifth review,
+             6141811208.) */
+          if (badPartyOp.op === 'upsertCharacter' && badPartyOp.character && badPartyOp.character.id) {
+            var refusedPartyId = badPartyOp.character.id;
+            var adoptedHasPartyId = false;
+            if (partyAdopted && Array.isArray(partyAdopted.characters)) {
+              partyAdopted.characters.forEach(function (c) { if (c && c.id === refusedPartyId) adoptedHasPartyId = true; });
+            }
+            if (!adoptedHasPartyId) {
+              state.characters = state.characters.filter(function (c) { return c.id !== refusedPartyId; });
+              if (state.activeId && !activeChar()) state.activeId = null;
+            }
+          }
           try { console.warn('[sync] dropped rejected party op ' + (badPartyOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
           try { showToast('Change dropped', '—', 'The cloud rejected one change' + (j.detail ? ' (' + j.detail + ')' : '') + ' — it was dropped so the rest could save.', ''); } catch (e) {}
           partyConflictAttempts = 0;
@@ -1122,6 +1140,23 @@
           var badCombatOp = sent[badCombatIdx];
           if (typeof combatIntents !== 'undefined') {
             combatIntents = combatIntents.filter(function (op) { return op !== badCombatOp; });
+          }
+          /* A refused addEntry leaves a local-only entry: the server
+             never had it, so it looks saved but its later edits are
+             silently rejected (not-found). Remove it locally — but
+             only when the id is not in the adopted doc, so a replace
+             of an existing entry is never removed. (Fifth review,
+             6141811208; the party path does the same for a refused
+             upsertCharacter.) */
+          if (badCombatOp.op === 'addEntry' && badCombatOp.entry && badCombatOp.entry.id) {
+            var refusedEntryId = badCombatOp.entry.id;
+            var adoptedHasEntryId = false;
+            if (combatAdopted && Array.isArray(combatAdopted.entries)) {
+              combatAdopted.entries.forEach(function (e) { if (e && e.id === refusedEntryId) adoptedHasEntryId = true; });
+            }
+            if (!adoptedHasEntryId && typeof combat !== 'undefined' && Array.isArray(combat.entries)) {
+              combat.entries = combat.entries.filter(function (e) { return e.id !== refusedEntryId; });
+            }
           }
           try { console.warn('[sync] dropped rejected combat op ' + (badCombatOp.op || '?') + ': ' + (j.detail || j.error || 'bad_op')); } catch (e) {}
           try { showToast('Combat change dropped', '—', 'The cloud rejected one combat change' + (j.detail ? ' (' + j.detail + ')' : '') + ' — it was dropped so the rest could save.', ''); } catch (e) {}

@@ -951,6 +951,10 @@ function createFakeCloud() {
         if ((doc.deletedEntries || []).indexOf(en.id) !== -1) return 'rejected:tombstoned';
         var ei = -1;
         doc.entries.forEach(function (x, i) { if (x.id === en.id) ei = i; });
+        /* Mirror api/combat.js MAX_ENTRIES = 50: a NEW entry past a
+           full tracker 400s ('combat tracker is full'); replacing an
+           existing one never does. */
+        if (ei === -1 && doc.entries.length >= 50) { var eFull = new Error('combat tracker is full'); eFull.status = 400; eFull.code = 'bad_op'; throw eFull; }
         if (ei === -1) doc.entries.push(JSON.parse(JSON.stringify(en)));
         else doc.entries[ei] = JSON.parse(JSON.stringify(en));
         return 'applied';
@@ -1042,6 +1046,9 @@ function createFakeCloud() {
       if (op.op === 'append') {
         var re = op.entry;
         if (!re || typeof re !== 'object' || !re.uid) { var e6 = new Error('bad roll entry'); e6.status = 400; e6.code = 'bad_op'; throw e6; }
+        /* Mirror api/rolls.js sanitizeEntry: a non-numeric total
+           400s (a cantrip entry's total is "—"). */
+        if (!isFinite(+re.total)) { var eTot = new Error('roll total must be a number'); eTot.status = 400; eTot.code = 'bad_op'; throw eTot; }
         var seen = false;
         doc.entries.forEach(function (x) { if (x.uid === re.uid) seen = true; });
         if (seen) return 'rejected:duplicate';

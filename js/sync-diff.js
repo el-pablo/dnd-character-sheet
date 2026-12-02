@@ -190,6 +190,10 @@ function diffParty(adopted, localChars, localRuleset) {
 function mergePartyChar(a, s, l, touchedFields) {
   var merged = syncClone(s);
   var d = partyCharFieldDiff(a, l);
+  /* Set when the hpOp mirror below clears death saves: a net-zero
+     death-save toggle in the same batch must not resurrect them
+     (the touched-field preservation runs after the mirror). */
+  var hpMirrorClearedDeathSaves = false;
   if (d.hpOp) {
     if (d.hpOp.kind === 'delta') {
       merged.hp = partyApplyHpDelta(s.hp, d.hpOp.delta);
@@ -198,6 +202,7 @@ function mergePartyChar(a, s, l, touchedFields) {
          death saves myself (my own death-save change wins below). */
       if (!d.fields.deathSaves && partyHpOf(s).current === 0 && merged.hp.current > 0) {
         merged.deathSaves = { succ: 0, fail: 0 };
+        hpMirrorClearedDeathSaves = true;
       }
     } else {
       merged.hp = syncClone(partyHpOf(l));
@@ -246,13 +251,19 @@ function mergePartyChar(a, s, l, touchedFields) {
      local inspiration true while the server holds false, an empty
      queue, and no way back. mergeCombat / mergeMap already read
      the pending intents this way; mergeParty is the last one to
-     catch up. hp / deathSaves / diceLog are excluded: hp has its
-     own rebase above and post-flush reconcile, deathSaves is
-     entangled with the hpOp death-save-clear mirror, and diceLog
-     has its own uid-based merge below. */
+     catch up. hp / diceLog are excluded: hp has its own rebase
+     above and post-flush reconcile, and diceLog has its own
+     uid-based merge below. deathSaves is included (fifth review,
+     6141811208): the same A->B->A hole left a toggled death save
+     taking the server's intermediate value. The one exception is
+     when the hpOp mirror above just cleared death saves (a heal
+     from 0 HP clears them on the server) — a net-zero death-save
+     toggle in the same batch must not resurrect them, so the
+     preservation is skipped then. */
   if (touchedFields) {
     Object.keys(touchedFields).forEach(function (f) {
-      if (f === 'hp' || f === 'deathSaves' || f === 'diceLog') return;
+      if (f === 'hp' || f === 'diceLog') return;
+      if (f === 'deathSaves' && hpMirrorClearedDeathSaves) return;
       if (PARTY_UPDATE_FIELDS.indexOf(f) === -1) return;
       if (f in d.fields) return; /* already kept above */
       if (l[f] !== undefined) merged[f] = syncClone(l[f]);

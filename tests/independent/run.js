@@ -1327,6 +1327,50 @@ async function doAction(s, c, ctx) {
       s.clickById('mapImageUrlBtn');
       break;
     }
+    case 'map-image-url-space': {
+      // Pasting an image URL with a space is rejected at record time
+      // in mapSetImageUrl — the toast is shown, the local image (url
+      // and blobKey) is unchanged, the old blob is kept, and nothing
+      // is queued. The old image carries a blobKey (an uploaded map),
+      // set through a recorded setImage so the divergence guard can
+      // fold it; the record-time check was added in round 4, so this
+      // pins the behaviour rather than fixing a new bug.
+      await openMapFor(s, { dm: true });
+      s.runInCtx('(function(){ var img = {url: "https://example.com/maps/tavern.jpg", blobKey: "bk-old-123", width: 1200, height: 900, bytes: 0, format: ""}; if (typeof recordMapIntent === "function") recordMapIntent({op: "setImage", image: img}); map.map.image = img; renderMap(); return "ok"; })()');
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the old image');
+      var queueBefore = s.runInCtx('mapIntents.length');
+      s.setInputValue('mapImageUrlInput', 'https://example.com/my map.png');
+      s.clickById('mapImageUrlBtn');
+      var queueAfter = s.runInCtx('mapIntents.length');
+      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter });
+      break;
+    }
+    case 'map-image-url-space-flush': {
+      // A setImage that slips past record-time validation (injected
+      // straight into the queue) reaches the server and 400s; the
+      // client drops it and re-flushes the valid setName behind it.
+      // The setName goes through the map-name input, the way a DM
+      // renames the map.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
+      s.runInCtx('(function(){ mapIntents.push({op: "setImage", image: {url: "https://example.com/my map.png", blobKey: null, width: 0, height: 0, bytes: 0, format: ""}}); return "ok"; })()');
+      s.setInputValue('mapNameInput', 'Tavern Map');
+      s.runInCtx('(function(){ var nm = document.getElementById("mapNameInput"); if (nm) nm.dispatch("change"); return "ok"; })()');
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () {
+        var m = ctx.fakeCloud && ctx.fakeCloud.store.map;
+        return m && m.map && m.map.image && m.map.image.url === 'https://example.com/maps/tavern.jpg' && m.name === 'Tavern Map' ? true : null;
+      }, 8000, 'server map to hold the tavern image and the new name after the 400 drop');
+      await sleep(300);
+      var serverMap = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      setMapCase(s, {
+        serverImageUrl: serverMap && serverMap.map && serverMap.map.image ? serverMap.map.image.url : null,
+        serverName: serverMap ? serverMap.name : null,
+        queueAfter: s.runInCtx('mapIntents.length'),
+      });
+      break;
+    }
     case 'map-claim-taken-over': {
       // Footer claim vs map claim (29 Nov live proof): the identity
       // panel and Re-claim banner are derived from the LIVE server
@@ -3127,18 +3171,10 @@ async function syncIntent400DropAndReflush(ctx) {
       return f && f.notes === 'After the drop' ? true : null;
     }, 8000, 'server Fighter to hold the later notes edit');
   } catch (e) { /* fall through to the actuals below */ }
-  /* Remove the refused character locally, so the sheet has no
-     uncovered local change (the dropped upsert left it local-only).
-     The delete lands as a tombstone (the server never had it). */
-  var heroId = (syncCharByName(a, 'New Hero') || {}).id;
-  if (heroId) {
-    a.runInCtx('state.activeId=null; renderRoster();');
-    a.clickData('data-del', heroId);
-    a.clickData('data-mbtn', '1'); // "Delete character" in the confirm modal
-    try {
-      await waitFor(function () { return a.runInCtx('partyIntents.length') === 0 ? true : null; }, 8000, 'A queue did not drain after deleting the refused character');
-    } catch (e) { /* fall through to the actuals below */ }
-  }
+  /* The fix removes the refused character locally on the drop (fifth
+     review, 6141811208) — no manual delete: the sheet must have no
+     uncovered local change, and the server rev must not move for a
+     delete the server never needed. */
   await sleep(300);
   var serverF = syncServerChars(ctx, 'Test Fighter') || {};
   ctx.actual = {
@@ -3146,6 +3182,7 @@ async function syncIntent400DropAndReflush(ctx) {
     serverRoster: fc.store.party ? fc.store.party.characters.length : null,
     serverRev: fc.store.party ? fc.store.party.serverRev : null,
     aQueue: a.runInCtx('partyIntents.length'),
+    aRoster: a.runInCtx('state.characters.length'),
   };
 }
 
@@ -3162,6 +3199,18 @@ function syncToggleInspiration(s, name) {
   if (!cb) throw new Error('inspiration checkbox not found for ' + name);
   cb.checked = !cb.checked;
   cb.dispatch('change');
+}
+
+// Toggle one death-save success pip on a character's Combat tab,
+// through the sheet's own UI. Pip 0 toggles succ 0 -> 1, and 1 -> 0
+// when clicked again (js/bindings.js [data-ds] handler).
+function syncToggleDeathSave(s, name) {
+  syncOpenSheet(s, name);
+  s.switchTab('combat');
+  var pips = s.doc.querySelectorAll('[data-ds]');
+  var pip = pips.find(function (e) { return e.getAttribute('data-ds') === 'succ' && e.getAttribute('data-dsi') === '0'; });
+  if (!pip) throw new Error('death-save success pip not found for ' + name);
+  pip.click();
 }
 
 /* 409 A->B->A field (PR #3 fourth review, 1 Dec 2026; fuzzer seed
@@ -3236,6 +3285,165 @@ async function syncIntent409AbaField(ctx) {
   };
 }
 
+// 409 A->B->A DEATH SAVES (PR #3 fifth review, 6141811208): the
+// deathSaves twin of sync-intent-409-aba-field. A sets the Warlock
+// death-save successes to 1 and flushes (server succ 1, rev 2). B,
+// still on the old baseline, toggles the success pip on then off
+// inside one debounce window, so the queue holds [succ 1, succ 0]
+// and B's local value nets back to 0. B's flush 409s and the merge
+// must preserve the touched deathSaves from local — the server and B
+// both end with succ 0 at rev 3, queue empty. FAILS on the old code
+// (deathSaves is excluded from the touched-field preservation, so the
+// merge takes the server's intermediate 1 and B's local stays 1 with
+// an empty queue).
+async function syncIntent409AbaDeathsaves(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  /* A fight must be running for the party to be polled at all
+     (partyFetchIfMoved returns early outside a fight — the PR #4
+     out-of-combat polling is stacked above this branch). A starts
+     it; B adopts the combat doc so B can poll the party too. */
+  openDMView(a);
+  a.clickById('dmStart');
+  await waitFor(function () {
+    var cb = fc.store.combat;
+    return cb && cb.active ? true : null;
+  }, 8000, 'server combat to start');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await waitFor(function () { return b.runInCtx('combat.active') ? true : null; }, 8000, 'B did not adopt the fight');
+  /* A sets the Warlock death-save successes to 1 and flushes (server
+     succ 1, rev 2). B never polls it (poller stopped), so B's baseline
+     is still succ 0. */
+  syncToggleDeathSave(a, 'Test Warlock');
+  await a.runInCtx('window.DND_CLOUD.saveNow()');
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.deathSaves && w.deathSaves.succ === 1 ? true : null;
+  }, 8000, 'server Warlock to hold death-save succ 1');
+  /* B toggles the success pip on then off inside one debounce window:
+     the queue holds [succ 1, succ 0] and B's local value nets back to
+     0. B's flush 409s (baseRev 1 vs server 2). */
+  syncToggleDeathSave(b, 'Test Warlock');
+  syncToggleDeathSave(b, 'Test Warlock');
+  await b.runInCtx('window.DND_CLOUD.saveNow()');
+  /* The 409 adopt + retry happen inside saveNow. On the fixed code
+     the merge preserves the touched deathSaves (local stays 0) and
+     the retry lands 0; on the old code the merge takes the server's
+     intermediate 1 and B's local stays 1. */
+  try {
+    await waitFor(function () { return b.runInCtx('partyIntents.length') === 0 ? true : null; }, 10000, 'B queue did not drain after the 409 retry');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  /* A polls the result, so all three sides must agree. */
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  try {
+    await waitFor(function () {
+      var w = syncCharByName(a, 'Test Warlock');
+      return w && w.deathSaves && w.deathSaves.succ === 0 ? true : null;
+    }, 8000, 'A did not adopt death-save succ 0');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverW2 = syncServerChars(ctx, 'Test Warlock') || {};
+  var bW2 = syncCharByName(b, 'Test Warlock') || {};
+  var aW2 = syncCharByName(a, 'Test Warlock') || {};
+  ctx.actual = {
+    serverSucc: (serverW2.deathSaves || {}).succ,
+    bSucc: (bW2.deathSaves || {}).succ,
+    aSucc: (aW2.deathSaves || {}).succ,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+    bQueue: b.runInCtx('partyIntents.length'),
+  };
+}
+
+// 400 DROP COMBAT (PR #3 fifth review, 6141811208): the combat
+// tracker is full at 50 entries, so A's batch [add 51st foe
+// (invalid), damage an existing foe (valid)] 400s with
+// failedOpIndex 0. The fix drops only the addEntry and re-flushes
+// the valid edit, and removes the refused foe locally: the server
+// ends with 50 entries, the damaged foe at 7 HP, rev 2, and an empty
+// queue with 50 entries locally. FAILS on the old code (the fake
+// cloud has no MAX_ENTRIES mirror, so the 51st foe lands: 51 entries).
+async function syncIntent400DropCombat(ctx) {
+  var fc = ctx.fc;
+  /* Seed the fake cloud's combat doc with a full tracker: 50 foes,
+     initiatives 50 down to 1, 10 HP each. The browser adopts it on load. */
+  var entries = [];
+  for (var i = 0; i < 50; i++) {
+    entries.push({ id: 'c-foe-' + (i + 1), charId: null, name: 'Foe ' + (i + 1), initiative: 50 - i, roll: 50 - i, dexMod: 0, initBonus: 0, manual: true, hp: { current: 10, max: 10 }, ac: null });
+  }
+  fc.store.combat = { serverRev: 1, writeId: 'w-seed-combat', rev: 1, updatedAt: '2026-12-02T00:00:00.000Z', active: true, started: true, round: 1, current: 0, entries: entries, fightMode: true, deletedEntries: [], blobConfigured: true };
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await waitFor(function () { return a.runInCtx('combat.entries.length') === 50 ? true : null; }, 8000, 'A did not adopt the 50 seeded foes');
+  /* Two intents in one flush batch: the add's saveCombat queues the
+     flush, the damage's saveCombat resets the same 800ms timer. */
+  openDMView(a);
+  a.setInputValue('dmFoeName', 'Foe 51');
+  a.setInputValue('dmFoeInit', '1');
+  a.setInputValue('dmFoeHp', '10');
+  a.clickById('dmFoeAdd'); // the 51st foe
+  var firstFoeId = a.runInCtx('combat.entries[0].id');
+  a.setInputValue('dmFoeAmt-' + firstFoeId, 3);
+  a.clickData('data-dmfoe-dmg', firstFoeId);
+  /* The batch 400s (failedOpIndex 0); the fixed client drops the
+     addEntry and re-flushes the damage. On the old code the 51st foe
+     lands — wait long enough to tell the two apart. */
+  try {
+    await waitFor(function () {
+      var cb = fc.store.combat;
+      var foe = null;
+      (cb.entries || []).forEach(function (e) { if (e.id === firstFoeId) foe = e; });
+      return foe && foe.hp && foe.hp.current === 7 && cb.entries.length === 50 ? true : null;
+    }, 8000, 'server combat to hold 50 entries with the first foe at 7 HP after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverCb = fc.store.combat || {};
+  var serverFoe = null;
+  (serverCb.entries || []).forEach(function (e) { if (e.id === firstFoeId) serverFoe = e; });
+  ctx.actual = {
+    serverEntries: (serverCb.entries || []).length,
+    serverFoeHp: serverFoe && serverFoe.hp ? serverFoe.hp.current : null,
+    serverRev: serverCb.serverRev,
+    aQueue: a.runInCtx('combatIntents.length'),
+    aEntries: a.runInCtx('combat.entries.length'),
+  };
+}
+
+// 400 DROP ROLLS (PR #3 fifth review, 6141811208): a rolls batch
+// [cantrip-style entry with a non-numeric total (invalid), a valid
+// Strength check (total 17)] 400s with failedOpIndex 0. The fix drops
+// only the bad entry and re-flushes the valid one, so the server holds
+// 1 entry (the valid roll) and the queue drains. FAILS on the old
+// code (the fake cloud has no non-numeric-total mirror, so both
+// entries land: 2 entries). The two entries are queued directly and
+// flushed once: appendSharedRoll flushes immediately per entry, so two
+// UI rolls would never share a batch.
+async function syncIntent400DropRolls(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await waitFor(function () { return a.runInCtx('rollsInitDone') === true ? true : null; }, 8000, 'A rolls init did not complete');
+  a.runInCtx('(function(){ var bad = {uid: rollsNewUid(), visitorId: rollsVisitorId(), charName: "Test Fighter", label: "Cast", total: "—", detail: "", kind: "", at: new Date().toISOString()}; var good = {uid: rollsNewUid(), visitorId: rollsVisitorId(), charName: "Test Fighter", label: "Strength check", total: 17, detail: "d20 14 + 3", kind: "", at: new Date().toISOString()}; rollsPendingAppends.push(bad); rollsPendingAppends.push(good); flushRollsQueue(0); return "ok"; })()');
+  /* The batch 400s (failedOpIndex 0); the fixed client drops the bad
+     entry and re-flushes the valid one. On the old code both land. */
+  try {
+    await waitFor(function () {
+      var r = fc.store.rolls;
+      return r && r.entries && r.entries.length === 1 && r.entries[0].total === 17 ? true : null;
+    }, 8000, 'server rolls to hold only the valid entry after the 400 drop');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(300);
+  var serverR = fc.store.rolls || {};
+  ctx.actual = {
+    serverRolls: (serverR.entries || []).length,
+    serverRollTotal: (serverR.entries[0] || {}).total,
+    aQueue: a.runInCtx('rollsPendingAppends.length'),
+  };
+}
+
 // Convergence fuzz (roadmap item 1, 30 Nov 2026): three simulated
 // browsers make random edits with random timings against the fake
 // cloud, then all must converge with no edit lost. Runs three seeded
@@ -3293,7 +3501,10 @@ var SYNC_SCENARIOS = {
   'sync-intent-spell-cast-blocks-queue': syncIntentSpellCastBlocksQueue,
   'sync-intent-409-refresh-keeps-later-edit': syncIntent409RefreshKeepsLaterEdit,
   'sync-intent-400-drop-and-reflush': syncIntent400DropAndReflush,
+  'sync-intent-400-drop-combat': syncIntent400DropCombat,
+  'sync-intent-400-drop-rolls': syncIntent400DropRolls,
   'sync-intent-409-aba-field': syncIntent409AbaField,
+  'sync-intent-409-aba-deathsaves': syncIntent409AbaDeathsaves,
   'sync-convergence-fuzz': syncConvergenceFuzz,
 };
 
