@@ -312,7 +312,7 @@
          so the pending flag (and its toast) must not fire again on
          the next tick. */
       flushSheetRender: function () { try { return flushSheetRender(); } catch (e) { return false; } },
-      clearSheetRenderPending: function () { sheetRenderPending = false; sheetRenderPendingName = ''; sheetRenderPendingId = null; },
+      clearSheetRenderPending: function () { sheetRenderPending = false; sheetRenderPendingName = ''; sheetRenderPendingId = null; sheetRenderPendingSilent = false; },
       stats: function () {
         return {
           versionsPolls: syncStats.versionsPolls,
@@ -507,9 +507,81 @@
     });
   }
 
+  /* Did this adopt bring a change ANOTHER browser made to the open
+     character? (Toast misfire, Paul 4 Dec 2026.) The re-render that
+     follows an adopt must happen whenever the open character's object
+     was replaced — the sheet has to re-bind — but the "Sheet
+     refreshed / updated on another browser" toast must only fire for
+     a genuine remote change. Two adopts replace the object without
+     any remote change, and both toasted on every action:
+       (a) the first adopt of a session replaces every character
+           wholesale (ensureShape always builds a new object);
+       (b) an own-write adopt replaces the open object whenever the
+           local copy differs from the server's only by local-only
+           dice-log entries — cast announcements (total "Cast" / "—",
+           dropped at record time, never sent). The entries sit in
+           the local log (cap 60), so every later flush adopts a doc
+           that still lacks them, mergeParty takes the "adopt the
+           server's value" branch, and the toast fires again — which
+           is why it showed on essentially every action after a cast.
+     `before` is the pre-merge local copy (cloned: the merge mutates
+     the live object in place). The comparison ignores exactly the
+     local-only class: entries this browser holds that the server
+     lacks are remote ONLY when they could have been sent — a numeric
+     total that is not still queued as an appendRoll intent. Entries
+     the server holds that this browser had not seen are remote
+     (another browser's roll, or a drop entry it caused). A server
+     entry this browser holds with different content is remote too.
+     The log is compared by entry identity, not array order: the
+     merge restores local-only entries at the front, so order alone
+     is not a change. */
+  function partyAdoptRemoteChange(before, serverDoc) {
+    if (!before || !before.id) return true;
+    var serverChar = null;
+    (serverDoc.characters || []).forEach(function (c) { if (c && c.id === before.id) serverChar = c; });
+    if (!serverChar) return false;
+    var i, f;
+    for (i = 0; i < PARTY_UPDATE_FIELDS.length; i++) {
+      f = PARTY_UPDATE_FIELDS[i];
+      if (f === 'diceLog') continue;
+      if (JSON.stringify(before[f]) !== JSON.stringify(serverChar[f])) return true;
+    }
+    function entryKey(e) {
+      if (!e || typeof e !== 'object') return null;
+      if (e.uid) return 'uid:' + e.uid;
+      return 'legacy:' + String(e.label || '') + '|' + String(e.total) + '|' + String(e.detail || '');
+    }
+    var queuedUids = {};
+    if (typeof partyIntents !== 'undefined') {
+      partyIntents.forEach(function (op) {
+        if (op && op.op === 'appendRoll' && op.id === before.id && op.entry && op.entry.uid) queuedUids[op.entry.uid] = true;
+      });
+    }
+    var beforeByKey = {}, serverByKey = {};
+    (before.diceLog || []).forEach(function (e) { var k = entryKey(e); if (k) beforeByKey[k] = e; });
+    (serverChar.diceLog || []).forEach(function (e) { var k = entryKey(e); if (k) serverByKey[k] = e; });
+    var k;
+    for (k in serverByKey) {
+      if (!beforeByKey[k]) return true;
+      if (JSON.stringify(beforeByKey[k]) !== JSON.stringify(serverByKey[k])) return true;
+    }
+    for (k in beforeByKey) {
+      if (!serverByKey[k]) {
+        var be = beforeByKey[k];
+        if (be && !isFinite(+be.total)) continue;
+        if (be && be.uid && queuedUids[be.uid]) continue;
+        return true;
+      }
+    }
+    return false;
+  }
   function adoptPartyDoc(j, rejected, opts) {
     var serverDoc = partyDocFrom(j);
     var activeBefore = state.activeId ? activeChar() : null;
+    /* Clone: the merge below mutates the live object in place
+       (mergePartyChar), so the reference alone cannot say what the
+       open character looked like before this adopt. */
+    var openBefore = activeBefore ? syncClone(activeBefore) : null;
     /* Rolls that arrived from another browser this session count as
        "this session" for the quick bar's Last roll pill (js/dice.js):
        note every diceLog entry identity this browser already had, so
@@ -873,8 +945,15 @@
          has moved; the change handler then runs first and commits
          the text to the live object (js/bindings.js resolves the
          character — and each row — by id at event time). The same
-         deferral as requestCombatRender, below. */
-      try { requestSheetRender(activeAfter.name, activeAfter.id); } catch (e) {}
+         deferral as requestCombatRender, below. The re-render itself
+         is not optional (the handlers close over the old object),
+         but the toast is: it fires only when the adopt brought a
+         change another browser made (partyAdoptRemoteChange). The
+         first adopt of a session is never remote — the sheet just
+         loaded — and neither is an adopt whose only difference from
+         the local copy is local-only dice-log entries. */
+      var remote = !firstAdopt && partyAdoptRemoteChange(openBefore, serverDoc);
+      try { requestSheetRender(activeAfter.name, activeAfter.id, !remote); } catch (e) {}
     } else if (activeBefore && !activeAfter) {
       /* The open character was deleted on another browser. */
       try { renderRoster(); } catch (e) {}
@@ -1423,7 +1502,13 @@
   var sheetRenderPending = false;
   var sheetRenderPendingName = '';
   var sheetRenderPendingId = null;
-  function requestSheetRender(name, id) {
+  /* Whether the pending render must stay silent (no "Sheet refreshed"
+     toast when it flushes). A pending render stays silent only while
+     every request behind it was silent: a later non-silent request
+     (a genuine remote change arriving while a silent render waits
+     for focus to move) flips it, so the eventual flush still says so. */
+  var sheetRenderPendingSilent = false;
+  function requestSheetRender(name, id, silent) {
     // Never yank the sheet out from under someone typing (e.g. notes
     // or backstory in a long-text field): the re-render replaces the
     // DOM, and an input removed mid-edit never fires change, so the
@@ -1435,11 +1520,21 @@
     // stored name says whose sheet refreshed. The id is stored
     // alongside so a flush after the player opened a different
     // character drops the pending render instead of toasting the
-    // previous character's name.
-    if (isTyping()) { sheetRenderPending = true; if (name) sheetRenderPendingName = name; if (id) sheetRenderPendingId = id; return; }
+    // previous character's name. `silent` (toast misfire, Paul
+    // 4 Dec 2026) marks a refresh no other browser caused — the
+    // first adopt of a session, or an own-write adopt whose only
+    // difference is local-only dice-log entries: the sheet still
+    // re-renders to re-bind, but says nothing.
+    if (isTyping()) { sheetRenderPendingSilent = (sheetRenderPending ? sheetRenderPendingSilent : true) && !!silent; sheetRenderPending = true; if (name) sheetRenderPendingName = name; if (id) sheetRenderPendingId = id; return; }
     /* Not typing: render now. The flag must be set first —
        flushSheetRender() is the single render+toast path and it
-       no-ops when nothing is pending. */
+       no-ops when nothing is pending. The silent flag ANDs with
+       any pending request (the same rule as the typing path
+       above): a plain overwrite here would silence a remote toast
+       still pending from a deferred render (review of PR #10,
+       4 Dec 2026 — the pending render stays silent only while
+       EVERY request behind it was silent). */
+    sheetRenderPendingSilent = (sheetRenderPending ? sheetRenderPendingSilent : true) && !!silent;
     sheetRenderPending = true;
     if (name) sheetRenderPendingName = name;
     if (id) sheetRenderPendingId = id;
@@ -1466,8 +1561,10 @@
     sheetRenderPending = false;
     var toastName = sheetRenderPendingName || 'This character';
     var pendingId = sheetRenderPendingId;
+    var pendingSilent = sheetRenderPendingSilent;
     sheetRenderPendingName = '';
     sheetRenderPendingId = null;
+    sheetRenderPendingSilent = false;
     if (!state.activeId || !activeChar()) return false;
     if (pendingId && state.activeId !== pendingId) return false;
     var focusSel = null;
@@ -1491,7 +1588,10 @@
         if (fresh && fresh.focus) fresh.focus();
       } catch (e) {}
     }
-    try { showToast('Sheet refreshed', '—', toastName + ' was updated on another browser, so this sheet now shows the latest version.', ''); } catch (e) {}
+    /* Silent when the refresh no other browser caused (see
+       requestSheetRender): the sheet re-rendered to re-bind, but
+       there is nothing to announce. */
+    if (!pendingSilent) { try { showToast('Sheet refreshed', '—', toastName + ' was updated on another browser, so this sheet now shows the latest version.', ''); } catch (e) {} }
     return true;
   }
   function combatDocFrom(j) {
