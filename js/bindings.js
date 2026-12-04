@@ -133,9 +133,16 @@ function bindSheet(c){
     c=liveChar(c);
     var lvl=+n.getAttribute("data-slot"),idx=+n.getAttribute("data-sloti");
     var before=(typeof syncClone==='function')?syncClone(c):null;
-    /* Clamp to the live max: a pip rendered before a remote max
-       change could otherwise push used past max. */
-    c.spellSlots[lvl].used=Math.min((idx<c.spellSlots[lvl].used)?idx:idx+1,c.spellSlots[lvl].max); save(); renderSheet();
+    /* One tap toggles exactly one slot (D&D Beyond semantics: each
+       pip is one slot). A used pip recovers one; an available pip
+       spends one. The old set-to-idx logic recovered every spent
+       slot from the tapped pip onward (tap the first ✕ with two
+       spent and both came back — live on staging, 4 Dec 2026) and
+       spent up to the tapped pip. Clamp to the live max: a pip
+       rendered before a remote max change could otherwise push
+       used past max. */
+    var used=+c.spellSlots[lvl].used||0, max=+c.spellSlots[lvl].max||0;
+    c.spellSlots[lvl].used=(idx<used)?Math.max(0,used-1):Math.min(max,used+1); save(); renderSheet();
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
   on("[data-slotadj]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var p=n.getAttribute("data-slotadj").split("|");var lvl=+p[0];c.spellSlots[lvl].max=Math.max(0,Math.min(12,c.spellSlots[lvl].max+(+p[1])));if(c.spellSlots[lvl].used>c.spellSlots[lvl].max)c.spellSlots[lvl].used=c.spellSlots[lvl].max;save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});

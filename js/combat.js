@@ -860,7 +860,21 @@ function renderSheet(){
       var slot2=c.spellSlots[lv];
       var head=lv===0?"Cantrips":"Level "+lv;
       if(lv!==0)head+=slot2&&slot2.max>0?" — "+(slot2.max-slot2.used)+" of "+slot2.max+" slots left":" — no slots";
-      spellsHtml+="<h3 class='spell-group-h'>"+head+"</h3><div class='spell-group'>";
+      /* Per-level slot checkboxes in the header (4 Dec 2026, Paul —
+         D&D Beyond: the slots for a level sit with that level's
+         spells, not only in the top section). The same data-slot
+         pips and the same toggle-one handler as the top section,
+         so the two stay in sync; marked data-slot-hdr so tests can
+         tell them apart. Cantrips have no slots, so none. The h3
+         keeps its text clean — the pips sit beside it in the
+         header row. */
+      var headPips="";
+      if(lv!==0&&slot2&&slot2.max>0){
+        headPips="<span class='slot-pips'>";
+        for(var s3=0;s3<slot2.max;s3++)headPips+="<button class='slot-pip "+(s3<slot2.used?"used":"")+"' data-slot='"+lv+"' data-sloti='"+s3+"' data-slot-hdr='1'>"+(s3<slot2.used?"✕":"◆")+"</button>";
+        headPips+="</span>";
+      }
+      spellsHtml+="<div class='spell-group-head'><h3 class='spell-group-h'>"+head+"</h3>"+headPips+"</div><div class='spell-group'>";
       byLevel[lv].forEach(function(row){
         var sp=row.sp,i=row.i;
         var isCantrip=+sp.level===0;

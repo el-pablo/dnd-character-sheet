@@ -5674,13 +5674,18 @@ async function runCase(code, c) {
     if (c.action.type === 'roll-ability') doRollAbility(s, c);
     else if (c.action.type === 'slot-toggle') {
       // Slot pips share data-slot per level; pick by data-sloti.
+      // Per-level group headers carry their own pips too (4 Dec 2026,
+      // D&D Beyond refinement), marked data-slot-hdr: where 'header'
+      // taps the header pip, the default taps the top-section pip.
       s.switchTab('spells');
       var pips = s.doc.querySelectorAll('[data-slot]');
       var pip = pips.find(function (p) {
-        return p.getAttribute('data-slot') === String(c.action.level) &&
-          p.getAttribute('data-sloti') === String(c.action.index);
+        if (p.getAttribute('data-slot') !== String(c.action.level) ||
+          p.getAttribute('data-sloti') !== String(c.action.index)) return false;
+        if (c.action.where === 'header') return p.getAttribute('data-slot-hdr') === '1';
+        return p.getAttribute('data-slot-hdr') !== '1';
       });
-      if (!pip) throw new Error('slot pip not found: level ' + c.action.level + ' index ' + c.action.index);
+      if (!pip) throw new Error('slot pip not found: level ' + c.action.level + ' index ' + c.action.index + (c.action.where ? ' (' + c.action.where + ')' : ''));
       pip.click();
     } else await doAction(s, c, { fakeCloud: fc });
     if (c.action.type && c.action.type.indexOf('reference-') === 0) s.T.renderSheet();
