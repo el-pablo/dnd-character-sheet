@@ -893,11 +893,25 @@ function renderSheet(){
         /* Cast-at-level (4 Dec 2026, Paul — upcasting): a leveled
            spell can be cast at its own level or higher, spending a
            slot of the chosen level. The select is a gameplay
-           control, never locked; cantrips have no slots, so none. */
+           control, never locked; cantrips have no slots, so none.
+           Slot cap (4 Dec 2026, Paul): only offer levels the
+           character actually has slots for — up to the highest level
+           with spellSlots[L].max > 0. A spell with no slots at its
+           level falls back to its own level alone, so the select is
+           never empty. The Cast handler and castSpell still clamp to
+           [spell level, 9] and toast when no slot of the chosen level
+           exists; the cap is a UI narrowing, not a rules change. The
+           dropdown re-renders from character state, so adding slots
+           (level-up, + slot adjuster) raises the cap on the next
+           render. */
         var castLvlHtml="";
         if(!isCantrip){
+          var hiSlot=0;
+          for(var sl=1;sl<=9;sl++)if(c.spellSlots&&c.spellSlots[sl]&&+c.spellSlots[sl].max>0)hiSlot=sl;
+          var capLvl=Math.max(+sp.level,hiSlot);
+          if(capLvl>9)capLvl=9;
           castLvlHtml="<select class='spell-castlvl' data-castlevel='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Cast at level' title='Cast at level'>";
-          for(var cl=+sp.level;cl<=9;cl++)castLvlHtml+="<option value='"+cl+"'"+(cl===+sp.level?" selected":"")+">Lvl "+cl+"</option>";
+          for(var cl=+sp.level;cl<=capLvl;cl++)castLvlHtml+="<option value='"+cl+"'"+(cl===+sp.level?" selected":"")+">Lvl "+cl+"</option>";
           castLvlHtml+="</select>";
         }
         /* Each spell is one .spell-item (row + its notes line) so
