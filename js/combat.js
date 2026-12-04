@@ -825,23 +825,18 @@ function renderSheet(){
   var combatHtml=trackerHtml+downHtml+attacksHtml+combatPanelHtml;
   /* ---- Spells ---- */
   var spAbLocked=isLocked(c,"spellAbility"), spLocked=isLocked(c,"spells");
-  /* Spellcasting + slots FIRST (4 Dec 2026, Paul): the DC/attack
-     and the slot rows sit at the top of the Spells tab, above the
-     spell list — this reverses the 27 Nov layout, where the list
-     came first because casting was the common action. The list
-     with Cast follows below. */
+  /* Spellcasting FIRST (4 Dec 2026, Paul): the DC/attack line sits
+     at the top of the Spells tab, above the spell list — this
+     reverses the 27 Nov layout, where the list came first because
+     casting was the common action. The top Spell slots section is
+     GONE (4 Dec 2026 layout fix): the slots live in each level
+     group's header now, so the block above the list was redundant.
+     The +/− max-slot adjusters moved into the group headers too,
+     edit mode only. The list with Cast follows below. */
   var spellsHtml="<section class='panel'><h2>Spells "+lockBtn(c,"spells")+"</h2>";
   spellsHtml+="<h3>Spellcasting</h3>"+
   "<div class='two mb'><div><label>Spellcasting ability "+lockBtn(c,"spellAbility")+"</label><select data-f='spellcastingAbility'"+(spAbLocked?" disabled":"")+">"+ABILITIES.map(function(p){return "<option value='"+p[0]+"' "+(c.spellcastingAbility===p[0]?"selected":"")+">"+ABILITY_FULL[p[0]]+"</option>";}).join("")+"</select></div>"+
-  "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>"+
-  "<h3>Spell slots — tap a slot to spend / recover it</h3>";
-  for(var lvl=1;lvl<=9;lvl++){
-    var slot=c.spellSlots[lvl];
-    spellsHtml+="<div class='slot-row'><span style='min-width:64px;font-weight:700'>Level "+lvl+"</span><span class='slot-pips'>";
-    for(var s2=0;s2<slot.max;s2++)spellsHtml+="<button class='slot-pip "+(s2<slot.used?"used":"")+"' data-slot='"+lvl+"' data-sloti='"+s2+"'>"+(s2<slot.used?"✕":"◆")+"</button>";
-    if(!slot.max)spellsHtml+="<span class='muted small-txt'>no slots</span>";
-    spellsHtml+="</span><span style='margin-left:auto;display:flex;gap:5px'><button class='small' data-slotadj='"+lvl+"|1'>+ slot</button><button class='small' data-slotadj='"+lvl+"|-1'>− slot</button></span></div>";
-  }
+  "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>";
   if(c.spells.length){
     /* Grouped by level, in level order, only levels present. Each
        section is headed with the level and the slots remaining at
@@ -874,6 +869,14 @@ function renderSheet(){
         for(var s3=0;s3<slot2.max;s3++)headPips+="<button class='slot-pip "+(s3<slot2.used?"used":"")+"' data-slot='"+lv+"' data-sloti='"+s3+"' data-slot-hdr='1'>"+(s3<slot2.used?"✕":"◆")+"</button>";
         headPips+="</span>";
       }
+      /* Max-slot adjusters (+/− slot) live in the header too, but
+         only when the section is unlocked for editing — in play mode
+         the header shows just the pips. They used to sit in the top
+         slots section, removed 4 Dec 2026; without them a level
+         that has no slots yet could never gain any. */
+      if(lv!==0&&!spLocked){
+        headPips+="<span style='margin-left:auto;display:flex;gap:5px'><button class='small' data-slotadj='"+lv+"|1'>+ slot</button><button class='small' data-slotadj='"+lv+"|-1'>− slot</button></span>";
+      }
       spellsHtml+="<div class='spell-group-head'><h3 class='spell-group-h'>"+head+"</h3>"+headPips+"</div><div class='spell-group'>";
       byLevel[lv].forEach(function(row){
         var sp=row.sp,i=row.i;
@@ -889,7 +892,9 @@ function renderSheet(){
           for(var cl=+sp.level;cl<=9;cl++)castLvlHtml+="<option value='"+cl+"'"+(cl===+sp.level?" selected":"")+">Lvl "+cl+"</option>";
           castLvlHtml+="</select>";
         }
-        spellsHtml+="<div class='spell-row"+(isCantrip?" cantrip":"")+"'>"+
+        /* Each spell is one .spell-item (row + its notes line) so
+           the hairline divider sits under the whole entry. */
+        spellsHtml+="<div class='spell-item'><div class='spell-row"+(isCantrip?" cantrip":"")+"'>"+
         "<input data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
         (showLevelPrep?"<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">":"")+
         (showLevelPrep?"<label class='spell-prep' title='Prepared'><input type='checkbox' data-arrbool='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='prepared' "+(sp.prepared?"checked":"")+"> <span>Prep</span></label>":"")+
@@ -898,7 +903,7 @@ function renderSheet(){
         "<button class='small' data-spelldetails='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Full description of "+esc(sp.name)+"' title='Full description'>Details</button>"+
         (spLocked?"":" <button class='small danger' data-delspell='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Delete spell'>✕</button>")+
         "</div>"+
-        (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"");
+        (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"")+"</div>";
       });
       spellsHtml+="</div>";
     });
