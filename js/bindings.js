@@ -189,7 +189,15 @@ function bindSheet(c){
   on("[data-dmg]",function(n){c=liveChar(c);var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-dmg"));if(!a)return;rollDamage(c,a,false);});
   on("[data-critdmg]",function(n){c=liveChar(c);var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-critdmg"));if(!a)return;rollDamage(c,a,true);});
   on("[data-delatk]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var a=rowById(c.attacks,n.getAttribute("data-id"),+n.getAttribute("data-delatk"));if(!a)return;c.attacks.splice(c.attacks.indexOf(a),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
-  on("[data-cast]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-cast"));if(!sp)return;castSpell(c,c.spells.indexOf(sp));});
+  /* The cast-at-level select sits beside each leveled spell's Cast
+     button (upcasting, 4 Dec 2026); the cast spends a slot of the
+     CHOSEN level. The select is found by spell id, not index, so a
+     remote reorder between render and click cannot pick the wrong
+     row's level. A missing / stale select (or a cantrip, which has
+     none) falls back to the spell's own level. */
+  on("[data-cast]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-cast"));if(!sp)return;var idx=c.spells.indexOf(sp);var lvl=+sp.level;var sel=document.querySelector("[data-castlevel][data-id='"+sp.id+"']");if(sel){var v=+sel.value;if(v>=+sp.level&&v<=9)lvl=v;}castSpell(c,idx,lvl);});
+  /* Spell details popup (4 Dec 2026). */
+  on("[data-spelldetails]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-spelldetails"));if(!sp)return;openSpellDetail(c,sp);});
   on("[data-delspell]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-delspell"));if(!sp)return;c.spells.splice(c.spells.indexOf(sp),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-delitem]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var it=rowById(c.inventory,n.getAttribute("data-id"),+n.getAttribute("data-delitem"));if(!it)return;c.inventory.splice(c.inventory.indexOf(it),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(liveChar(c));});
@@ -332,12 +340,18 @@ function rollDamage(c,a,crit){
   logRoll(c,a.name+(crit?" crit damage":" damage"),total,detail,crit?"crit":""); save(); renderSheetLogOnly();
 }
 /* Attack with crit handling: wrap rollCheck for attacks */
-function castSpell(c,i){
+function castSpell(c,i,castLevel){
   var sp=c.spells[i]; if(!sp)return;
   if(+sp.level===0){logRoll(c,sp.name+" (cantrip)","—","Cast — no slot needed","");save();renderSheetLogOnly();return;}
-  var slot=c.spellSlots[sp.level];
+  /* Upcasting (4 Dec 2026): cast at the chosen level, spending a
+     slot of that level. Clamped to the spell's own level at the low
+     end and 9 at the high end; a caller passing nothing casts at
+     the spell's level, as before. */
+  var lvl=+castLevel||+sp.level;
+  if(lvl<+sp.level)lvl=+sp.level; if(lvl>9)lvl=9;
+  var slot=c.spellSlots[lvl];
   if(!slot||slot.max===0||slot.used>=slot.max){
-    showToast(sp.name,"No slot","No level "+sp.level+" spell slots available — long rest to recover","");return;
+    showToast(sp.name,"No slot","No level "+lvl+" spell slots available — long rest to recover","");return;
   }
   var beforeCast=(typeof syncClone==='function')?syncClone(c):null;
   slot.used++;
@@ -345,7 +359,7 @@ function castSpell(c,i){
      so the flush sends [updateCharacter {spellSlots}, appendRoll]
      in action order. */
   if(beforeCast&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,beforeCast,c,false);
-  logRoll(c,sp.name,"Cast","Spent a level "+sp.level+" slot ("+(slot.max-slot.used)+" left)","");
+  logRoll(c,sp.name,"Cast",(lvl>+sp.level?"Cast at level "+lvl+" — ":"")+"Spent a level "+lvl+" slot ("+(slot.max-slot.used)+" left)","");
   save(); renderSheet();
 }
 /* Pact Magic (5e 2014): a Warlock regains all expended pact slots on a

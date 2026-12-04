@@ -178,9 +178,10 @@ td input,td select{min-height:36px;padding:5px 7px}
    muted second line. */
 .spell-group-h{margin:14px 0 6px;font-size:15px}
 .spell-group{display:grid;gap:4px}
-.spell-row{display:flex;gap:6px;align-items:center}
+.spell-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .spell-row .spell-name{flex:1;min-width:0}
 .spell-row .spell-lvl{max-width:52px;text-align:center}
+.spell-row .spell-castlvl{max-width:64px;text-align:center}
 .spell-prep{display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap}
 .spell-notes{padding:0 0 2px 2px}
 .cond-grid{display:flex;flex-wrap:wrap;gap:6px}

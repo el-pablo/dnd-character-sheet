@@ -588,7 +588,10 @@ function renderSheet(){
   applyFightMode();
   dmView=false;
   $("viewDM").style.display="none";
-  var c=activeChar(); if(!c){renderRoster();return;}
+  var c=activeChar(); if(!c){document.title="DnD Character Sheet";renderRoster();return;}
+  /* Browser tab shows the character name (4 Dec 2026, Paul) — the
+     roster view resets it to the default (see renderRoster). */
+  document.title=c.name+" — DnD Character Sheet";
   fixInventoryWeights(c);
   recalcAutoAttacks(c);
   recomputeAutoAC(c);
@@ -822,39 +825,13 @@ function renderSheet(){
   var combatHtml=trackerHtml+downHtml+attacksHtml+combatPanelHtml;
   /* ---- Spells ---- */
   var spAbLocked=isLocked(c,"spellAbility"), spLocked=isLocked(c,"spells");
-  /* Spells first: the spell list with Cast buttons is the top of the
-     Spells tab — casting is the common in-play action. Spellcasting
-     ability / DC and the slot rows sit below it, not above it. */
+  /* Spellcasting + slots FIRST (4 Dec 2026, Paul): the DC/attack
+     and the slot rows sit at the top of the Spells tab, above the
+     spell list — this reverses the 27 Nov layout, where the list
+     came first because casting was the common action. The list
+     with Cast follows below. */
   var spellsHtml="<section class='panel'><h2>Spells "+lockBtn(c,"spells")+"</h2>";
-  if(c.spells.length){
-    /* Grouped by level, in level order, only levels present. Each
-       section is headed with the level and the slots remaining at
-       that level — cantrips have no slots, so no slot line. Rows are
-       compact: name, small level input (still editable), prepared
-       tick, Cast inline, delete. Indices stay global (into c.spells),
-       so Cast / delete / edit handlers keep working unchanged. */
-    var byLevel={};
-    c.spells.forEach(function(sp,i){var lv=Math.max(0,Math.min(9,+sp.level||0));(byLevel[lv]=byLevel[lv]||[]).push({sp:sp,i:i});});
-    Object.keys(byLevel).map(Number).sort(function(a,b){return a-b;}).forEach(function(lv){
-      var slot=c.spellSlots[lv];
-      var head=lv===0?"Cantrips":"Level "+lv;
-      if(lv!==0)head+=slot&&slot.max>0?" — "+(slot.max-slot.used)+" of "+slot.max+" slots left":" — no slots";
-      spellsHtml+="<h3 class='spell-group-h'>"+head+"</h3><div class='spell-group'>";
-      byLevel[lv].forEach(function(row){
-        var sp=row.sp,i=row.i;
-        spellsHtml+="<div class='spell-row'>"+
-        "<input data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
-        "<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">"+
-        "<label class='spell-prep' title='Prepared'><input type='checkbox' data-arrbool='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='prepared' "+(sp.prepared?"checked":"")+"> <span>Prep</span></label>"+
-        "<button class='small primary' data-cast='"+i+"' data-id='"+esc(sp.id||"")+"'>Cast</button>"+(spLocked?"":" <button class='small danger' data-delspell='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Delete spell'>✕</button>")+
-        "</div>"+
-        (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"");
-      });
-      spellsHtml+="</div>";
-    });
-  } else spellsHtml+="<p class='muted small-txt'>No spells yet — add one below, or import from Foundry.</p>";
-  spellsHtml+=(spLocked?"":"<button class='small mt' id='addSpell'>+ Add spell</button>");
-  spellsHtml+="<h3 class='mt'>Spellcasting</h3>"+
+  spellsHtml+="<h3>Spellcasting</h3>"+
   "<div class='two mb'><div><label>Spellcasting ability "+lockBtn(c,"spellAbility")+"</label><select data-f='spellcastingAbility'"+(spAbLocked?" disabled":"")+">"+ABILITIES.map(function(p){return "<option value='"+p[0]+"' "+(c.spellcastingAbility===p[0]?"selected":"")+">"+ABILITY_FULL[p[0]]+"</option>";}).join("")+"</select></div>"+
   "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>"+
   "<h3>Spell slots — tap a slot to spend / recover it</h3>";
@@ -865,10 +842,62 @@ function renderSheet(){
     if(!slot.max)spellsHtml+="<span class='muted small-txt'>no slots</span>";
     spellsHtml+="</span><span style='margin-left:auto;display:flex;gap:5px'><button class='small' data-slotadj='"+lvl+"|1'>+ slot</button><button class='small' data-slotadj='"+lvl+"|-1'>− slot</button></span></div>";
   }
+  if(c.spells.length){
+    /* Grouped by level, in level order, only levels present. Each
+       section is headed with the level and the slots remaining at
+       that level — cantrips have no slots, so no slot line. Rows are
+       compact: name, small level input (still editable), prepared
+       tick, cast-at-level, Cast inline, Details, delete. Indices
+       stay global (into c.spells), so Cast / delete / edit handlers
+       keep working unchanged. Cantrips show no level or Prep field
+       while the section is locked (4 Dec 2026, Paul — a cantrip has
+       no level to set and is always prepared); when the section is
+       unlocked for editing they reappear, so a cantrip can still be
+       re-levelled into a leveled spell. */
+    var byLevel={};
+    c.spells.forEach(function(sp,i){var lv=Math.max(0,Math.min(9,+sp.level||0));(byLevel[lv]=byLevel[lv]||[]).push({sp:sp,i:i});});
+    Object.keys(byLevel).map(Number).sort(function(a,b){return a-b;}).forEach(function(lv){
+      var slot2=c.spellSlots[lv];
+      var head=lv===0?"Cantrips":"Level "+lv;
+      if(lv!==0)head+=slot2&&slot2.max>0?" — "+(slot2.max-slot2.used)+" of "+slot2.max+" slots left":" — no slots";
+      spellsHtml+="<h3 class='spell-group-h'>"+head+"</h3><div class='spell-group'>";
+      byLevel[lv].forEach(function(row){
+        var sp=row.sp,i=row.i;
+        var isCantrip=+sp.level===0;
+        var showLevelPrep=!isCantrip||!spLocked;
+        /* Cast-at-level (4 Dec 2026, Paul — upcasting): a leveled
+           spell can be cast at its own level or higher, spending a
+           slot of the chosen level. The select is a gameplay
+           control, never locked; cantrips have no slots, so none. */
+        var castLvlHtml="";
+        if(!isCantrip){
+          castLvlHtml="<select class='spell-castlvl' data-castlevel='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Cast at level' title='Cast at level'>";
+          for(var cl=+sp.level;cl<=9;cl++)castLvlHtml+="<option value='"+cl+"'"+(cl===+sp.level?" selected":"")+">Lvl "+cl+"</option>";
+          castLvlHtml+="</select>";
+        }
+        spellsHtml+="<div class='spell-row"+(isCantrip?" cantrip":"")+"'>"+
+        "<input data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
+        (showLevelPrep?"<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">":"")+
+        (showLevelPrep?"<label class='spell-prep' title='Prepared'><input type='checkbox' data-arrbool='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='prepared' "+(sp.prepared?"checked":"")+"> <span>Prep</span></label>":"")+
+        castLvlHtml+
+        "<button class='small primary' data-cast='"+i+"' data-id='"+esc(sp.id||"")+"'>Cast</button>"+
+        "<button class='small' data-spelldetails='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Full description of "+esc(sp.name)+"' title='Full description'>Details</button>"+
+        (spLocked?"":" <button class='small danger' data-delspell='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Delete spell'>✕</button>")+
+        "</div>"+
+        (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"");
+      });
+      spellsHtml+="</div>";
+    });
+  } else spellsHtml+="<p class='muted small-txt'>No spells yet — add one below, or import from Foundry.</p>";
+  spellsHtml+=(spLocked?"":"<button class='small mt' id='addSpell'>+ Add spell</button>");
   spellsHtml+="</section>";
   /* ---- Inventory (always editable — gameplay) ---- */
   var tw=totalWeight(c),cap=carryCap(c);
+  /* Coin purse FIRST (4 Dec 2026, Paul): the purse sits at the top
+     of the Inventory tab, above the carrying line and the item list. */
   var invHtml="<section class='panel'><h2>Inventory &amp; coin purse</h2>"+
+  "<h3>Coin purse</h3><div style='display:grid;grid-template-columns:repeat(5,1fr);gap:8px'>"+
+  numField("PP","coins.pp",c.coins.pp)+numField("GP","coins.gp",c.coins.gp)+numField("EP","coins.ep",c.coins.ep)+numField("SP","coins.sp",c.coins.sp)+numField("CP","coins.cp",c.coins.cp)+"</div>"+
   "<p class='small-txt "+(tw>cap?"":"muted")+"' style='"+(tw>cap?"color:var(--bad);font-weight:700":"")+"'>Carrying "+tw+" lb of "+cap+" lb capacity (STR × 15)"+(tw>cap?" — encumbered!":"")+"</p>";
   if(c.inventory.length){
     invHtml+="<table><thead><tr><th>Item</th><th>Qty</th><th>Weight (lb)</th><th></th></tr></thead><tbody>";
@@ -880,9 +909,7 @@ function renderSheet(){
     });
     invHtml+="</tbody></table>";
   } else invHtml+="<p class='muted small-txt'>Inventory is empty.</p>";
-  invHtml+="<button class='small mt' id='addItem'>+ Add item</button><span class='small-txt muted' style='margin-left:8px'>Browse SRD weapons, armour &amp; gear, or add a custom item.</span>"+
-  "<h3>Coin purse</h3><div style='display:grid;grid-template-columns:repeat(5,1fr);gap:8px'>"+
-  numField("PP","coins.pp",c.coins.pp)+numField("GP","coins.gp",c.coins.gp)+numField("EP","coins.ep",c.coins.ep)+numField("SP","coins.sp",c.coins.sp)+numField("CP","coins.cp",c.coins.cp)+"</div></section>";
+  invHtml+="<button class='small mt' id='addItem'>+ Add item</button><span class='small-txt muted' style='margin-left:8px'>Browse SRD weapons, armour &amp; gear, or add a custom item.</span></section>";
   /* ---- Features (locked by default, one Edit per subsection) ---- */
   var ftLocked=isLocked(c,"features"), pfLocked=isLocked(c,"proficiencies"), ntLocked=isLocked(c,"notes");
   var lfLocked=isLocked(c,"limitedFeatures"), stLocked=isLocked(c,"story");
@@ -928,6 +955,108 @@ function renderSheet(){
   });
   $("viewSheet").innerHTML=h;
   bindSheet(c);
+}
+
+/* ---- Spell details popup (4 Dec 2026, Paul) ---- */
+/* Full spell descriptions open as a modal popup, not inline
+   expansion: tap Details on a spell row, read the full text plus
+   the spell's key facts, close and you are back on the Spells tab
+   exactly where you were. The sheet itself stores only a name,
+   level, prepared flag and short notes per spell — the full text
+   comes from the SRD via dnd5eapi.co (same source the Reference
+   tab uses), matched by name against the local SRD list. Homebrew
+   spells show the description stored in the homebrew list. A spell
+   with no match in either place shows its notes and says so
+   honestly rather than inventing text — about a quarter of the six
+   characters' spells are non-SRD (Xanathar's / Tasha's / PHB spells
+   outside the SRD, item-granted copies with "(...)" suffixes, or
+   homebrew), so the popup's fallback path is a normal case, not an
+   error. Suffixes are stripped for the SRD match, so "Augury
+   (Dendrar's Circlet)" still finds Augury. */
+var spellDetailCache={};
+var spellDetailFor=null;
+function srdSpellIndexFor(name){
+  if(!window.SRD_DATA||!window.SRD_DATA.SPELLS_2014) return null;
+  var norm=function(s){return String(s||"").trim().toLowerCase().replace(/\s*\(.*\)\s*$/,"");};
+  var n=norm(name);
+  var list=window.SRD_DATA.SPELLS_2014;
+  for(var i=0;i<list.length;i++) if(norm(list[i][0])===n) return i;
+  return null;
+}
+function spellDetailHtml(c,sp,detail){
+  /* detail: {title, facts, bodyHtml, source} or null while loading. */
+  var h="<h2 class='serif' style='margin-top:0'>"+esc(sp.name)+"</h2>";
+  h+="<p class='small-txt muted'>"+(+sp.level===0?"Cantrip":"Level "+sp.level)+"</p>";
+  if(!detail){
+    h+="<p>Loading full description…</p>";
+  } else {
+    if(detail.facts) h+="<p class='small-txt'>"+detail.facts+"</p>";
+    h+=detail.bodyHtml;
+    if(detail.source) h+="<p class='small-txt muted'>"+esc(detail.source)+"</p>";
+  }
+  if(sp.notes) h+="<p class='small-txt'><strong>Your notes:</strong> "+esc(sp.notes)+"</p>";
+  h+="<div style='display:flex;justify-content:flex-end;margin-top:14px'><button id='spellDetailClose'>Close</button></div>";
+  return h;
+}
+function showSpellDetailModal(c,sp,detail){
+  $("modalBox").className="modal wide";
+  showModal(spellDetailHtml(c,sp,detail));
+  var b=$("spellDetailClose");
+  if(b) b.onclick=function(){closeModal();};
+}
+function openSpellDetail(c,sp){
+  if(!c||!sp) return;
+  spellDetailFor=sp.id||sp.name;
+  /* Homebrew first: a homebrew spell carries its own description. */
+  var hb=null;
+  try{ if(typeof hbByName==="function") hb=hbByName("spells",sp.name); }catch(e){}
+  if(hb){
+    showSpellDetailModal(c,sp,{
+      facts:(+sp.level===0?"Cantrip":"Level "+sp.level)+" · Homebrew"+(hb.school?" · "+esc(hb.school):""),
+      bodyHtml:"<p>"+esc(hb.description||"No description.")+"</p>",
+      source:"Homebrew spell"
+    });
+    return;
+  }
+  var idx=srdSpellIndexFor(sp.name);
+  if(idx===null){
+    showSpellDetailModal(c,sp,{
+      facts:null,
+      bodyHtml:"<p>No full description available — this spell isn't in the SRD spell list, so only the short notes above are stored for it.</p>",
+      source:null
+    });
+    return;
+  }
+  var apiIdx=window.SRD_DATA.SPELLS_2014[idx][2];
+  if(spellDetailCache[apiIdx]){
+    showSpellDetailModal(c,sp,spellDetailCache[apiIdx]);
+    return;
+  }
+  /* Loading state first; the fetch fills it in if the popup is
+     still open on this spell. */
+  showSpellDetailModal(c,sp,null);
+  var base="https://www.dnd5eapi.co/api/2014";
+  try{ if(typeof apiBase==="function") base=apiBase(); }catch(e){}
+  var me=sp.id||sp.name;
+  fetch(base+"/spells/"+apiIdx).then(function(r){return r.json();}).then(function(d){
+    var facts=[];
+    if(d.casting_time) facts.push("Casting time: "+esc(d.casting_time));
+    if(d.range) facts.push("Range: "+esc(d.range));
+    if(d.components&&d.components.length) facts.push("Components: "+esc(d.components.join(", "))+(d.material?" ("+esc(d.material)+")":""));
+    if(d.duration) facts.push("Duration: "+esc(d.duration));
+    if(d.school&&d.school.name) facts.push("School: "+esc(d.school.name));
+    var body=(d.desc?d.desc.map(function(p){return "<p>"+esc(p)+"</p>";}).join(""):"<p class='muted'>No description in the SRD entry.</p>");
+    if(d.higher_level&&d.higher_level.length) body+="<p><strong>At higher levels:</strong> "+esc(d.higher_level.join(" "))+"</p>";
+    var detail={facts:facts.length?facts.join(" · "):null,bodyHtml:body,source:"SRD via dnd5eapi.co"};
+    spellDetailCache[apiIdx]=detail;
+    if(spellDetailFor===me&&$("modalBg").className.indexOf("open")>=0) showSpellDetailModal(c,sp,detail);
+  }).catch(function(){
+    if(spellDetailFor===me&&$("modalBg").className.indexOf("open")>=0) showSpellDetailModal(c,sp,{
+      facts:null,
+      bodyHtml:"<p>Couldn't load the full description — check your connection and try again.</p>",
+      source:null
+    });
+  });
 }
 
 function logHtml(c){

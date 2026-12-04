@@ -831,7 +831,41 @@ async function doAction(s, c, ctx) {
       break;
     case 'cast':
       s.switchTab('spells');
+      if (a.level !== undefined) {
+        // Upcast: pick the level in the cast-at-level select beside
+        // this spell's Cast button before clicking it.
+        var sels = s.doc.querySelectorAll('[data-castlevel]');
+        var sel = sels.find(function (x) { return x.getAttribute('data-castlevel') === String(a.index); });
+        if (!sel) throw new Error('cast: no cast-level select for spell index ' + a.index);
+        var done = false;
+        sel.children.forEach(function (opt) {
+          if (opt.tag !== 'option') return;
+          var v = opt.attrs.value !== undefined ? opt.attrs.value : opt.textContent.trim();
+          opt._selected = (v === String(a.level));
+          if (opt._selected) done = true;
+        });
+        if (!done) throw new Error('cast: no level ' + a.level + ' option for spell index ' + a.index);
+      }
       s.clickData('data-cast', String(a.index));
+      break;
+    case 'spell-details':
+      s.switchTab('spells');
+      s.clickData('data-spelldetails', String(a.index));
+      break;
+    case 'spell-details-close': {
+      var closeBtn = s.doc.getElementById('spellDetailClose');
+      if (!closeBtn) throw new Error('spell-details-close: no Close button in the open modal');
+      closeBtn.click();
+      break;
+    }
+    case 'spell-details-cycle':
+      // Open a spell's details popup, then close it: the sheet must
+      // come back exactly as it was.
+      s.switchTab('spells');
+      s.clickData('data-spelldetails', String(a.index));
+      var cycleClose = s.doc.getElementById('spellDetailClose');
+      if (!cycleClose) throw new Error('spell-details-cycle: no Close button in the open modal');
+      cycleClose.click();
       break;
     case 'slot-toggle':
       // Handled in runCase: slot pips share data-slot per level, so the
@@ -863,6 +897,9 @@ async function doAction(s, c, ctx) {
       break;
     case 'long-rest':
       s.clickById('shLong');
+      break;
+    case 'back-to-roster':
+      s.clickById('shBack');
       break;
     case 'display':
       if (a.tab) s.switchTab(a.tab);
@@ -945,6 +982,17 @@ async function doAction(s, c, ctx) {
       s.switchTab('features');
       s.clickData('data-featurerestore', String(a.index));
       break;
+    case 'feature-use-restore-use': {
+      // Paul's bug (4 Dec 2026): Use, then +1 back, then Use again —
+      // the second Use must spend a use. Each click re-queries the
+      // button: the sheet re-renders after every click, so the
+      // handler must find the fresh button, not a stale node.
+      s.switchTab('features');
+      s.clickData('data-featureuse', String(a.index));
+      s.clickData('data-featurerestore', String(a.index));
+      s.clickData('data-featureuse', String(a.index));
+      break;
+    }
     case 'feature-add-preset':
       s.switchTab('features');
       setSelectValue(s, 'featurePreset', a.preset);
@@ -2238,6 +2286,69 @@ async function syncOrphanAfterAdopt(ctx) {
   ctx.actual = {
     serverRolls: (syncServerChars(ctx, 'Test Fighter').diceLog || []).length,
     localRolls: (syncCharByName(a, 'Test Fighter').diceLog || []).length,
+    serverRev: fc.store.party.serverRev,
+  };
+}
+
+// Feature Use / +1 back / Use at human pace (Paul's bug, 4 Dec 2026):
+// the second Use must spend a use. Unlike the UI case (which only
+// drives the local handlers), this runs the real flush + adopt
+// between clicks: each click's flush lands on the fake-cloud server
+// before the next click, so a merge/prune/drain fault in that
+// sequence shows up in the server state, not just the local one.
+async function syncFeatureUseRestoreUse(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('features');
+  a.clickData('data-featureuse', '0');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.limitedFeatures && f.limitedFeatures[0] && f.limitedFeatures[0].used === 1 ? true : null;
+  }, 8000, 'server Rage to reach 1 used after the first Use');
+  a.clickData('data-featurerestore', '0');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.limitedFeatures && f.limitedFeatures[0] && f.limitedFeatures[0].used === 0 ? true : null;
+  }, 8000, 'server Rage to return to 0 used after +1 back');
+  await sleep(300); // let the restore's adopt settle
+  a.clickData('data-featureuse', '0');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.limitedFeatures && f.limitedFeatures[0] && f.limitedFeatures[0].used === 1 ? true : null;
+  }, 8000, 'server Rage to reach 1 used after the second Use');
+  await sleep(300); // let the second Use's adopt settle
+  var serverF = syncServerChars(ctx, 'Test Fighter');
+  var localF = syncCharByName(a, 'Test Fighter');
+  ctx.actual = {
+    serverUsed: serverF.limitedFeatures[0].used,
+    localUsed: localF.limitedFeatures[0].used,
+    serverRev: fc.store.party.serverRev,
+  };
+}
+
+// Rapid-click variant of the same bug: all three clicks land inside
+// one 800ms debounce window, so one batch [Use, Restore, Use] is
+// flushed and adopted together. The human-pace scenario above covers
+// separate flushes; this covers the single-batch path.
+async function syncFeatureUseRestoreUseRapid(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('features');
+  a.clickData('data-featureuse', '0');
+  a.clickData('data-featurerestore', '0');
+  a.clickData('data-featureuse', '0');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.limitedFeatures && f.limitedFeatures[0] && f.limitedFeatures[0].used === 1 ? true : null;
+  }, 8000, 'server Rage to reach 1 used after the rapid Use/Restore/Use');
+  await sleep(300); // let the batch's adopt settle
+  var serverF = syncServerChars(ctx, 'Test Fighter');
+  var localF = syncCharByName(a, 'Test Fighter');
+  ctx.actual = {
+    serverUsed: serverF.limitedFeatures[0].used,
+    localUsed: localF.limitedFeatures[0].used,
     serverRev: fc.store.party.serverRev,
   };
 }
@@ -4924,6 +5035,8 @@ var SYNC_SCENARIOS = {
   'sync-rolls-shared': syncRollsShared,
   'sync-rolls-dedupe': syncRollsDedupe,
   'sync-orphan-after-adopt': syncOrphanAfterAdopt,
+  'sync-feature-use-restore-use': syncFeatureUseRestoreUse,
+  'sync-feature-use-restore-use-rapid': syncFeatureUseRestoreUseRapid,
   'sync-rebind-remote-edit': syncRebindRemoteEdit,
   'sync-status-readout': syncStatusReadout,
   'sync-roster-loading-local': syncRosterLoadingLocal,
@@ -5705,6 +5818,43 @@ async function runCase(code, c) {
       else if (i2 === -1) fail('panel order: ' + fmt(pair[1]) + ' not found in the ' + e.panelOrder.panel + ' panel');
       else if (i1 >= i2) fail('panel order: expected ' + fmt(pair[0]) + ' before ' + fmt(pair[1]) + ' in the ' + e.panelOrder.panel + ' panel');
     });
+  }
+  if (e.docTitle !== undefined) {
+    var title = s.runInCtx('document.title');
+    result.actual.docTitle = title;
+    if (title !== e.docTitle) fail('tab title: expected ' + fmt(e.docTitle) + ', found ' + fmt(title));
+  }
+  if (e.domAbsent) {
+    e.domAbsent.forEach(function (sel) {
+      var nodes = s.doc.querySelectorAll(sel);
+      if (nodes.length) fail('DOM: expected no element matching ' + fmt(sel) + ', found ' + nodes.length);
+    });
+  }
+  if (e.domPresent) {
+    e.domPresent.forEach(function (sel) {
+      var nodes = s.doc.querySelectorAll(sel);
+      if (!nodes.length) fail('DOM: expected an element matching ' + fmt(sel) + ', found none');
+    });
+  }
+  if (e.modalDisplay) {
+    var modalBox = s.doc.getElementById('modalBox');
+    var modalText = modalBox ? modalBox.textContent.replace(/\s+/g, ' ') : '';
+    e.modalDisplay.forEach(function (sub) {
+      if (modalText.indexOf(sub) === -1) fail('modal: expected to show ' + fmt(sub));
+    });
+  }
+  if (e.modalDisplayAbsent) {
+    var modalBox2 = s.doc.getElementById('modalBox');
+    var modalText2 = modalBox2 ? modalBox2.textContent.replace(/\s+/g, ' ') : '';
+    e.modalDisplayAbsent.forEach(function (sub) {
+      if (modalText2.indexOf(sub) !== -1) fail('modal: expected NOT to show ' + fmt(sub));
+    });
+  }
+  if (e.modalOpen !== undefined) {
+    var bg = s.doc.getElementById('modalBg');
+    var open = bg ? bg.className.indexOf('open') >= 0 : false;
+    result.actual.modalOpen = open;
+    if (open !== e.modalOpen) fail('modal: expected open=' + e.modalOpen + ', found ' + open);
   }
   if (e.spellGroups) {
     // Spells grouped by level: the .spell-group-h headers, in order,
