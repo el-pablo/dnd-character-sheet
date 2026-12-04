@@ -1313,7 +1313,7 @@ var CASES = [
       // Layout fix (4 Dec 2026): identity values tight under their
       // labels in read mode; hairline dividers between spell rows;
       // the summary bar wraps instead of scrolling sideways.
-      '.grid-head input[readonly], .grid-head2 input[readonly]{',
+      '.grid-head input[readonly]{',
       '.spell-item{border-bottom:1px solid var(--line); padding-bottom:6px}',
       '.quickbar{display:flex;flex-wrap:wrap;',
     ] } },
@@ -1333,6 +1333,16 @@ var CASES = [
     fixture: warlock({ inventory: [{ name: 'Rope', qty: 2, weight: 5 }] }), action: { type: 'display', tab: 'inventory' }, dice: [],
     expected: { domPresent: ["[data-tabpanel='inventory'] input[data-f='coins.gp']", "[data-tabpanel='inventory'] input[data-k='name']", "[data-tabpanel='inventory'] input[data-k='qty']"],
       cssContains: ['[data-tabpanel="inventory"] input{'] } },
+  { id: 'ux-identity-one-grid', group: 'read-mode', name: 'Identity grid: both rows share one 4-column grid, so Level / Background / Alignment / XP sit under the row-1 columns (4 Dec 2026 layout fix — two per-row grids staggered row 2 left with dead gaps)',
+    fixture: warlock(), action: { type: 'display' }, dice: [],
+    expected: { domPresent: [".grid-head input[data-f='name']", ".grid-head input[data-f='level']", ".grid-head input[data-f='xp']"],
+      domAbsent: ['.grid-head2'],
+      cssContains: ['.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px;row-gap:6px}'] } },
+  { id: 'ux-spellcasting-edit-attached', group: 'read-mode', name: 'Spellcasting block: the Edit button sits in the Spellcasting heading (attached to the section), not floating in the label gap; the first spell group follows tight under the block (4 Dec 2026 layout fix)',
+    fixture: warlock(), action: { type: 'display', tab: 'spells' }, dice: [],
+    expected: { domPresent: ["h3 [data-locktoggle='spellAbility']"],
+      domAbsent: ["label [data-locktoggle='spellAbility']"],
+      cssContains: ['.two + .spell-group-head{margin-top:6px}'] } },
 
   // ================= Fight mode + initiative tracker =================
   // Tiebreaks: highest initiative first; ties go to the higher Dex

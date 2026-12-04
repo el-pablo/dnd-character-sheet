@@ -133,8 +133,7 @@ label{font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:upperca
 .empty h2{margin:0 0 6px}
 /* Sheet layout */
 .sheet-head{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:var(--shadow);margin-bottom:14px}
-.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px}
-.grid-head2{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:10px}
+.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px;row-gap:6px}
 .cols{display:grid;grid-template-columns:340px 1fr;gap:14px;align-items:start}
 .col-stack{display:grid;gap:14px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
@@ -178,6 +177,10 @@ td input,td select{min-height:36px;padding:5px 7px}
 .spell-group-h{margin:14px 0 6px;font-size:15px}
 .spell-group-head{display:flex;align-items:center;gap:10px;margin:14px 0 6px}
 .spell-group-head .spell-group-h{margin:0}
+/* First spell group follows the Spellcasting block tight (4 Dec
+   2026, Paul — layout fix: the .two's 12px bottom margin plus this
+   head's 14px top margin left a dead gap before Cantrips). */
+.two + .spell-group-head{margin-top:6px}
 .spell-group{display:grid;gap:4px}
 /* Spell rows: a hairline divider between rows (4 Dec 2026, Paul —
    without one the list reads as random wording). Each row + its
@@ -284,11 +287,10 @@ textarea[readonly]:hover, textarea[readonly]:focus{
    own label, left-aligned to it, with no box height around it.
    Edit mode (unlocked) is untouched — the boxes still anchor the
    values there. */
-.grid-head input[readonly], .grid-head2 input[readonly]{
+.grid-head input[readonly]{
   text-align:left; padding:2px 0; min-height:0;
 }
-.grid-head label, .grid-head2 label{margin-bottom:2px}
-.grid-head2{margin-top:6px}
+.grid-head label{margin-bottom:2px}
 .lock-btn{white-space:nowrap}
 @media (max-width:560px){
   .sheet-nav{top:50px}
@@ -299,7 +301,6 @@ textarea[readonly]:hover, textarea[readonly]:focus{
 @media (max-width:860px){
   .cols{grid-template-columns:1fr}
   .grid-head{grid-template-columns:1fr 1fr}
-  .grid-head2{grid-template-columns:1fr 1fr}
   .abilities{grid-template-columns:repeat(3,1fr)}
   .stats-lower{grid-template-columns:1fr}
   .stats-abilities .abilities{grid-template-columns:repeat(3,1fr)}

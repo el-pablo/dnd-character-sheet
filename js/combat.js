@@ -614,9 +614,12 @@ function renderSheet(){
     "<button class='small' id='shInit'>⚔ Roll initiative</button>"+
     "<button class='small' id='shFight'>"+(fightMode?"End combat":"⚔ Fight mode")+"</button></div>"+
     (fightMode?"<div class='fight-badge'>⚔ FIGHT MODE — "+(combat.active&&!combat.started?"waiting for initiative":"Round "+combat.round)+"</div>":"")+
+    /* One shared 4-column grid for both identity rows (4 Dec 2026,
+       Paul — layout fix: two separate grids sized their columns
+       per-row, so row 2 staggered left of row 1 with dead gaps.
+       One grid keeps every row-2 value under its row-1 column. */
     "<div class='grid-head'>"+
     field("Character name","name",c.name,"text",idLocked?"readonly":"")+field("Class","className",c.className,"text",idLocked?"readonly":"")+field("Race / species","race",c.race,"text",idLocked?"readonly":"")+field("Player","player",c.player,"text",idLocked?"readonly":"")+
-    "</div><div class='grid-head2'>"+
     numField("Level","level",c.level,"min='1' max='20'"+(idLocked?" readonly":""))+field("Background","background",c.background,"text",idLocked?"readonly":"")+field("Alignment","alignment",c.alignment,"text",idLocked?"readonly":"")+numField("XP","xp",c.xp,idLocked?" readonly":"")+
     "</div>"+
     "<div class='ability-strip'>";
@@ -834,8 +837,13 @@ function renderSheet(){
      The +/− max-slot adjusters moved into the group headers too,
      edit mode only. The list with Cast follows below. */
   var spellsHtml="<section class='panel'><h2>Spells "+lockBtn(c,"spells")+"</h2>";
-  spellsHtml+="<h3>Spellcasting</h3>"+
-  "<div class='two mb'><div><label>Spellcasting ability "+lockBtn(c,"spellAbility")+"</label><select data-f='spellcastingAbility'"+(spAbLocked?" disabled":"")+">"+ABILITIES.map(function(p){return "<option value='"+p[0]+"' "+(c.spellcastingAbility===p[0]?"selected":"")+">"+ABILITY_FULL[p[0]]+"</option>";}).join("")+"</select></div>"+
+  /* The spellAbility Edit button lives in the Spellcasting heading
+     (4 Dec 2026, Paul — layout fix: inside the ability label it
+     floated right into the gap between the two columns, detached
+     from both fields). The .two has no bottom margin: the first
+     spell-group head follows tight (see .two + .spell-group-head). */
+  spellsHtml+="<h3>Spellcasting "+lockBtn(c,"spellAbility")+"</h3>"+
+  "<div class='two'><div><label>Spellcasting ability</label><select data-f='spellcastingAbility'"+(spAbLocked?" disabled":"")+">"+ABILITIES.map(function(p){return "<option value='"+p[0]+"' "+(c.spellcastingAbility===p[0]?"selected":"")+">"+ABILITY_FULL[p[0]]+"</option>";}).join("")+"</select></div>"+
   "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>";
   if(c.spells.length){
     /* Grouped by level, in level order, only levels present. Each
