@@ -904,6 +904,19 @@ async function doAction(s, c, ctx) {
     case 'display':
       if (a.tab) s.switchTab(a.tab);
       break;
+    case 'unlock-section': {
+      // Open a section for editing the way a player would: tap its
+      // Edit button. The section re-renders unlocked (borders back).
+      // Throws if the section is not locked — the button would say
+      // Done, and clicking it would lock instead of unlock.
+      if (a.tab) s.switchTab(a.tab);
+      var unlockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var unlockBtn = unlockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === a.section; });
+      if (!unlockBtn) throw new Error('lock button not found: ' + a.section);
+      if (unlockBtn.textContent.indexOf('Edit') === -1) throw new Error('section ' + a.section + ' is not locked (button says ' + unlockBtn.textContent.trim() + ')');
+      unlockBtn.click();
+      break;
+    }
     case 'skill-prof-cycle': {
       // Skills are locked by default once set; tap Edit first, as a
       // player would, then cycle the proficiency dot.
@@ -5841,6 +5854,26 @@ async function runCase(code, c) {
       if (!nodes.length) fail('DOM: expected an element matching ' + fmt(sel) + ', found none');
     });
   }
+  if (e.cssContains) {
+    // The fake DOM has no layout engine, so a stylesheet rule can
+    // only be pinned by its text. code.css is the shipped
+    // css/style.css from the tree under test (local disk or the live
+    // deployment), loaded in main().
+    e.cssContains.forEach(function (sub) {
+      if (!code.css || code.css.indexOf(sub) === -1) fail('stylesheet: expected css/style.css to contain ' + fmt(sub));
+    });
+  }
+  if (e.readonlyInputs) {
+    // An input's value can contain spaces, which the fake DOM's
+    // selector engine cannot express (it splits selectors on
+    // whitespace) — so a readonly input is pinned by its value here
+    // instead of by a domPresent selector.
+    var roInputs = s.doc.querySelectorAll('input[readonly]');
+    e.readonlyInputs.forEach(function (v) {
+      var found = roInputs.some(function (n) { return n.attrs.value === v; });
+      if (!found) fail('DOM: expected a readonly input with value ' + fmt(v) + ', found none');
+    });
+  }
   if (e.modalDisplay) {
     var modalBox = s.doc.getElementById('modalBox');
     var modalText = modalBox ? modalBox.textContent.replace(/\s+/g, ' ') : '';
@@ -6018,6 +6051,15 @@ async function main() {
     process.exit(2);
   }
   console.log('Sheet source: ' + code.source);
+  // The stylesheet, for cases that pin the read-mode CSS rules (see
+  // e.cssContains below). Same failure mode as the code load: if it
+  // cannot be read, the run cannot say anything, so fail hard.
+  try {
+    code.css = await harness.loadSheetCss(target);
+  } catch (e) {
+    console.error('FATAL: could not load the stylesheet: ' + e.message);
+    process.exit(2);
+  }
   var runCases = onlyFilter ? CASES.filter(function (c) { return c.id.indexOf(onlyFilter) !== -1; }) : CASES;
   if (onlyFilter) console.log('Only: cases whose id contains "' + onlyFilter + '" (' + runCases.length + ' of ' + CASES.length + ')');
   console.log('Cases: ' + runCases.length + '\n');

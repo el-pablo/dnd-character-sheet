@@ -248,7 +248,31 @@ button.qb-pill{cursor:pointer}
 .picker-row .pmeta b{color:var(--ink)}
 /* Quick weapon rolls: always-visible sticky row under the summary bar.
    Horizontally scrollable, 44px+ tap targets, for mid-combat rolling. */
-input[readonly]{background:var(--card2)}
+/* Read mode (4 Dec 2026, Paul): during play the sheet should read
+   like a document, not a form. Locked fields — and the Inventory
+   tab, which has no section lock — lose the heavy form border and
+   read as plain text; the edit border returns on hover/focus (so a
+   field still hints it is editable) and whenever its section is
+   unlocked for editing. Gameplay controls (HP inputs, Cast/Use
+   buttons, slot pips, dice buttons, the spell search) keep their
+   styling. */
+input[readonly], select:disabled, textarea[readonly]{
+  background:transparent; border-color:transparent; box-shadow:none;
+}
+input[readonly]:hover, input[readonly]:focus,
+select:disabled:hover,
+textarea[readonly]:hover, textarea[readonly]:focus{
+  background:var(--input); border-color:var(--line2);
+}
+/* Inventory has no section lock (always editable — gameplay), so its
+   fields get the same read treatment unconditionally; hover/focus
+   shows the edit border, exactly as for locked fields above. */
+[data-tabpanel="inventory"] input{
+  background:transparent; border-color:transparent; box-shadow:none;
+}
+[data-tabpanel="inventory"] input:hover, [data-tabpanel="inventory"] input:focus{
+  background:var(--input); border-color:var(--line2);
+}
 .lock-btn{white-space:nowrap}
 @media (max-width:560px){
   .sheet-nav{top:50px}

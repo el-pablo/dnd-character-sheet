@@ -1285,6 +1285,40 @@ var CASES = [
     fixture: warlock(), action: { type: 'tab-switch', tabs: ['stats', 'combat', 'spells', 'inventory', 'features', 'log', 'stats'] }, dice: [],
     expected: { scrollCalls: 0, display: ['Ability scores'] } },
 
+  // ================= Read mode: locked fields read as plain text =================
+  // 4 Dec 2026, Paul: during play the sheet should read like a
+  // document (D&D Beyond), not a form. Locked fields lose the heavy
+  // form border (css/style.css read-mode rules); the edit border
+  // returns on hover/focus and when the section is unlocked. The fake
+  // DOM has no layout engine, so the stylesheet rules are pinned by
+  // their text (e.cssContains) and the DOM side by the readonly /
+  // disabled attributes the rules key on.
+  { id: 'ux-readmode-css', group: 'read-mode', name: 'Read mode: the stylesheet carries the borderless rules for locked fields and for the Inventory tab (4 Dec 2026)',
+    fixture: warlock(), action: { type: 'display' }, dice: [],
+    expected: { cssContains: [
+      'input[readonly], select:disabled, textarea[readonly]{',
+      'background:transparent; border-color:transparent; box-shadow:none;',
+      'input[readonly]:hover, input[readonly]:focus,',
+      '[data-tabpanel="inventory"] input{',
+      '[data-tabpanel="inventory"] input:hover, [data-tabpanel="inventory"] input:focus{',
+    ] } },
+  { id: 'ux-readmode-locked-readonly', group: 'read-mode', name: 'Read mode: locked identity and ability fields render readonly, so the borderless rules apply — while HP stays editable (a play control, deliberately bordered) (4 Dec 2026)',
+    fixture: warlock(), action: { type: 'display' }, dice: [],
+    expected: { domPresent: ["input[readonly][data-f='name']", "input[readonly][data-f='level']", "input[readonly][data-f='abilities.str']", "input[readonly][data-f='abilities.cha']"],
+      domAbsent: ["input[readonly][data-f='hp.current']", "input[readonly][data-f='hp.max']"] } },
+  { id: 'ux-readmode-locked-spells', group: 'read-mode', name: 'Read mode: locked spell fields render readonly, the spellcasting select disabled, and the derived DC display readonly (4 Dec 2026)',
+    fixture: warlock(), action: { type: 'display', tab: 'spells' }, dice: [],
+    expected: { domPresent: ["[data-tabpanel='spells'] input[readonly][data-k='name']", "[data-tabpanel='spells'] select[disabled][data-f='spellcastingAbility']"],
+      readonlyInputs: ['DC 15 · attack +7'] } },
+  { id: 'ux-readmode-unlocked-editable', group: 'read-mode', name: 'Read mode: unlocking the Abilities section makes its fields editable again (no readonly) while Identity stays locked (4 Dec 2026)',
+    fixture: warlock(), action: { type: 'unlock-section', section: 'abilities' }, dice: [],
+    expected: { domPresent: ["input[data-f='abilities.str']", "input[readonly][data-f='name']"],
+      domAbsent: ["input[readonly][data-f='abilities.str']", "input[readonly][data-f='abilities.cha']"] } },
+  { id: 'ux-readmode-inventory', group: 'read-mode', name: 'Read mode: the Inventory tab has no section lock, so its coin purse and item fields get the borderless treatment unconditionally (4 Dec 2026)',
+    fixture: warlock({ inventory: [{ name: 'Rope', qty: 2, weight: 5 }] }), action: { type: 'display', tab: 'inventory' }, dice: [],
+    expected: { domPresent: ["[data-tabpanel='inventory'] input[data-f='coins.gp']", "[data-tabpanel='inventory'] input[data-k='name']", "[data-tabpanel='inventory'] input[data-k='qty']"],
+      cssContains: ['[data-tabpanel="inventory"] input{'] } },
+
   // ================= Fight mode + initiative tracker =================
   // Tiebreaks: highest initiative first; ties go to the higher Dex
   // modifier, then the higher d20 roll.
