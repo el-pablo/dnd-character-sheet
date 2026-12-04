@@ -2429,6 +2429,208 @@ async function syncRebindRemoteEdit(ctx) {
   };
 }
 
+// Toast misfire (Paul, 4 Dec 2026): single browser A does an OWN
+// HP edit on the open Fighter. The flush adopt must not toast and must
+// keep the open character object. The probe also reports the first
+// JSON difference between the local and server copies, so a failure
+// names the mechanism (key order, server normalisation, log entry).
+// Toast visibility is measured by the toast element's class ('toast
+// show' = visible), NOT its text: getToast() reads textContent, which
+// keeps the last toast's text long after it auto-hides (3.4s).
+function firstJsonDiffKey(local, server) {
+  var lj = JSON.stringify(local), sj = JSON.stringify(server);
+  if (lj === sj) return 'same';
+  var lk = Object.keys(local), sk = Object.keys(server);
+  if (lk.join(',') !== sk.join(',')) {
+    var sameSet = lk.length === sk.length && lk.every(function (k) { return sk.indexOf(k) !== -1; });
+    if (sameSet) return 'ORDER-ONLY top-level';
+  }
+  for (var i = 0; i < lk.length; i++) {
+    if (JSON.stringify(local[lk[i]]) !== JSON.stringify(server[lk[i]])) return lk[i];
+  }
+  return 'ORDER-ONLY nested?';
+}
+function toastVisible(s) {
+  // A VISIBLE "Sheet refreshed" toast: the element's class ('toast
+  // show') AND its text. Text alone is not enough — getToast() keeps
+  // the last toast's text after it auto-hides, and the text alone
+  // cannot tell a refresh toast from a roll toast (logRoll toasts
+  // every roll/cast, e.g. 'Eldritch Blast (cantrip)', for 3.4s).
+  try {
+    var cls = s.runInCtx("document.getElementById('toast').className") || '';
+    if (cls.indexOf('show') === -1) return false;
+    return (s.getToast() || '').indexOf('Sheet refreshed') === 0;
+  } catch (e) { return null; }
+}
+async function syncToastNoRefreshOnOwnWrites(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(4000);
+  var visibleBefore = toastVisible(a);
+  var textBefore = a.getToast();
+  a.runInCtx('window.__probeBefore = activeChar();');
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('combat');
+  a.setInputValue('hpAmtC', 5);
+  a.clickById('hpDamageC');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 39 ? true : null;
+  }, 8000, 'server party to hold A\'s damage (Fighter 39 HP)');
+  await sleep(500);
+  var localF = syncCharByName(a, 'Test Fighter');
+  var serverF = syncServerChars(ctx, 'Test Fighter');
+  var ownHpActual = {
+    visibleBefore: visibleBefore,
+    textBeforeHasRefresh: (textBefore || '').indexOf('Sheet refreshed') === 0,
+    visibleAfterOwnEdit: toastVisible(a),
+    textAfterHasRefresh: (a.getToast() || '').indexOf('Sheet refreshed') === 0,
+    identityKept: a.runInCtx('window.__probeBefore === activeChar()'),
+    diffKey: firstJsonDiffKey(localF, serverF),
+    aHp: (localF.hp || {}).current,
+    serverHp: (serverF.hp || {}).current,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+  // Phase 2 (cast): the Warlock casts a cantrip (local-only "—" entry)
+  // and a levelled spell (slot spend -> flush). The cast announcements
+  // never reach the server, so the local Warlock differs from the
+  // server copy by its diceLog alone — does the flush adopt replace
+  // the open character and toast?
+  await sleep(4000);
+  a.runInCtx('window.__probeWarlock = null;');
+  syncOpenSheet(a, 'Test Warlock');
+  a.runInCtx('window.__probeWarlock = activeChar();');
+  a.switchTab('spells');
+  a.clickData('data-cast', '0'); // Eldritch Blast (cantrip)
+  a.clickData('data-cast', '2'); // Hunger of Hadar (level 3, slot spend)
+  try {
+    await waitFor(function () {
+      var w = syncServerChars(ctx, 'Test Warlock');
+      return w && w.spellSlots && w.spellSlots['3'] && w.spellSlots['3'].used === 2 ? true : null;
+    }, 8000, 'server Warlock to hold the slot spend');
+  } catch (e) { /* fall through to the actuals below */ }
+  await sleep(500);
+  var localW = syncCharByName(a, 'Test Warlock');
+  var serverW = syncServerChars(ctx, 'Test Warlock');
+  ctx.actual = ownHpActual;
+  ctx.actual.visibleAfterCast = toastVisible(a);
+  ctx.actual.identityKeptWarlock = a.runInCtx('window.__probeWarlock === activeChar()');
+  ctx.actual.warlockDiffKey = firstJsonDiffKey(localW, serverW);
+  ctx.actual.aLocalLog = (localW.diceLog || []).length;
+  ctx.actual.serverLog = (serverW.diceLog || []).length;
+  ctx.actual.serverSlots3Used = ((serverW.spellSlots || {})['3'] || {}).used;
+  ctx.actual.serverRev = fc.store.party ? fc.store.party.serverRev : null;
+  // Phase 3 (persistence): the cast announcements stay in the local
+  // log, so does a LATER own HP edit on the Warlock also toast? The
+  // log is poisoned until the entries age out (cap 60) — if so, the
+  // toast fires on essentially every action after a cast.
+  await sleep(4000);
+  a.runInCtx('window.__probeWarlock2 = activeChar();');
+  a.switchTab('combat');
+  a.setInputValue('hpAmtC', 5);
+  a.clickById('hpDamageC');
+  await waitFor(function () {
+    var p = fc.store.party;
+    return p && p.serverRev === 4 ? true : null;
+  }, 8000, 'server party to reach rev 4 after the post-cast damage');
+  await sleep(500);
+  ctx.actual.visibleAfterPostCastHp = toastVisible(a);
+  ctx.actual.identityKeptWarlock2 = a.runInCtx('window.__probeWarlock2 === activeChar()');
+  ctx.actual.warlockTemp = ((syncCharByName(a, 'Test Warlock').hp) || {}).temp;
+  ctx.actual.serverRev = fc.store.party ? fc.store.party.serverRev : null;
+}
+
+// Toast misfire follow-up (review of PR #10, 4 Dec 2026): the
+// not-typing path of requestSheetRender used to OVERWRITE the
+// pending silent flag with the new request's flag, so a silent
+// render request arriving while a genuine remote toast was still
+// pending from a deferred render swallowed the remote toast. The
+// flag must AND across requests: a pending render stays silent
+// only while EVERY request behind it was silent. Drive it end to
+// end: A types in Notes while B damages the open Warlock (remote
+// adopt deferred), A blurs WITHOUT committing (no change event, so
+// no flush), then A casts a cantrip (local-only log entry, no
+// flush) and rolls a d20 (numeric entry, flushes) — the flush
+// adopt is silent (local differs from the server only by the
+// cantrip entry) but must not silence the pending remote toast.
+// Tab switches only toggle panels, and the cast/roll only call
+// renderSheetLogOnly, so nothing clears the pending render on
+// the way. FAILS on the pre-fix tree: the silent flush renders
+// without toasting (toastShowsRefresh false).
+async function syncToastRemoteSurvivesSilentRender(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  // A opens the Warlock and focuses the Notes textarea, typing an
+  // uncommitted value (no change event yet — exactly like a player
+  // mid-sentence). The Warlock's notes start empty, so the section
+  // is unlocked and the textarea is rendered. Wait out the load
+  // toast first (3.4s auto-hide): opening the sheet toasts on the
+  // pre-fix tree (first-adopt misfire), and the case must measure
+  // only what its own adopts do — same 4s settle as the toast
+  // case above.
+  syncOpenSheet(a, 'Test Warlock');
+  await sleep(4000);
+  var visibleBefore = toastVisible(a);
+  var notes = a.doc.querySelectorAll("[data-f='notes']");
+  if (!notes.length) throw new Error('notes textarea not found');
+  var ta = notes[0];
+  var typed = 'Sworn to the road, whatever the cost.';
+  ta.value = typed;
+  ta.focus();
+  // B (DM) deals 7 damage (temp 5 absorbs 5, HP 32 -> 30); A ticks
+  // while still typing.
+  syncDmDamage(b, 'Test Warlock', 7);
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.hp && w.hp.current === 30 ? true : null;
+  }, 8000, 'server party to hold B\'s damage (Warlock 30 HP)');
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(100);
+  // The tick must NOT have re-rendered: the same textarea node is
+  // still in the DOM, still focused, still holding the text — and
+  // the remote toast is pending, not shown.
+  var deferred = a.doc.querySelectorAll("[data-f='notes']")[0] === ta
+    && a.runInCtx('document.activeElement && document.activeElement.tagName === "TEXTAREA"')
+    && ta.value === typed;
+  // Blur WITHOUT committing: a real browser fires change on blur
+  // only if the value changed, and the harness dispatches change
+  // explicitly — so a bare blur moves focus (no longer typing)
+  // without flushing the deferred render.
+  ta.blur();
+  await sleep(100);
+  // Cast a cantrip: a local-only log entry ("—", never sent), no
+  // flush, no re-render (renderSheetLogOnly only). Then roll a d20:
+  // a numeric entry, so the flush fires 800ms later and its adopt
+  // is silent — local differs from the server only by the cantrip
+  // entry. Tab switches only toggle panels, they never re-render.
+  a.switchTab('spells');
+  a.clickData('data-cast', '0'); // Eldritch Blast (cantrip)
+  a.switchTab('log');
+  a.seedDice([{ sides: 20, face: 14 }]);
+  a.clickData('data-die', '20');
+  await waitFor(function () {
+    var w = syncServerChars(ctx, 'Test Warlock');
+    return w && w.diceLog && w.diceLog.length === 1 ? true : null;
+  }, 8000, 'server Warlock log to hold the d20 roll');
+  await sleep(500);
+  var localW = syncCharByName(a, 'Test Warlock');
+  var serverW = syncServerChars(ctx, 'Test Warlock');
+  ctx.actual = {
+    deferred: deferred,
+    visibleBefore: visibleBefore,
+    toastShowsRefresh: toastVisible(a),
+    serverHp: (serverW.hp || {}).current,
+    aHp: (localW.hp || {}).current,
+    serverLog: (serverW.diceLog || []).length,
+    aLocalLog: (localW.diceLog || []).length,
+    serverRev: fc.store.party ? fc.store.party.serverRev : null,
+  };
+}
+
 // Sync-status readout (More menu, 30 Nov 2026): window.DND_SYNC.stats()
 // must agree with the fake cloud's own counters across a tick that
 // reads versions only and a tick that fetches one changed document,
@@ -5067,6 +5269,8 @@ var SYNC_SCENARIOS = {
   'sync-feature-use-restore-use': syncFeatureUseRestoreUse,
   'sync-feature-use-restore-use-rapid': syncFeatureUseRestoreUseRapid,
   'sync-rebind-remote-edit': syncRebindRemoteEdit,
+  'sync-toast-no-refresh-on-own-writes': syncToastNoRefreshOnOwnWrites,
+  'sync-toast-remote-survives-silent-render': syncToastRemoteSurvivesSilentRender,
   'sync-status-readout': syncStatusReadout,
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
