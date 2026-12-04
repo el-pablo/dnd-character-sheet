@@ -633,7 +633,7 @@ function renderSheet(){
     "<input type='number' data-f='hp.current' value='"+c.hp.current+"' style='max-width:70px' aria-label='Current HP'> / "+
     "<input type='number' data-f='hp.max' value='"+c.hp.max+"' style='max-width:70px' aria-label='Max HP'>"+
     "<span class='small-txt muted'>Temp <input type='number' data-f='hp.temp' value='"+c.hp.temp+"' style='max-width:60px' aria-label='Temp HP'></span>"+
-    "<input type='number' id='hpAmt' placeholder='Amount' min='0' style='max-width:80px'>"+
+    "<input type='number' id='hpAmt' placeholder='Amount' min='0' style='max-width:110px'>"+
     "<button id='hpDamage'>Take damage</button><button id='hpHeal' class='primary'>Heal</button></div>"+
     (isDown?"<span class='stat-pill bloodied-tag'>Down — death saves</span>":bloodied?"<span class='stat-pill bloodied-tag'>⚠ Bloodied</span>":"")+
     "<span class='stat-pill'>AC "+c.ac+"</span><span class='stat-pill'>Speed "+c.speed+" ft</span>"+
