@@ -492,6 +492,20 @@ async function loadSheetCode(target) {
   return { scripts: scripts, bodyHtml: bodyHtmlOf(html), source: 'live (via ' + got.via + ')', base: base };
 }
 
+/* The shipped stylesheet, for cases that pin the read-mode treatment
+   (the fake DOM has no layout engine, so a CSS rule can only be
+   asserted by its text, not by a computed style). Local: read from
+   disk. Live: fetch css/style.css from the deployment under test —
+   index.html links it as css/style.css, so the same relative URL
+   works on every target. A failure throws, like loadSheetCode. */
+async function loadSheetCss(target) {
+  if (target === 'local') return fs.readFileSync(path.join(LOCAL_DIR, 'css', 'style.css'), 'utf8');
+  var base = TARGETS[target];
+  if (!base) throw new Error('unknown target ' + target);
+  var got = await getText(new URL('css/style.css', base).toString());
+  return got.text;
+}
+
 // Create a fresh VM context with the sheet loaded. Returns the driver.
 // opts.seed: {key: value} pairs pre-loaded into this sheet's
 // localStorage BEFORE the scripts run — for testing a browser that
@@ -1115,4 +1129,4 @@ function createFakeCloud() {
   return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
-module.exports = { loadSheetCode: loadSheetCode, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };
+module.exports = { loadSheetCode: loadSheetCode, loadSheetCss: loadSheetCss, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

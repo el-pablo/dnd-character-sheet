@@ -133,8 +133,7 @@ label{font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:upperca
 .empty h2{margin:0 0 6px}
 /* Sheet layout */
 .sheet-head{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;box-shadow:var(--shadow);margin-bottom:14px}
-.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px}
-.grid-head2{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:10px}
+.grid-head{display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px;row-gap:6px}
 .cols{display:grid;grid-template-columns:340px 1fr;gap:14px;align-items:start}
 .col-stack{display:grid;gap:14px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
@@ -170,17 +169,28 @@ table{width:100%;border-collapse:collapse;font-size:14px}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
 td{padding:5px 4px;border-bottom:1px solid var(--line);vertical-align:middle}
 td input,td select{min-height:36px;padding:5px 7px}
-.slot-row{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
 .slot-pips{display:flex;gap:5px;flex-wrap:wrap}
 .slot-pip{width:36px;height:36px;min-height:36px;border-radius:8px;padding:0;font-size:13px}
 .slot-pip.used{background:var(--bg2);color:var(--muted);text-decoration:line-through}
 /* Spells grouped by level: compact rows, Cast inline, notes as a small
    muted second line. */
 .spell-group-h{margin:14px 0 6px;font-size:15px}
+.spell-group-head{display:flex;align-items:center;gap:10px;margin:14px 0 6px}
+.spell-group-head .spell-group-h{margin:0}
+/* First spell group follows the Spellcasting block tight (4 Dec
+   2026, Paul — layout fix: the .two's 12px bottom margin plus this
+   head's 14px top margin left a dead gap before Cantrips). */
+.two + .spell-group-head{margin-top:6px}
 .spell-group{display:grid;gap:4px}
-.spell-row{display:flex;gap:6px;align-items:center}
+/* Spell rows: a hairline divider between rows (4 Dec 2026, Paul —
+   without one the list reads as random wording). Each row + its
+   notes line is one .spell-item; the divider sits under the notes. */
+.spell-item{border-bottom:1px solid var(--line); padding-bottom:6px}
+.spell-item:last-child{border-bottom:0; padding-bottom:0}
+.spell-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .spell-row .spell-name{flex:1;min-width:0}
 .spell-row .spell-lvl{max-width:52px;text-align:center}
+.spell-row .spell-castlvl{max-width:64px;text-align:center}
 .spell-prep{display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap}
 .spell-notes{padding:0 0 2px 2px}
 .cond-grid{display:flex;flex-wrap:wrap;gap:6px}
@@ -210,7 +220,7 @@ details.panel summary{cursor:pointer;font-family:"Source Serif 4",serif;font-wei
 .summary-stats{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
 .hp-box{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .sheet-nav{position:sticky;top:62px;z-index:30;background:var(--bg);padding:8px 0 0;margin-bottom:14px}
-.quickbar{display:flex;gap:8px;align-items:center;overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 10px;box-shadow:var(--shadow);margin-bottom:8px;scrollbar-width:thin}
+.quickbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 10px;box-shadow:var(--shadow);margin-bottom:8px}
 .quickbar>*{flex:0 0 auto}
 .qb-pill{white-space:nowrap;font-weight:700;font-size:13px;background:var(--chip);border:1px solid var(--line);border-radius:99px;padding:6px 10px}
 button.qb-pill{cursor:pointer}
@@ -245,7 +255,42 @@ button.qb-pill{cursor:pointer}
 .picker-row .pmeta b{color:var(--ink)}
 /* Quick weapon rolls: always-visible sticky row under the summary bar.
    Horizontally scrollable, 44px+ tap targets, for mid-combat rolling. */
-input[readonly]{background:var(--card2)}
+/* Read mode (4 Dec 2026, Paul): during play the sheet should read
+   like a document, not a form. Locked fields — and the Inventory
+   tab, which has no section lock — lose the heavy form border and
+   read as plain text; the edit border returns on hover/focus (so a
+   field still hints it is editable) and whenever its section is
+   unlocked for editing. Gameplay controls (HP inputs, Cast/Use
+   buttons, slot pips, dice buttons, the spell search) keep their
+   styling. */
+input[readonly], select:disabled, textarea[readonly]{
+  background:transparent; border-color:transparent; box-shadow:none;
+}
+input[readonly]:hover, input[readonly]:focus,
+select:disabled:hover,
+textarea[readonly]:hover, textarea[readonly]:focus{
+  background:var(--input); border-color:var(--line2);
+}
+/* Inventory has no section lock (always editable — gameplay), so its
+   fields get the same read treatment unconditionally; hover/focus
+   shows the edit border, exactly as for locked fields above. */
+[data-tabpanel="inventory"] input{
+  background:transparent; border-color:transparent; box-shadow:none;
+}
+[data-tabpanel="inventory"] input:hover, [data-tabpanel="inventory"] input:focus{
+  background:var(--input); border-color:var(--line2);
+}
+/* Identity grid in read mode (4 Dec 2026, Paul — layout fix): the
+   boxes used to anchor the values; without them the centred number
+   values (Level, XP) float mid-column and the tall empty inputs
+   leave random space. In read mode each value sits tight under its
+   own label, left-aligned to it, with no box height around it.
+   Edit mode (unlocked) is untouched — the boxes still anchor the
+   values there. */
+.grid-head input[readonly]{
+  text-align:left; padding:2px 0; min-height:0;
+}
+.grid-head label{margin-bottom:2px}
 .lock-btn{white-space:nowrap}
 @media (max-width:560px){
   .sheet-nav{top:50px}
@@ -256,7 +301,6 @@ input[readonly]{background:var(--card2)}
 @media (max-width:860px){
   .cols{grid-template-columns:1fr}
   .grid-head{grid-template-columns:1fr 1fr}
-  .grid-head2{grid-template-columns:1fr 1fr}
   .abilities{grid-template-columns:repeat(3,1fr)}
   .stats-lower{grid-template-columns:1fr}
   .stats-abilities .abilities{grid-template-columns:repeat(3,1fr)}

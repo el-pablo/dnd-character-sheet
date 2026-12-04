@@ -1,8 +1,11 @@
 "use strict";
 /* ============ Modal ============ */
 function showModal(html){$("modalBox").innerHTML=html;$("modalBg").className="modal-bg open";}
-function closeModal(){$("modalBg").className="modal-bg";$("modalBox").className="modal";}
+function closeModal(){$("modalBg").className="modal-bg";$("modalBox").className="modal";if(typeof spellDetailFor!=="undefined")spellDetailFor=null;}
 $("modalBg").addEventListener("click",function(e){if(e.target===$("modalBg"))closeModal();});
+/* Escape closes an open modal (spell details, confirmations) — the
+   same key already closes the More menu (see bindSheet). */
+document.addEventListener("keydown",function(e){if(e.key==="Escape"&&$("modalBg").className.indexOf("open")>=0)closeModal();});
 function confirmModal(title,body,buttons){
   var h="<h2 class='serif'>"+esc(title)+"</h2><p class='small-txt'>"+body+"</p><div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:14px'>";
   buttons.forEach(function(b,i){h+="<button data-mbtn='"+i+"' class='"+(b.primary?"primary":"")+"'>"+esc(b.label)+"</button>";});
@@ -40,6 +43,8 @@ function partyStillLoading() {
   return false;
 }
 function renderRoster(){
+  /* Default tab title on the roster view (see renderSheet). */
+  document.title="DnD Character Sheet";
   // Keep the unique-visitor count fresh when the roster renders
   // (throttled to one fetch a minute inside refreshVisitorCount).
   try { if (window.DND_VISITS) window.DND_VISITS.refresh(); } catch (e) {}
