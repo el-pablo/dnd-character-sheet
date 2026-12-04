@@ -871,6 +871,22 @@ async function doAction(s, c, ctx) {
       // Handled in runCase: slot pips share data-slot per level, so the
       // pip must be picked by data-slot AND data-sloti.
       throw new Error('slot-toggle must go through the runCase handler');
+    case 'slot-adj': {
+      // Add/remove a max slot at a level through the group-header
+      // adjuster (4 Dec 2026, slot cap): unlock the Spells section
+      // first — the adjusters only show unlocked — then tap the +/−
+      // button for the level. The sheet re-renders, so a later read
+      // sees the new slot cap.
+      s.switchTab('spells');
+      var adjLockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var adjLock = adjLockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'spells'; });
+      if (!adjLock) throw new Error('slot-adj: spells lock button not found');
+      if (adjLock.textContent.indexOf('Edit') !== -1) adjLock.click();
+      var adjBtn = s.doc.querySelectorAll('[data-slotadj]').find(function (b) { return b.getAttribute('data-slotadj') === a.level + '|' + a.delta; });
+      if (!adjBtn) throw new Error('slot-adj: no adjuster ' + a.level + '|' + a.delta);
+      adjBtn.click();
+      break;
+    }
     case 'hp-damage':
     case 'hp-heal': {
       s.switchTab('combat');
@@ -5893,6 +5909,20 @@ async function runCase(code, c) {
     var open = bg ? bg.className.indexOf('open') >= 0 : false;
     result.actual.modalOpen = open;
     if (open !== e.modalOpen) fail('modal: expected open=' + e.modalOpen + ', found ' + open);
+  }
+  if (e.castLevelOptions) {
+    // The cast-at-level select beside a spell's Cast button: its
+    // option values, in order, must match exactly (slot cap, 4 Dec
+    // 2026). Accepts one {index, options} or an array of them.
+    var clSpecs = Array.isArray(e.castLevelOptions) ? e.castLevelOptions : [e.castLevelOptions];
+    clSpecs.forEach(function (spec) {
+      var clSels = s.doc.querySelectorAll('[data-castlevel]');
+      var clSel = clSels.find(function (x) { return x.getAttribute('data-castlevel') === String(spec.index); });
+      if (!clSel) { fail('cast-level options: no cast-level select for spell index ' + spec.index); return; }
+      var actualOpts = clSel.children.filter(function (o) { return o.tag === 'option'; }).map(function (o) { return o.attrs.value !== undefined ? String(o.attrs.value) : o.textContent.trim(); });
+      result.actual.castLevelOptions = actualOpts;
+      if (JSON.stringify(actualOpts) !== JSON.stringify(spec.options.map(String))) fail('cast-level options for spell index ' + spec.index + ': expected [' + spec.options.join(', ') + '], found [' + actualOpts.join(', ') + ']');
+    });
   }
   if (e.spellGroups) {
     // Spells grouped by level: the .spell-group-h headers, in order,
