@@ -1,5 +1,13 @@
 # D&D Character Sheet — Vercel deployment status (updated 6 Dec 2026)
 
+## REGION MOVE TO LONDON (Paul, 6 Dec 2026 ~11:46 UTC) — both projects iad1 → lhr1
+- **What:** Paul chose London ("Yes, move both to London"). `serverlessFunctionRegion` patched `iad1` → `lhr1` on both Vercel projects (PATCH /v9/projects, verified by re-GET: both report `lhr1`), then both redeployed from a fresh reconstruction of main `6dd239b8` (74 files, git blob SHA verified per file; manifest `dnd-vercel-move-lhr1-RECONSTRUCTION.json`). No code changed — the only difference between main and the previously deployed trees is STATUS.md entries.
+- **Production:** `dpl_5wp9XS1izmnJt2BS88V4b8p2yqPQ` (READY), target production, aliases `dnd-character-sheet-paulgthomas01-6586.vercel.app` and `dnd-character-sheet-ruby.vercel.app`. Deployment `regions: ['lhr1']` (verified via the API, not just the project PATCH).
+- **Staging:** `dpl_BCHEx42zqyTEDWCGmPG3WBdcnDx6` (READY), target staging, alias `dnd-character-sheet-staging-paulgthomas01-6586.vercel.app`. Deployment `regions: ['lhr1']`.
+- **Served-file verification:** `index.html`, `js/combat.js`, `js/cloud.js`, `js/bindings.js`, `js/map-sync.js`, `js/intents.js`, `css/style.css` byte-identical (md5) to main on both aliases.
+- **Data unchanged (read-only GETs only):** production party serverRev 34, writeId `w-mx8tqi0m36cdb54563c5`, updatedAt 2026-12-04T10:11:41.878Z — six characters, HP intact (Bavid 65/65, God Nose 69/75, Maladak 84/84 temp 8, Mwg Drwg 74/74 temp 14, Pam 98/98 temp 8, Rune 62/62); combat inactive, 0 entries, rev 0; map rev 1, 6 tokens at (0,0)–(10,0); versions party 34 / combat 0 / map 1 / rolls 2. Staging party serverRev 104, dummy party intact (Proof A 10/10, Proof B 10/10, Corvum 38/38); versions party 104 / combat 8 / map 87 / rolls 29.
+- **Untouched:** Blob stores stay in iad1 (map images only), no env var changed, no code changed. Next for the DB move: the Neon project goes in London (aws-eu-west-2) to sit next to the functions — still waiting on Paul's Neon API key.
+
 ## DB MOVE PR 1 MERGED - PR #11 (6 Dec 2026 ~11:30 UTC) - main `88840c3a`
 - **What:** store backend abstraction + Neon schema + conformance harness (PLAN.md PR 1). `lib/store.js` (adapter interface, DB_STORE flag, blob default), `lib/db-store.js` (Postgres adapter over the Neon HTTP driver), `scripts/schema.sql`, `tests/store-conformance-test.js`. `commitOps` parameterised over the adapter, logic unchanged. No behaviour change; staging stays on Blob.
 - **Review:** 6210216645 (COMMENTED, 6 Dec 11:02 UTC) "APPROVED - ready to merge." CI run 47635384921 on head 26ba40ad - success. Suite 337 cases, 336 passed, 0 failed, 1 expected gap (`map-live-event-is-hint`).
