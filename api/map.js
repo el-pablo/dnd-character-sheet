@@ -36,8 +36,8 @@
 'use strict';
 const lib = require('../lib/blob-store');
 const ops = require('../lib/ops-store');
+const store = require('../lib/store');
 
-const KEY = 'map.json';
 const MAX_BYTES = 256 * 1024;
 const MAX_TOKENS = 50;
 const MAX_COORD = 200;
@@ -414,7 +414,7 @@ function applyOp(doc, op) {
    start a fresh one-entry ring on every map write and the duplicate
    detection would only ever see the latest write. */
 async function readMapDoc() {
-  var r = await lib.readJsonBlob(KEY);
+  var r = await store.getStore().readDoc('map');
   var storedDoc = (r && r.doc) || null;
   var doc = sanitizeMap(storedDoc || emptyMap());
   doc.serverRev = ops.serverRevOf(storedDoc);
@@ -432,7 +432,7 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const r = await lib.readJsonBlob(KEY);
+      const r = await store.getStore().readDoc('map');
       const stored = r ? r.doc : null;
       if (!stored) {
         return res.status(200).json(Object.assign(emptyMap(), { blobConfigured: info.blobConfigured, diag: info.diag }));
@@ -450,7 +450,7 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var r0 = await lib.readJsonBlob(KEY);
+          var r0 = await store.getStore().readDoc('map');
           var cur0 = (r0 && r0.doc) || emptyMap();
           var clean0 = sanitizeMap(cur0);
           clean0.serverRev = ops.serverRevOf(cur0);
@@ -463,7 +463,7 @@ module.exports = async (req, res) => {
       }
       /* Conditional write (ops.commitOps): 409 when the rev moved
          between the client's read and this write. */
-      var result = await ops.commitOps(lib, KEY, {
+      var result = await ops.commitOps(store.getStore(), {
         store: 'map', baseRev: parsed.baseRev, ops: parsed.ops, writeId: parsed.writeId,
         readDoc: readMapDoc, applyOp: applyOp,
         finalize: function (doc) { doc.rev = doc.serverRev; }

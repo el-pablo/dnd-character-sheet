@@ -66,6 +66,7 @@ jobs:
           node tests/combat-api-test.js
           node tests/blob-read-test.js
           node tests/map-sanitize-test.js
+          node tests/store-conformance-test.js
       - name: Upload test report
         uses: actions/upload-artifact@v5
         if: always()
