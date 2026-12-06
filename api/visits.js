@@ -12,14 +12,25 @@
    when full, the oldest firstSeen is dropped first. Visits before
    this endpoint shipped are unknowable — the count starts from zero
    at deploy time, there is no backfill.
+   Store: the visits document lives behind the store adapter
+   (lib/store.js, key 'visits') — Blob while DB_STORE is unset,
+   the Postgres `stores` table when DB_STORE=postgres (PR 2 of the
+   database move). The stored document carries a serverRev (the
+   Postgres adapter's conditional write needs one, and the Blob
+   adapter ignores it); GET responses never expose it. The write is
+   the same conditional-update-with-one-retry loop the Blob path
+   always had, now expressed through the adapter: a lost race
+   re-reads and retries once; a second loss is swallowed (a dropped
+   visitor increment is acceptable for analytics) and the count from
+   the last read is returned.
    Blob plumbing (CORS, credential check, the web-stream reader, body
    parsing, error mapping) lives in lib/blob-store.js and is shared
    with api/party.js and api/combat.js. No token value is ever
    returned or logged. */
 'use strict';
 const lib = require('../lib/blob-store');
+const store = require('../lib/store');
 
-const KEY = 'visits.json';
 const MAX_BYTES = 64 * 1024;
 const MAX_VISITORS = 500;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
@@ -49,7 +60,7 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const r = await lib.readJsonBlob(KEY);
+      const r = await store.getStore().readDoc('visits');
       const doc = sanitise(r ? r.doc : null);
       return res.status(200).json({
         count: doc.visitors.length,
@@ -71,15 +82,19 @@ module.exports = async (req, res) => {
         return res.status(400).json({ error: 'expected { visitorId }' });
       }
       const now = new Date().toISOString();
-      /* Upsert against the ETag of the read, like the ops stores:
-         a lost race re-reads and retries once; a second loss is
-         swallowed (a dropped visitor increment is acceptable for
-         analytics) and the count from the last read is returned.
-         Other failures still propagate as today. */
+      /* Upsert against the concurrency token of the read, like the
+         ops stores: a lost race re-reads and retries once; a second
+         loss is swallowed (a dropped visitor increment is
+         acceptable for analytics) and the count from the last read
+         is returned. Other failures still propagate as today. The
+         adapter answers 'conflict' for a racing write (including a
+         racing first write) and throws on a real failure, so the
+         route needs no error-shape checks of its own. */
+      var adapter = store.getStore();
       var payload = null;
       var saved = false;
       for (var attempt = 0; attempt < 2 && !saved; attempt++) {
-        var r = await lib.readJsonBlob(KEY);
+        var r = await adapter.readDoc('visits');
         var doc = sanitise(r ? r.doc : null);
         if (body.remove === true) {
           doc.visitors = doc.visitors.filter(function (v) { return v.id !== body.visitorId; });
@@ -98,27 +113,19 @@ module.exports = async (req, res) => {
             entry.lastSeen = now;
           }
         }
-        payload = { visitors: doc.visitors, updatedAt: now };
-        try {
-          if (r && r.etag) await lib.putJson(KEY, payload, { ifMatch: r.etag });
-          else await lib.putJson(KEY, payload, { firstWrite: true });
-          saved = true;
-        } catch (e) {
-          if (!lib.isPreconditionError(e)) {
-            if (!r || !r.etag) {
-              /* A first-write put failed and the SDK cannot say
-                 whether the key appeared (see lib/blob-store.js):
-                 re-read — key present means a racing first write,
-                 retry against it; key still absent is a real
-                 failure, rethrow. */
-              var again = await lib.readJsonBlob(KEY);
-              if (again && again.etag) continue;
-            }
-            throw e;
-          }
-          /* Precondition failure: another visitor landed first —
-             loop and retry against the fresh read. */
-        }
+        /* serverRev is the Postgres adapter's concurrency token: the
+           conditional write compares the row's server_rev, and the
+           stored document mirrors it (as the op stores do). The Blob
+           adapter ignores it. A document written before PR 2 has
+           none, so it starts at 1. */
+        payload = {
+          visitors: doc.visitors, updatedAt: now,
+          serverRev: ((r && r.doc && +r.doc.serverRev) || 0) + 1
+        };
+        var w = await adapter.writeDoc('visits', payload, r ? r.etag : null);
+        if (w.status === 'ok') saved = true;
+        /* 'conflict' means another visitor landed first — loop and
+           retry against the fresh read. */
       }
       return res.status(200).json({ ok: true, count: payload.visitors.length, removed: body.remove === true, updatedAt: now, blobConfigured: info.blobConfigured });
     }

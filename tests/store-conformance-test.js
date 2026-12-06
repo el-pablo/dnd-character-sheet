@@ -39,6 +39,13 @@
         with a bogus rev must not change readVersions).
      9. racing first writes — two concurrent first writes on an
         empty store: exactly one ok, one conflict.
+   10. ensureSchema — the real schema file applied through
+       lib/db-store.js ensureSchema itself (not db.public.none):
+       a semicolon inside a header comment must not break the
+       split; the stores table must exist and take a write. This
+       is the regression case for the comment-split bug (a ';' in
+       the schema header used to leave comment text in front of
+       CREATE TABLE, which real Postgres 18 rejects).
    Run: node tests/store-conformance-test.js
    Exits non-zero on any failure. */
 'use strict';
@@ -230,6 +237,32 @@ async function runFirstWriteRace(label, makeAdapter) {
   console.log(label + ': racing first writes passed');
 }
 
+/* --- ensureSchema regression: the real schema file through the real
+   splitting code (PR 1 follow-up). ensureSchema used to split on ';'
+   BEFORE stripping -- comment lines, so the semicolon in the schema
+   header ("-- everything); server_rev ...") cut a statement in two
+   and left comment text in front of CREATE TABLE — real Postgres 18
+   rejects it (syntax error at or near "server_rev"), and so does
+   pg-mem. The conformance scenarios never caught it because they
+   applied the schema with db.public.none, bypassing ensureSchema.
+   This check runs ensureSchema itself on a fresh pg-mem database and
+   proves the table exists and takes a write. */
+async function runEnsureSchemaCheck() {
+  var db = newDb();
+  var pool = new (db.adapters.createPg().Pool)();
+  var q = function (text, params) { return pool.query(text, params); };
+  await dbStore.ensureSchema(q);
+  var adapter = dbStore.createPgStore(q);
+  var doc = { serverRev: 1, writeId: 'w-ensure', writeIds: ['w-ensure'], n: 1 };
+  var w = await adapter.writeDoc('party', doc, null);
+  assert.strictEqual(w.status, 'ok', 'first write after ensureSchema must be ok, got ' + w.status);
+  var read = await adapter.readDoc('party');
+  assert.ok(read.doc && read.doc.n === 1 && read.etag === 1,
+    'read after ensureSchema write must round-trip, got ' + JSON.stringify(read));
+  await pool.end();
+  console.log('postgres: ensureSchema (comment-aware split) passed');
+}
+
 async function main() {
   /* Blob adapter, over the in-memory fake. The fake is shared by
      both Blob runs (scenarios + first-write race), so the race uses
@@ -242,6 +275,7 @@ async function main() {
   await runScenarios('blob', blobAdapter);
 
   /* Postgres adapter, over pg-mem with the real schema. */
+  await runEnsureSchemaCheck();
   var db = newDb();
   var schemaSql = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'schema.sql'), 'utf8');
   db.public.none(schemaSql);
