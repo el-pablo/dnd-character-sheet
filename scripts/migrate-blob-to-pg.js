@@ -144,8 +144,16 @@ async function main() {
       var w = await blob.writeDoc(name, source, brow ? brow.etag : null);
       if (w.status !== 'ok') {
         /* One retry against a fresh read: a racing Blob write can
-           land between the read and the put. */
+           land between the read and the put. Re-check the newer
+           guard on the fresh read first — a racing write may have
+           landed a NEWER rev, which must not be clobbered (review
+           6211358683 on PR #12). */
         var brow2 = await blob.readDoc(name);
+        if (brow2 && brow2.doc && serverRevOf(brow2.doc) > sourceRev && !args.force) {
+          failures.push(name + ': target Blob rev ' + serverRevOf(brow2.doc) + ' is NEWER than source rev ' + sourceRev + ' — refusing (use --force to override)');
+          console.log(label + ': REFUSED, target newer');
+          continue;
+        }
         w = await blob.writeDoc(name, source, brow2 ? brow2.etag : null);
         if (w.status !== 'ok') {
           failures.push(name + ': Blob write returned ' + w.status + ' twice');
