@@ -1,5 +1,14 @@
 # D&D Character Sheet — Vercel deployment status (updated 6 Dec 2026)
 
+## DB MOVE PR 1 MERGED - PR #11 (6 Dec 2026 ~11:30 UTC) - main `88840c3a`
+- **What:** store backend abstraction + Neon schema + conformance harness (PLAN.md PR 1). `lib/store.js` (adapter interface, DB_STORE flag, blob default), `lib/db-store.js` (Postgres adapter over the Neon HTTP driver), `scripts/schema.sql`, `tests/store-conformance-test.js`. `commitOps` parameterised over the adapter, logic unchanged. No behaviour change; staging stays on Blob.
+- **Review:** 6210216645 (COMMENTED, 6 Dec 11:02 UTC) "APPROVED - ready to merge." CI run 47635384921 on head 26ba40ad - success. Suite 337 cases, 336 passed, 0 failed, 1 expected gap (`map-live-event-is-hint`).
+- **Merge:** 88840c3a31a796159699485f3f2eebac60473008 (parents a1627ecc + 26ba40ad). Main's tree = branch tree + main's STATUS.md promotion entry (only STATUS.md differs, verified by blob SHA).
+- **Staging:** dpl_7i5SFE2bJi5SR3r2c7C1KbTQUxNF already serves the merged tree (no redeploy; served files byte-identical to main). Behaviour check: /api/versions party 104 / combat 8 / map 87 / rolls 29; dummy staging party intact (Proof A 10/10, Proof B 10/10, Corvum 38/38). **Production untouched.**
+- **pg-mem spike:** CAN run the exact schema SQL and every adapter query - no real Postgres needed in CI.
+- **What blocks PR 2:** the Neon staging project + Ably staging app (Paul to create the accounts; values via secure entry only).
+
+
 ## PRODUCTION PROMOTION (Paul, 6 Dec 2026 ~09:23 UTC) — main `40f69551` → production `dpl_9FQ6PpC2x2pUCzEBVsFsJmDoM6o9`
 - **What:** Paul's explicit go-ahead ("Do production"). Promoted the current main tree (`40f69551`: PR #8 sheet UX fixes + PR #9 slot cap + PR #10 toast fix, all merged) to production, replacing `dpl_DG3y86HrwwYpuxpVgnfyrdowfzmz` (4 Dec, PRs #1–#5 stack).
 - **Reconstruction:** fresh reconstruction of main head `40f69551` (tree `85bd771f`) into `~/workspace/dnd-vercel-promote-prod2/` — all 69 files fetched via github_pat.py get-file, git blob SHA verified per file (all OK). The manifest lives beside the tree (`dnd-vercel-promote-prod2-RECONSTRUCTION.json`), not in it, so the deployed tree is exactly main's tree.
