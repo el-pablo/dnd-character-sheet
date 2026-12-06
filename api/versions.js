@@ -5,14 +5,14 @@
    See SYNC_PROTOCOL.md §4-§5.
    GET /api/versions -> { party: {rev, writeId}, combat: {...},
    map: {...}, rolls: {...} }
-   When versions.json does not exist yet (no accepted write since the
-   protocol landed), the revs are derived from the four documents
-   directly and the file is written best-effort for next time. */
+   The versions come from the store adapter (lib/store.js): on Blob
+   they are versions.json (seeded best-effort from a derivation when
+   the file does not exist yet); on Postgres they are derived from
+   the table, so there is never a file to seed. */
 'use strict';
 const lib = require('../lib/blob-store');
 const ops = require('../lib/ops-store');
-
-const DOC_KEYS = { party: 'party.json', combat: 'combat.json', map: 'map.json', rolls: 'rolls.json' };
+const store = require('../lib/store');
 
 module.exports = async (req, res) => {
   lib.corsHeaders(res);
@@ -21,10 +21,11 @@ module.exports = async (req, res) => {
 
   const info = lib.blobInfo();
   try {
-    var v = await ops.readVersions();
+    var adapter = store.getStore();
+    var v = await adapter.readVersions();
     if (v) {
       var out = {};
-      ops.STORE_KEYS.forEach(function (k) {
+      store.STORE_KEYS.forEach(function (k) {
         var e = (v[k] && typeof v[k] === 'object') ? v[k] : {};
         out[k] = { rev: Math.max(0, +e.rev || 0), writeId: e.writeId || null };
       });
@@ -32,16 +33,16 @@ module.exports = async (req, res) => {
     }
     /* No versions file yet: derive from the documents themselves. */
     var derived = {};
-    for (var i = 0; i < ops.STORE_KEYS.length; i++) {
-      var key = ops.STORE_KEYS[i];
+    for (var i = 0; i < store.STORE_KEYS.length; i++) {
+      var key = store.STORE_KEYS[i];
       var doc = null;
-      try { var rr = await lib.readJsonBlob(DOC_KEYS[key]); doc = rr ? rr.doc : null; } catch (e) { doc = null; }
+      try { var rr = await adapter.readDoc(key); doc = rr ? rr.doc : null; } catch (e) { doc = null; }
       derived[key] = { rev: ops.serverRevOf(doc), writeId: (doc && doc.writeId) || null };
     }
     /* Best-effort: seed the file so the next tick takes the fast path.
-       Create-only: if another writer seeded it first, the throw is
-       swallowed like any other seed failure. */
-    try { await lib.putJson(ops.VERSIONS_KEY, derived, { firstWrite: true }); } catch (e) {}
+       On Blob this is a create-only put (a racing seed is swallowed
+       like any other seed failure); on Postgres it is a no-op. */
+    try { await adapter.seedVersions(derived); } catch (e) {}
     return res.status(200).json(Object.assign(derived, { blobConfigured: info.blobConfigured, diag: info.diag }));
   } catch (e) {
     return lib.sendError(res, e, info);

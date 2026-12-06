@@ -25,8 +25,8 @@
 'use strict';
 const lib = require('../lib/blob-store');
 const ops = require('../lib/ops-store');
+const store = require('../lib/store');
 
-const KEY = 'combat.json';
 const MAX_BYTES = 256 * 1024;
 const MAX_ENTRIES = 50;
 const MAX_TOMBSTONES = 200;
@@ -139,7 +139,7 @@ function applyOp(doc, op) {
 }
 
 async function readCombatDoc() {
-  var r = await lib.readJsonBlob(KEY);
+  var r = await store.getStore().readDoc('combat');
   var doc = (r && r.doc) || emptyCombat();
   if (!Array.isArray(doc.entries)) doc.entries = [];
   if (!Array.isArray(doc.deletedEntries)) doc.deletedEntries = [];
@@ -154,7 +154,7 @@ module.exports = async (req, res) => {
 
   try {
     if (req.method === 'GET') {
-      const r = await lib.readJsonBlob(KEY);
+      const r = await store.getStore().readDoc('combat');
       const combat = r ? r.doc : null;
       if (!combat) {
         return res.status(200).json(Object.assign(emptyCombat(), { rev: 0, blobConfigured: info.blobConfigured, diag: info.diag }));
@@ -180,7 +180,7 @@ module.exports = async (req, res) => {
       var parsed = ops.parseOpsBody(raw);
       if (parsed.error) {
         if (parsed.stale) {
-          var r0 = await lib.readJsonBlob(KEY);
+          var r0 = await store.getStore().readDoc('combat');
           var cur0 = (r0 && r0.doc) || emptyCombat();
           return ops.conflictDoc(res, cur0, 'stale_client');
         }
@@ -188,7 +188,7 @@ module.exports = async (req, res) => {
       }
       /* Conditional write (ops.commitOps): 409 when the rev moved
          between the client's read and this write. */
-      var result = await ops.commitOps(lib, KEY, {
+      var result = await ops.commitOps(store.getStore(), {
         store: 'combat', baseRev: parsed.baseRev, ops: parsed.ops, writeId: parsed.writeId,
         readDoc: readCombatDoc, applyOp: applyOp
       });
