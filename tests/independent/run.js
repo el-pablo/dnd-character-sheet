@@ -2462,6 +2462,33 @@ function toastVisible(s) {
     return (s.getToast() || '').indexOf('Sheet refreshed') === 0;
   } catch (e) { return null; }
 }
+/* Reorder an object the way Postgres jsonb stores it: keys sorted
+   by length, then bytewise, recursively. The fake cloud preserves
+   whatever key order the stored doc has (its reads are JSON
+   round-trips of the stored object), so reordering the stored doc
+   in place makes the browsers adopt a Postgres-shaped doc — the
+   only way to exercise the key-order class in the suite, because
+   pg-mem does NOT reorder keys. Used by the toast key-order cases
+   below. Returns the reordered value (objects are rebuilt; arrays
+   keep their order). */
+function reorderKeysJsonb(value) {
+  if (Array.isArray(value)) return value.map(reorderKeysJsonb);
+  if (value && typeof value === 'object') {
+    var out = {};
+    Object.keys(value).sort(function (a, b) {
+      return (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0);
+    }).forEach(function (k) { out[k] = reorderKeysJsonb(value[k]); });
+    return out;
+  }
+  return value;
+}
+function reorderStoredPartyJsonb(ctx) {
+  var p = ctx.fc.store.party;
+  if (!p) return;
+  var reordered = reorderKeysJsonb(p);
+  Object.keys(p).forEach(function (k) { delete p[k]; });
+  Object.keys(reordered).forEach(function (k) { p[k] = reordered[k]; });
+}
 async function syncToastNoRefreshOnOwnWrites(ctx) {
   var fc = ctx.fc;
   var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
@@ -2539,6 +2566,112 @@ async function syncToastNoRefreshOnOwnWrites(ctx) {
   ctx.actual.identityKeptWarlock2 = a.runInCtx('window.__probeWarlock2 === activeChar()');
   ctx.actual.warlockTemp = ((syncCharByName(a, 'Test Warlock').hp) || {}).temp;
   ctx.actual.serverRev = fc.store.party ? fc.store.party.serverRev : null;
+}
+
+// Toast key-order regression (Postgres jsonb, 6 Dec 2026): the stored
+// party doc's keys are reordered the way Postgres jsonb stores them
+// (by length, then bytewise), so the server doc is value-identical
+// to the local copy but stringifies differently. A single browser's
+// OWN first damage edit must not toast and must keep the open
+// character object. Fails on the pre-fix tree: the flush-response
+// adopt sees local (code order) vs server (jsonb order) as different,
+// replaces the open character with a server clone, and toasts
+// (visibleAfterOwnEdit true, identityKept false). The diffKey names
+// the mechanism: on the fix it reads 'ORDER-ONLY top-level' (the
+// local was NOT replaced, so it still differs from the server by
+// key order alone); on the pre-fix tree it reads 'same' (the adopt
+// already replaced the local with the server clone).
+async function syncToastKeyorderOwnWrite(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  reorderStoredPartyJsonb(ctx);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(4000);
+  var visibleBefore = toastVisible(a);
+  var textBefore = a.getToast();
+  a.runInCtx('window.__probeBefore = activeChar();');
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('combat');
+  a.setInputValue('hpAmtC', 5);
+  a.clickById('hpDamageC');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 39 ? true : null;
+  }, 8000, 'server party to hold A\'s damage (Fighter 39 HP)');
+  await sleep(500);
+  var localF = syncCharByName(a, 'Test Fighter');
+  var serverF = syncServerChars(ctx, 'Test Fighter');
+  ctx.actual = {
+    visibleBefore: visibleBefore,
+    textBeforeHasRefresh: (textBefore || '').indexOf('Sheet refreshed') === 0,
+    visibleAfterOwnEdit: toastVisible(a),
+    textAfterHasRefresh: (a.getToast() || '').indexOf('Sheet refreshed') === 0,
+    identityKept: a.runInCtx('window.__probeBefore === activeChar()'),
+    diffKey: firstJsonDiffKey(localF, serverF),
+    aHp: (localF.hp || {}).current,
+    serverHp: (serverF.hp || {}).current,
+  };
+}
+
+// Toast key-order regression, watcher half (Postgres jsonb, 6 Dec
+// 2026): B watches the Fighter while A damages it, on a server doc
+// whose keys are reordered the way Postgres jsonb stores them. B's
+// poll adopt MUST toast (a genuine remote change) and MUST replace
+// B's open character object. Fails on the pre-fix tree: the merge
+// takes the in-place branch (adopted jsonb order vs local code
+// order makes syncSame false), the object is never replaced, and
+// the toast path is never entered (toastWasVisible false,
+// identityReplaced false) — even though the HP change itself is
+// adopted. The toast shows for 3.4s, so visibility is sampled
+// every 100ms around the adopt; the toast text (which persists in
+// the DOM) is asserted as well.
+async function syncToastKeyorderWatcherRemote(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  // Reorder BEFORE B joins: B's first adopt must receive the
+  // Postgres-shaped doc, so B's snapshot (partyAdopted) is jsonb
+  // order while B's local copy is code order (ensureShape) — the
+  // real-world precondition for the bug. (Reordering after B loads
+  // leaves B's snapshot in code order, and B toasts even on the
+  // pre-fix tree, so the case would not discriminate.)
+  reorderStoredPartyJsonb(ctx);
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(1000);
+  b.runInCtx('window.__probeBeforeB = null;');
+  syncOpenSheet(b, 'Test Fighter');
+  b.runInCtx('window.__probeBeforeB = activeChar();');
+  syncOpenSheet(a, 'Test Fighter');
+  a.switchTab('combat');
+  a.setInputValue('hpAmtC', 5);
+  a.clickById('hpDamageC');
+  await waitFor(function () {
+    var f = syncServerChars(ctx, 'Test Fighter');
+    return f && f.hp && f.hp.current === 39 ? true : null;
+  }, 8000, 'server party to hold A\'s damage (Fighter 39 HP)');
+  var toastWasVisible = toastVisible(b);
+  b.runInCtx('window.DND_SYNC.tickNow()');
+  var bHp = null;
+  var deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (toastVisible(b)) toastWasVisible = true;
+    var bf = syncCharByName(b, 'Test Fighter');
+    bHp = bf && bf.hp ? bf.hp.current : null;
+    if (bHp === 39) break;
+    await sleep(100);
+  }
+  if (toastVisible(b)) toastWasVisible = true;
+  var localB = syncCharByName(b, 'Test Fighter');
+  var serverF = syncServerChars(ctx, 'Test Fighter');
+  ctx.actual = {
+    toastWasVisible: toastWasVisible,
+    toastTextHasRefresh: (b.getToast() || '').indexOf('Sheet refreshed') === 0,
+    identityReplaced: b.runInCtx('window.__probeBeforeB !== activeChar()'),
+    bHp: (localB.hp || {}).current,
+    serverHp: (serverF.hp || {}).current,
+    diffKey: firstJsonDiffKey(localB, serverF),
+  };
 }
 
 // Toast misfire follow-up (review of PR #10, 4 Dec 2026): the
@@ -5270,6 +5403,8 @@ var SYNC_SCENARIOS = {
   'sync-feature-use-restore-use-rapid': syncFeatureUseRestoreUseRapid,
   'sync-rebind-remote-edit': syncRebindRemoteEdit,
   'sync-toast-no-refresh-on-own-writes': syncToastNoRefreshOnOwnWrites,
+  'sync-toast-keyorder-own-write': syncToastKeyorderOwnWrite,
+  'sync-toast-keyorder-watcher-remote': syncToastKeyorderWatcherRemote,
   'sync-toast-remote-survives-silent-render': syncToastRemoteSurvivesSilentRender,
   'sync-status-readout': syncStatusReadout,
   'sync-roster-loading-local': syncRosterLoadingLocal,
