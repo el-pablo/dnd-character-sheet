@@ -544,7 +544,7 @@
     for (i = 0; i < PARTY_UPDATE_FIELDS.length; i++) {
       f = PARTY_UPDATE_FIELDS[i];
       if (f === 'diceLog') continue;
-      if (JSON.stringify(before[f]) !== JSON.stringify(serverChar[f])) return true;
+      if (syncCanonicalJson(before[f]) !== syncCanonicalJson(serverChar[f])) return true;
     }
     function entryKey(e) {
       if (!e || typeof e !== 'object') return null;
@@ -563,7 +563,7 @@
     var k;
     for (k in serverByKey) {
       if (!beforeByKey[k]) return true;
-      if (JSON.stringify(beforeByKey[k]) !== JSON.stringify(serverByKey[k])) return true;
+      if (syncCanonicalJson(beforeByKey[k]) !== syncCanonicalJson(serverByKey[k])) return true;
     }
     for (k in beforeByKey) {
       if (!serverByKey[k]) {

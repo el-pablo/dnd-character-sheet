@@ -32,10 +32,33 @@
    whole-character upsert is only ever sent for a genuinely new
    character (or a Foundry import). See SYNC_PROTOCOL.md §2. */
 
+/* Canonical JSON: the same value stringifies the same way whatever
+   order its object keys arrived in. Postgres jsonb reorders keys
+   (by length, then bytewise — hp comes back {max,temp,current}),
+   so a plain JSON.stringify comparison sees a "change" where the
+   values are identical, and the sheet toasts on its own first
+   write of a session (toast key-order fix, 6 Dec 2026). Same shape
+   as the migrate script's canonical() in
+   scripts/migrate-blob-to-pg.js, which is Node-only — the browser
+   bundle needs its own. Any deterministic key order works here:
+   both sides are sorted the same way before comparing. */
+function syncCanonical(value) {
+  if (Array.isArray(value)) return value.map(syncCanonical);
+  if (value && typeof value === 'object') {
+    var out = {};
+    Object.keys(value).sort().forEach(function (k) { out[k] = syncCanonical(value[k]); });
+    return out;
+  }
+  return value;
+}
+function syncCanonicalJson(value) {
+  return JSON.stringify(syncCanonical(value));
+}
+
 /* JSON equality that treats key order as irrelevant (both sides come
    through JSON round-trips, but belt and braces). */
 function syncSame(a, b) {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return syncCanonicalJson(a) === syncCanonicalJson(b);
 }
 function syncClone(o) {
   return o === undefined ? undefined : JSON.parse(JSON.stringify(o));
