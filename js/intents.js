@@ -508,14 +508,18 @@ function recordMapIntent(op) {
       if (op.image !== null && (typeof op.image !== 'object')) { intentWarn('dropped setImage with a bad image'); return false; }
       if (op.image) {
         /* Mirror the server's sanitizeImage (api/map.js): a map
-           image is a Blob URL from this store or an https URL
-           without whitespace. Anything else 400s on the server,
-           so drop it here instead of queueing a batch that can
-           never land (the 400 handler is the backstop for what
+           image is a Blob URL from this store, an https URL
+           without whitespace, or a same-origin proxy URL from
+           /api/map-image (PR #14: uploads are stored as private
+           blobs and served back through the route, so the URL is
+           relative, not a Blob URL). Anything else 400s on the
+           server, so drop it here instead of queueing a batch that
+           can never land (the 400 handler is the backstop for what
            record-time checks cannot catch, e.g. roster-full). */
         var imgUrl = String(op.image.url || '');
         var okImgUrl = /^https:\/\/[^/]+\.blob\.vercel-storage\.com\//.test(imgUrl) ||
-          /^https:\/\/[^\s/$.?#].[^\s]*$/.test(imgUrl);
+          /^https:\/\/[^\s/$.?#].[^\s]*$/.test(imgUrl) ||
+          /^\/api\/map-image\?key=maps%2F[a-z0-9]{16}\.(jpg|png|webp)$/.test(imgUrl);
         if (!okImgUrl) { intentWarn('dropped setImage with an invalid image URL'); return false; }
         op.image = syncClone(op.image);
       }

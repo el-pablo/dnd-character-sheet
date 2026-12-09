@@ -1475,6 +1475,70 @@ async function doAction(s, c, ctx) {
       });
       break;
     }
+    case 'map-image-proxy-url-flush': {
+      // A setImage with the PR #14 proxy URL must record, flush and
+      // land on the server. On 9 Dec 2026 the record-time validator
+      // dropped it (a relative URL matches neither the Blob-URL nor
+      // the https pattern), so the upload only ever showed in the
+      // uploader's browser while the server kept the old image.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
+      s.runInCtx('(function(){ var img = {url: "/api/map-image?key=maps%2Fabcdefgh12345678.png", blobKey: "maps/abcdefgh12345678.png", width: 800, height: 600, bytes: 100, format: "png"}; if (typeof recordMapIntent === "function") recordMapIntent({op: "setImage", image: img}); map.map.image = img; renderMap(); return "ok"; })()');
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after the proxy setImage');
+      await sleep(300);
+      var serverMap = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      setMapCase(s, {
+        serverImageUrl: serverMap && serverMap.map && serverMap.map.image ? serverMap.map.image.url : null,
+        queueAfter: s.runInCtx('mapIntents.length'),
+      });
+      break;
+    }
+    case 'map-image-proxy-url-server': {
+      // Server isolation (PR #3 fifth-review pattern): a setImage
+      // with a proxy URL injected straight into the queue, past
+      // record-time validation, must be accepted by the server's
+      // sanitizeImage. A setName rides behind it so the queue
+      // drains either way; on main the server 400s the setImage
+      // and the image stays the tavern one.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
+      s.runInCtx('(function(){ mapIntents.push({op: "setImage", image: {url: "/api/map-image?key=maps%2Fabcdefgh12345678.png", blobKey: "maps/abcdefgh12345678.png", width: 800, height: 600, bytes: 100, format: "png"}}); return "ok"; })()');
+      s.setInputValue('mapNameInput', 'Tavern Map');
+      s.runInCtx('(function(){ var nm = document.getElementById("mapNameInput"); if (nm) nm.dispatch("change"); return "ok"; })()');
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () {
+        var m = ctx.fakeCloud && ctx.fakeCloud.store.map;
+        return m && m.name === 'Tavern Map' ? true : null;
+      }, 8000, 'server map to hold the new name');
+      await sleep(300);
+      var serverMap2 = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      setMapCase(s, {
+        serverImageUrl: serverMap2 && serverMap2.map && serverMap2.map.image ? serverMap2.map.image.url : null,
+        serverName: serverMap2 ? serverMap2.name : null,
+        queueAfter: s.runInCtx('mapIntents.length'),
+      });
+      break;
+    }
+    case 'map-image-upload-drop-guard': {
+      // mapFinishUpload must check the recordMapIntent return
+      // value: when the upload returns a URL the validator drops,
+      // the local image must stay untouched, nothing must be
+      // queued, and the success toast must not appear. The upload
+      // is stubbed (the fake cloud has no /api/map-image), so the
+      // stubbed URL is a junk proxy-like key the validator rejects.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
+      var queueBefore = s.runInCtx('mapIntents.length');
+      s.runInCtx('(function(){ window.__deletedKeys = []; var origDelete = mapDeleteImageBlob; mapDeleteImageBlob = function (k) { window.__deletedKeys.push(k); return origDelete(k); }; return "ok"; })()');
+      s.runInCtx('(function(){ mapUploadDataUrl = function () { return Promise.resolve({ ok: true, url: "/api/map-image?key=party", blobKey: "party", width: 800, height: 600, bytes: 100, format: "png" }); }; return "ok"; })()');
+      s.runInCtx('mapFinishUpload("data:image/png;base64,AAAA", 800, 600);');
+      await sleep(500);
+      var queueAfter = s.runInCtx('mapIntents.length');
+      var deletedKeys = s.runInCtx('(window.__deletedKeys || []).join(",")');
+      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter, deletedKeys: deletedKeys });
+      break;
+    }
     case 'map-claim-taken-over': {
       // Footer claim vs map claim (29 Nov live proof): the identity
       // panel and Re-claim banner are derived from the LIVE server
