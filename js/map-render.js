@@ -344,7 +344,6 @@ function renderMap() {
   "<button class='small' id='mapGridToggle'>" + (grid.visible ? "Grid: on" : "Grid: off") + "</button>" +
   "<button class='small' id='mapDmToggle'>" + (isDm ? "★ I am the DM (on)" : "I am the DM") + "</button>" +
   (isDm ? "<button class='small' id='mapCalibrate'>Calibrate grid</button>" +
-    "<button class='small' id='mapUpload'>⬆ Upload map image</button>" +
     "<button class='small' id='mapRefreshTokens'>Refresh tokens from party</button>" +
     "<button class='small danger' id='mapDelete'>Delete map</button>" : "") +
   "</div>";
@@ -399,9 +398,10 @@ function renderMap() {
     "<label class='small-txt'>Feet / square <input id='mapGridFeet' type='number' value='" + grid.feetPerSquare + "' min='1' max='100' style='max-width:80px'></label>" +
     "</div>" +
     "<div style='display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px'>" +
+    "<button class='small' id='mapUpload'>⬆ Upload map image</button>" +
     "<input id='mapImageUrlInput' placeholder='Or paste an image URL — https://…' style='flex:2;min-width:200px'>" +
     "<button class='small' id='mapImageUrlBtn'>Use image URL</button></div>" +
-    "<p class='small-txt muted' style='margin:8px 0 0'>Images are stored as public links with a random address (anyone with the link can view the image; nobody can list them). Max 8 MB, JPG / PNG / WebP — bigger images are shrunk in your browser first. A Foundry scene image works: export it from Foundry and upload it here.</p>";
+    "<p class='small-txt muted' style='margin:8px 0 0'>Uploaded images are stored privately and served through this site (anyone with the link can view the image; nobody can list them). Max 8 MB, JPG / PNG / WebP — bigger images are shrunk in your browser first. A Foundry scene image works: export it from Foundry and upload it here.</p>";
     if (mapCalibrating) {
       h += "<div class='map-calibrate-box'><p class='small-txt' style='margin:0 0 8px'><strong>Calibrating:</strong> drag across a known run of squares on the map (e.g. from one grid intersection across 10 squares), then tell me how many squares that was.</p>" +
       "<div style='display:flex;gap:8px;flex-wrap:wrap;align-items:center'>" +

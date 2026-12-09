@@ -1539,6 +1539,27 @@ async function doAction(s, c, ctx) {
       setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter, deletedKeys: deletedKeys });
       break;
     }
+    case 'map-upload-button-in-setup': {
+      // PR #16 (9 Dec 2026): the Upload button moved from the top
+      // toolbar into the Map setup panel, next to the paste-URL
+      // field — Paul could not find it in the toolbar. In DM view
+      // the button must sit in the same flex row as the URL input,
+      // clicking it must open the hidden file input, and the setup
+      // note must carry the corrected private-storage wording. In
+      // player view neither the button nor the setup panel exists.
+      await openMapFor(s, { dm: true });
+      var uploadRow = s.runInCtx('(function(){ var up = document.getElementById("mapUpload"); var url = document.getElementById("mapImageUrlInput"); if (!up || !url) return "missing"; return up.parent && up.parent.contains(url) ? "same-row" : "elsewhere"; })()');
+      var noteFixed = mapText(s).indexOf('stored privately') !== -1;
+      s.runInCtx('(function(){ window.__fileInputClicked = false; var f = document.getElementById("fileMapImage"); f.click = function () { window.__fileInputClicked = true; }; return "ok"; })()');
+      s.clickById('mapUpload');
+      var fileInputClicked = s.runInCtx('window.__fileInputClicked');
+      // Back to player view: the DM toggle is always rendered.
+      s.clickById('mapDmToggle');
+      var playerUpload = s.runInCtx('!!document.getElementById("mapUpload")');
+      var playerUrlInput = s.runInCtx('!!document.getElementById("mapImageUrlInput")');
+      setMapCase(s, { uploadRow: uploadRow, noteFixed: noteFixed, fileInputClicked: fileInputClicked, playerUpload: playerUpload, playerUrlInput: playerUrlInput });
+      break;
+    }
     case 'map-claim-taken-over': {
       // Footer claim vs map claim (29 Nov live proof): the identity
       // panel and Re-claim banner are derived from the LIVE server
