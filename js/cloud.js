@@ -1269,7 +1269,7 @@
           /* The first paint may have shown the loading state: the
              load has settled (local-only), so re-render to the real
              empty roster / sheet. */
-          try { if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
+          try { if (typeof routeRerenderCurrent === "function") routeRerenderCurrent(); else if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
           return;
         }
         /* Transient failure: initDone stays false, the sync tick
@@ -1304,11 +1304,11 @@
         partyPending = (typeof partyIntents !== 'undefined') ? partyIntents.length > 0 : false;
         setStatus('Uploading this browser’s party to the cloud…');
         flushPartyOps(false);
-        if (state.activeId && activeChar()) renderSheet(); else renderRoster();
+        try { if (typeof routeRerenderCurrent === "function") routeRerenderCurrent(); else if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
       } else if (serverChars.length > 0 || j.updatedAt) {
         adoptPartyDoc(j);
         setStatus('Shared party loaded • ' + serverChars.length + ' character' + (serverChars.length === 1 ? '' : 's'));
-        if (state.activeId && activeChar()) renderSheet(); else renderRoster();
+        try { if (typeof routeRerenderCurrent === "function") routeRerenderCurrent(); else if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
         if (partyPending) flushPartyOps(false);
       } else {
         partyAdopted = { characters: [], deletedCharacters: [], ruleset: j.ruleset || '5e2014' };
@@ -1320,7 +1320,7 @@
            has settled (empty shared party), so re-render to the real
            empty roster — without this the roster stays on "Loading
            your party…" forever for a genuinely empty party. */
-        try { if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
+        try { if (typeof routeRerenderCurrent === "function") routeRerenderCurrent(); else if (state.activeId && activeChar()) renderSheet(); else renderRoster(); } catch (e) {}
       }
       var pick = document.getElementById('rulesetPick');
       if (pick) pick.value = state.ruleset || '5e2014';

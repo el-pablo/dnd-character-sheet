@@ -322,6 +322,16 @@ function setMapCase(s, obj) {
   s.runInCtx('globalThis.__mapCase = ' + JSON.stringify(obj || {}));
 }
 
+// Routing cases (PR #17) stash several values across the case (the
+// cold-load capture in runCase, then the action): merge into
+// __mapCase instead of overwriting it.
+function setRouteCase(s, obj) {
+  var cur = {};
+  try { cur = s.runInCtx('globalThis.__mapCase || {}') || {}; } catch (e) { cur = {}; }
+  Object.keys(obj || {}).forEach(function (k) { cur[k] = obj[k]; });
+  setMapCase(s, cur);
+}
+
 // Open the Maps view from the roster. opts: {dm, imageUrl, claimIndex,
 // viewport, noWait}. claimIndex picks the party character at that
 // roster index in the "Which character are you?" picker.
@@ -1613,6 +1623,99 @@ async function doAction(s, c, ctx) {
         phaseC_playing: phaseC.indexOf('You are playing Test Fighter') !== -1,
         phaseD_banner: phaseD.indexOf('now played on another browser') !== -1,
         phaseD_playing: phaseD.indexOf('You are playing Test Fighter') !== -1,
+      });
+      break;
+    }
+    case 'route-parse': {
+      // routeParse is a pure function: every hash maps to a route.
+      // On main the function does not exist, so the sentinel
+      // 'MISSING' is stashed and the expected JSON mismatches.
+      var parsed = s.runInCtx('(function(){ if (typeof routeParse !== "function") return "MISSING"; var out = {}; out.roster = routeParse("#/roster").view; out.character = routeParse("#/character/abc").view; out.charId = routeParse("#/character/abc").id; out.dm = routeParse("#/dm").view; out.map = routeParse("#/map").view; out.ref = routeParse("#/ref").view; out.empty = routeParse("").view; out.bogus = routeParse("#/bogus").view; out.charEmpty = routeParse("#/character/").view; out.encoded = routeParse("#/character/a%20b").id; return JSON.stringify(out); })()');
+      setRouteCase(s, { parse: parsed });
+      break;
+    }
+    case 'route-nav-updates-hash': {
+      // Every navigation updates the hash: the sheet opened by the
+      // fixture, then Maps, back to the roster, DM combat, back.
+      // On main the hash never moves ('' throughout), so every
+      // comparison fails. Wait for the party init first, so the
+      // hashchange steps below run against settled state.
+      await waitFor(function () { return s.runInCtx('window.__partyLoadState') === 'ready' ? true : null; }, 5000, 'party init to settle');
+      var fighterId = s.T.state.characters[0].id;
+      setRouteCase(s, { sheetHashOk: s.runInCtx('location.hash') === '#/character/' + fighterId });
+      await openMapFor(s, {});
+      setRouteCase(s, { mapHashOk: s.runInCtx('location.hash') === '#/map' });
+      s.clickById('mapBack');
+      setRouteCase(s, { rosterHashOk: s.runInCtx('location.hash') === '#/roster' });
+      s.clickById('btnDmCombat');
+      setRouteCase(s, { dmHashOk: s.runInCtx('location.hash') === '#/dm' });
+      s.clickById('dmBack');
+      setRouteCase(s, { rosterHashOk2: s.runInCtx('location.hash') === '#/roster' });
+      break;
+    }
+    case 'route-hashchange-applies': {
+      // Back/forward: setting the hash must drive the view. On main
+      // nothing listens for hashchange, so no view ever changes.
+      // Wait for the party init first: the bogus-id step must run
+      // against settled state, or the pending-load path leaves the
+      // hash alone and the reset assertion fails on the fix.
+      await waitFor(function () { return s.runInCtx('window.__partyLoadState') === 'ready' ? true : null; }, 5000, 'party init to settle');
+      var warlockId = s.T.state.characters[1].id;
+      s.runInCtx("location.hash = '#/dm';");
+      setRouteCase(s, { dmShown: s.runInCtx("document.getElementById('viewDM').style.display") !== 'none' });
+      s.runInCtx("location.hash = '#/map';");
+      setRouteCase(s, { mapShown: s.runInCtx("document.getElementById('viewMap').style.display") !== 'none' });
+      s.runInCtx("location.hash = '#/ref';");
+      setRouteCase(s, {
+        refShown: s.runInCtx("document.getElementById('viewRef').style.display") === '',
+        rosterHiddenAfterRef: s.runInCtx("document.getElementById('viewRoster').style.display") === 'none',
+      });
+      s.runInCtx("location.hash = '#/character/" + warlockId + "';");
+      setRouteCase(s, {
+        sheetShowsWarlock: s.sheetText().indexOf('Test Warlock') !== -1,
+        sheetHashOk: s.runInCtx('location.hash') === '#/character/' + warlockId,
+        refHiddenAfterCharacter: s.runInCtx("document.getElementById('viewRef').style.display") === 'none',
+      });
+      s.runInCtx("location.hash = '#/bogus';");
+      setRouteCase(s, { rosterAfterBogus: s.runInCtx("document.getElementById('viewRoster').style.display") !== 'none' });
+      s.runInCtx("location.hash = '#/character/nope';");
+      setRouteCase(s, {
+        rosterAfterBadId: s.runInCtx("document.getElementById('viewRoster').style.display") !== 'none',
+        hashResetToRoster: s.runInCtx('location.hash') === '#/roster',
+      });
+      break;
+    }
+    case 'route-ref-tab-preserved': {
+      // Opening the Reference Equipment tab must not flip back to
+      // the Spells tab: openReference's own routeSetHash fires a
+      // hashchange, and the apply used to re-open the reference with
+      // the default 'spells' tab, wiping the equipment buttons (18
+      // ref-* cases failed on this). The apply must leave the tab
+      // alone, and the hash must still read #/ref.
+      s.R.open('equipment');
+      var weaponBtns = s.doc.querySelectorAll('[data-addweapon]');
+      setRouteCase(s, {
+        refHashOk: s.runInCtx('location.hash') === '#/ref',
+        equipmentButtonsPresent: weaponBtns.length > 0,
+      });
+      break;
+    }
+    case 'route-reload-map': {
+      // Cold load at #/map is captured before the fixture in
+      // runCase; here the fixture's sheet must have moved the hash
+      // in step (renderSheet's wrapper), as any navigation does.
+      var fighterId2 = s.T.state.characters[0].id;
+      setRouteCase(s, { hashAfterFixtureOk: s.runInCtx('location.hash') === '#/character/' + fighterId2 });
+      break;
+    }
+    case 'route-reload-character': {
+      // Cold load at #/character/route-hero-1 is captured before the
+      // fixture in runCase; the seeded character must still be
+      // reachable by its URL after the fixture loads.
+      s.runInCtx("location.hash = '#/character/route-hero-1';");
+      setRouteCase(s, {
+        seededActive: s.runInCtx('state.activeId') === 'route-hero-1',
+        seededSheetShown: s.runInCtx("document.getElementById('viewSheet').style.display") !== 'none',
       });
       break;
     }
@@ -6100,11 +6203,31 @@ async function runCase(code, c) {
   }
   var s;
   try {
-    s = harness.createSheet(code, fc ? { fakeCloud: fc, seed: c.seed } : (c.seed ? { seed: c.seed } : undefined));
+    var sheetOpts = fc ? { fakeCloud: fc, seed: c.seed } : (c.seed ? { seed: c.seed } : {});
+    if (c.initialHash) sheetOpts.initialHash = c.initialHash;
+    s = harness.createSheet(code, sheetOpts);
   } catch (e) {
     result.status = 'ERROR';
     result.failures.push('ERROR loading sheet: ' + e.message);
     return result;
+  }
+  // Routing cold-load cases (PR #17): the route apply runs during
+  // script eval, before the fixture loads — and the party cloud-init
+  // lands a moment later and re-renders. Capture which view the
+  // sheet opened on AFTER letting the init settle, before the
+  // fixture navigates away: on the fix the map/sheet is still
+  // showing; on main the init yanked it (or it never opened).
+  if (c.initialHash) {
+    await sleep(250);
+    setRouteCase(s, {
+      coldHash: s.runInCtx('location.hash'),
+      coldMapShown: s.runInCtx("document.getElementById('viewMap').style.display") !== 'none',
+      coldMapTitle: mapText(s).indexOf('Battle Map') !== -1,
+      coldSheetShown: s.runInCtx("document.getElementById('viewSheet').style.display") !== 'none',
+      coldSheetShowsFighter: s.sheetText().indexOf('Test Fighter') !== -1,
+      coldRosterShown: s.runInCtx("document.getElementById('viewRoster').style.display") !== 'none',
+      coldDmShown: s.runInCtx("document.getElementById('viewDM').style.display") !== 'none',
+    });
   }
   var beforeLogLen = 0;
   try {

@@ -155,6 +155,10 @@
     if (tab) refTab = tab;
     showView('viewRef');
     renderReference();
+    /* Routing (PR #17): the Reference view has a URL too. Guarded —
+       routes.js loads after this file, so the name resolves at click
+       time, not at load time. */
+    if (typeof routeSetHash === "function") routeSetHash("#/ref");
     window.scrollTo(0, 0);
   }
 

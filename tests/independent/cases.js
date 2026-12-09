@@ -1742,6 +1742,39 @@ var CASES = [
     action: { type: 'map-claim-taken-over' },
     expected: { mapState: { phaseA_banner: true, phaseA_playing: false, phaseB_banner: false, phaseB_playing: true, phaseC_banner: true, phaseC_playing: false, phaseD_banner: false, phaseD_playing: true } } },
 
+  // Routing cases (PR #17, 9 Dec 2026): hash URLs per view, so a
+  // reload lands back where you were instead of the roster. The
+  // cold-load cases open with initialHash (threaded into the sheet
+  // before its scripts run); runCase captures the opened view after
+  // the party init settles, before the fixture loads.
+  { id: 'route-parse', group: 'routing', name: 'Route parsing (PR #17): every hash maps to the right view — roster, a character by id, DM, map, ref — and empty, garbage and id-less character hashes fall back to the roster',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'route-parse' },
+    expected: { mapState: { parse: '{"roster":"roster","character":"character","charId":"abc","dm":"dm","map":"map","ref":"ref","empty":"roster","bogus":"roster","charEmpty":"roster","encoded":"a b"}' } } },
+  { id: 'route-nav-updates-hash', group: 'routing', name: 'Navigation updates the hash (PR #17): opening a sheet, the map, back to the roster, DM combat and back each leave the URL on that view',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'route-nav-updates-hash' },
+    expected: { mapState: { sheetHashOk: true, mapHashOk: true, rosterHashOk: true, dmHashOk: true, rosterHashOk2: true } } },
+  { id: 'route-hashchange-applies', group: 'routing', name: 'Back/forward (PR #17): setting the hash drives the view — #/dm, #/map, a character URL, a garbage hash and an unknown character id all land where they should, and the unknown id resets the hash to the roster, and the Reference view is hidden once you leave it (review fix: Back from #/ref used to leave #viewRef visible under the new view)',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'route-hashchange-applies' },
+    expected: { mapState: { dmShown: true, mapShown: true, refShown: true, rosterHiddenAfterRef: true, sheetShowsWarlock: true, sheetHashOk: true, refHiddenAfterCharacter: true, rosterAfterBogus: true, rosterAfterBadId: true, hashResetToRoster: true } } },
+  { id: 'route-ref-tab-preserved', group: 'routing', name: 'Reference tab is preserved (PR #17): opening the Equipment tab sets the hash to #/ref without the hashchange apply flipping the view back to the Spells tab and wiping the equipment buttons',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'route-ref-tab-preserved' },
+    expected: { mapState: { refHashOk: true, equipmentButtonsPresent: true } } },
+  { id: 'route-reload-map', group: 'routing', name: 'Reload restores the map (PR #17): a cold load at #/map shows the map — not the roster — and it is still showing after the party cloud-init lands (the init re-render used to yank every view back to the roster)',
+    fixture: fighter(), party: [warlock()],
+    initialHash: '#/map',
+    action: { type: 'route-reload-map' },
+    expected: { mapState: { coldHash: '#/map', coldMapShown: true, coldMapTitle: true, coldSheetShown: false, coldRosterShown: false, coldDmShown: false, hashAfterFixtureOk: true } } },
+  { id: 'route-reload-character', group: 'routing', name: 'Reload restores a character (PR #17): a cold load at #/character/<id> shows that character’s sheet — seeded in localStorage as a previous session would leave it — and the character stays reachable by its URL',
+    fixture: fighter(), party: [warlock()],
+    seed: { 'dnd-standalone-party-v1': JSON.stringify({ characters: [{ id: 'route-hero-1', name: 'Test Fighter' }], activeId: null }) },
+    initialHash: '#/character/route-hero-1',
+    action: { type: 'route-reload-character' },
+    expected: { mapState: { coldHash: '#/character/route-hero-1', coldSheetShown: true, coldSheetShowsFighter: true, coldMapShown: false, coldRosterShown: false, coldDmShown: false, seededActive: true, seededSheetShown: true } } },
+
   // Sync-protocol cases (SYNC_PROTOCOL.md, SYNC_DESIGN.md §10). Two
   // browsers sharing one harness fake cloud; the scenarios live in
   // run.js (runSyncCase). expected.syncState reads the scenario's
