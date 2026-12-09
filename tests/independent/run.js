@@ -1530,11 +1530,13 @@ async function doAction(s, c, ctx) {
       await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
       await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
       var queueBefore = s.runInCtx('mapIntents.length');
+      s.runInCtx('(function(){ window.__deletedKeys = []; var origDelete = mapDeleteImageBlob; mapDeleteImageBlob = function (k) { window.__deletedKeys.push(k); return origDelete(k); }; return "ok"; })()');
       s.runInCtx('(function(){ mapUploadDataUrl = function () { return Promise.resolve({ ok: true, url: "/api/map-image?key=party", blobKey: "party", width: 800, height: 600, bytes: 100, format: "png" }); }; return "ok"; })()');
       s.runInCtx('mapFinishUpload("data:image/png;base64,AAAA", 800, 600);');
       await sleep(500);
       var queueAfter = s.runInCtx('mapIntents.length');
-      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter });
+      var deletedKeys = s.runInCtx('(window.__deletedKeys || []).join(",")');
+      setMapCase(s, { queueBefore: queueBefore, queueAfter: queueAfter, deletedKeys: deletedKeys });
       break;
     }
     case 'map-claim-taken-over': {

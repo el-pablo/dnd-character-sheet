@@ -1731,7 +1731,7 @@ var CASES = [
   { id: 'map-image-upload-drop-guard', group: 'map', name: 'Map upload drop guard (PR #15, 9 Dec 2026): when the upload returns a URL the record-time validator drops, mapFinishUpload must not set the image locally and must not show the success toast — the 9 Dec 2026 failure was the opposite, a "whole party can see it now" toast for an image only the uploader\'s browser held',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     action: { type: 'map-image-upload-drop-guard' },
-    expected: { mapState: { 'map.image.url': 'https://example.com/maps/tavern.jpg', queueBefore: 0, queueAfter: 0 }, toast: ["couldn't be updated"] } },
+    expected: { mapState: { 'map.image.url': 'https://example.com/maps/tavern.jpg', queueBefore: 0, queueAfter: 0, deletedKeys: 'party' }, toast: ["couldn't be updated"] } },
   { id: 'map-claim-taken-over', group: 'map', name: 'Footer claim vs map claim: the identity panel follows the LIVE server token owner — after B takes the Fighter over, A sees the taken-over panel and Re-claim (never "You are playing X"); Re-claim hands it back; a release puts the panel back to "You are playing X"',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     seed: { 'dnd-visitor-id-v1': 'v-browser-a-00000001' },

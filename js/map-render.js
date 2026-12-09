@@ -249,6 +249,10 @@ function mapFinishUpload(dataUrl, width, height) {
        record time and the upload only ever showed in the
        uploader's browser. */
     if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'setImage', image: img })) {
+      /* The blob was just uploaded but the image will never be
+         used: delete it so a dropped intent does not leave an
+         orphan in the store (review 6260740106, optional point). */
+      if (j.blobKey) mapDeleteImageBlob(j.blobKey);
       showToast("Map image", "—", "Upload saved but the map couldn't be updated — try again", "");
       renderMap();
       return;
