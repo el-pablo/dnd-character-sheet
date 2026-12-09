@@ -74,12 +74,16 @@ function num(v, fallback) {
 function sanitizeImage(img) {
   if (!img || typeof img !== 'object') return null;
   var url = String(img.url || '');
-  /* A map image is either a Blob URL from this store (uploaded) or an
-     external https URL the DM pasted (the staging path, and any image
-     hosted elsewhere). Anything else is not a map image. */
+  /* A map image is a Blob URL from this store (uploads before the
+     PR #14 proxy), an external https URL the DM pasted (the staging
+     path, and any image hosted elsewhere), or a same-origin proxy
+     URL from /api/map-image (PR #14: uploads are stored as private
+     blobs and served back through the route, so the URL is
+     relative, not a Blob URL). Anything else is not a map image. */
   var okUrl = url === '' ? false :
     /^https:\/\/[^/]+\.blob\.vercel-storage\.com\//.test(url) ||
-    /^https:\/\/[^\s/$.?#].[^\s]*$/.test(url);
+    /^https:\/\/[^\s/$.?#].[^\s]*$/.test(url) ||
+    /^\/api\/map-image\?key=maps%2F[a-z0-9]{16}\.(jpg|png|webp)$/.test(url);
   if (!okUrl) return null;
   return {
     url: url,

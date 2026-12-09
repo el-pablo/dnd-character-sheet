@@ -240,11 +240,22 @@ function mapFinishUpload(dataUrl, width, height) {
       renderMap();
       return;
     }
+    var img = { url: j.url, blobKey: j.blobKey, width: j.width || width, height: j.height || height, bytes: j.bytes || 0, format: j.format || "" };
+    /* Intent: the new image is an explicit setImage. Record FIRST: a
+       URL the validator drops is not set locally either, or the sheet
+       would show an image the cloud never holds behind a "whole
+       party can see it now" toast — that is exactly what happened
+       on 9 Dec 2026, when the PR #14 proxy URL was dropped at
+       record time and the upload only ever showed in the
+       uploader's browser. */
+    if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'setImage', image: img })) {
+      showToast("Map image", "—", "Upload saved but the map couldn't be updated — try again", "");
+      renderMap();
+      return;
+    }
     if (oldKey) mapDeleteImageBlob(oldKey);
-    map.map.image = { url: j.url, blobKey: j.blobKey, width: j.width || width, height: j.height || height, bytes: j.bytes || 0, format: j.format || "" };
+    map.map.image = img;
     if (j.width) mapWorldSize = { w: j.width, h: j.height };
-    /* Intent: the new image is an explicit setImage. */
-    if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'setImage', image: map.map.image });
     mapMutate();
     renderMap();
     showToast("Map image uploaded", "—", "The whole party can see it now", "");
