@@ -40,9 +40,16 @@ async function postJson(path, body) {
 }
 
 (async function main() {
-  // 1. GET is not allowed on the upload route (a read — no write).
+  // 1. Bare GET (no key) is a 400 — GET is the image proxy now, and
+  // it needs a maps/ key (read-only, no write). A party-document key
+  // or a traversal is also a 400: party docs are never reachable
+  // through the proxy.
   const getRes = await fetch(BASE + '/api/map-image');
-  check('GET /api/map-image is 405', getRes.status === 405, 'got ' + getRes.status);
+  check('bare GET /api/map-image is 400', getRes.status === 400, 'got ' + getRes.status);
+  const getParty = await fetch(BASE + '/api/map-image?key=party.json');
+  check('proxy GET with a party key is 400', getParty.status === 400, 'got ' + getParty.status);
+  const getTrav = await fetch(BASE + '/api/map-image?key=maps/../../party.json');
+  check('proxy GET with a traversal key is 400', getTrav.status === 400, 'got ' + getTrav.status);
 
   // 2. Too big: a valid JPEG header padded to ~3.1 MB decoded
   // (about 4.1 MB of base64 — under Vercel's ~4.5 MB body limit, over
