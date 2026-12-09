@@ -516,6 +516,27 @@ function createSheet(code, opts) {
   var doc = new Document();
   parseFragment(code.bodyHtml, doc.body);
 
+  // Minimal location + window hashchange support (routing, PR #17):
+  // the sheet reads location.hash and listens for hashchange. The
+  // stub fires the registered hashchange listeners synchronously
+  // when the hash actually changes — a real browser fires the event
+  // after the assignment — and stays silent when the value is
+  // unchanged. opts.initialHash seeds the hash a case opens with,
+  // so a cold load at #/map can be tested for real.
+  var hashListeners = [];
+  var currentHash = (opts && typeof opts.initialHash === 'string') ? opts.initialHash : '';
+  var locationStub = { href: 'http://localhost/' };
+  Object.defineProperty(locationStub, 'hash', {
+    get: function () { return currentHash; },
+    set: function (v) {
+      var nv = String(v == null ? '' : v);
+      if (nv === currentHash) return;
+      currentHash = nv;
+      hashListeners.slice().forEach(function (fn) { try { fn({ type: 'hashchange' }); } catch (e) {} });
+    },
+    configurable: true, enumerable: true,
+  });
+
   // The fetch the sheet sees. Default: the blob_not_configured stub
   // (the sheet falls back to localStorage, as it does on a link with
   // no store). With opts.fakeCloud, /api/map is served from a shared
@@ -561,6 +582,11 @@ function createSheet(code, opts) {
     Promise: Promise, Error: Error, isNaN: isNaN, parseInt: parseInt,
     parseFloat: parseFloat, encodeURIComponent: encodeURIComponent,
     document: doc,
+    location: locationStub,
+    // window.addEventListener: only hashchange is recorded (routing,
+    // PR #17) — bindMapWindow's pointer listeners register here too
+    // and simply never fire in the harness, as before.
+    addEventListener: function (t, fn) { if (t === 'hashchange' && typeof fn === 'function') hashListeners.push(fn); },
     localStorage: {
       getItem: function (k) { return store.has(k) ? store.get(k) : null; },
       setItem: function (k, v) { store.set(k, String(v)); },
