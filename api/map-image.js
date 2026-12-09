@@ -104,6 +104,13 @@ async function proxyImage(req, res, info) {
     res.setHeader('Content-Length', String(buf.length));
     return res.status(200).end(buf);
   } catch (e) {
+    /* A 404 that get() throws (older SDK shapes throw instead of
+       returning null) is a missing image, not a store failure: answer
+       404 like the null branch above, instead of letting sendError
+       map a "Blob not found" message to 503 (PR #14 review). */
+    if (e && (e.status === 404 || /not found/i.test(String(e.message || e)))) {
+      return res.status(404).json({ error: 'not_found' });
+    }
     return lib.sendError(res, e, info);
   }
 }

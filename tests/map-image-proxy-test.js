@@ -28,6 +28,9 @@ const PNG = Buffer.from(PNG_B64, 'base64');
 
 // In-memory fake Blob store, keyed by pathname: { body: Buffer, contentType }.
 const store = new Map();
+// Keys whose get() throws a not-found error instead of returning null
+// (older SDK shapes) — for the thrown-404 case (e).
+const throwKeys = new Set();
 const putCalls = [];
 const getCalls = [];
 
@@ -51,6 +54,7 @@ const fakeBlob = {
     var opts = options || {};
     getCalls.push({ key: key, access: opts.access });
     assert.strictEqual(opts.access, 'private', 'proxy get must use private access');
+    if (throwKeys.has(key)) throw new Error('Blob not found');
     if (!store.has(key)) return null; // SDK v2 returns null on 404
     var rec = store.get(key);
     return {
@@ -166,6 +170,14 @@ async function callGet(key, viaUrl) {
   assert.strictEqual(r.json.ok, true, 'delete should return ok');
   g = await callGet(blobKey, false);
   assert.strictEqual(g.status, 404, 'GET after delete should be 404');
+
+  // (e) A 404 that get() throws (instead of returning null) is still a
+  // 404, not a 503 (PR #14 review): the message contains "Blob", which
+  // sendError would otherwise map to blob_not_configured.
+  throwKeys.add('maps/bbbbbbbbbbbbbbbb.png');
+  g = await callGet('maps/bbbbbbbbbbbbbbbb.png', false);
+  assert.strictEqual(g.status, 404, 'thrown 404 should be 404, got ' + g.status);
+  assert.strictEqual(g.json && g.json.error, 'not_found', 'thrown 404 should be not_found');
 
   console.log('map-image-proxy-test: all assertions passed');
 })().catch((e) => { console.error('map-image-proxy-test FAILED:', e); process.exit(1); });
