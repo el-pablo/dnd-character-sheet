@@ -875,12 +875,20 @@ function createFakeCloud() {
        the retry, which must then 409 and adopt (pruning the
        landed intents) instead of re-sending them (the lost-200 /
        409-ordering interleaving). One-shot: consumed by the next
-       POST to that store. */
+       POST to that store.
+     - failNextGets(name, count, status, error): the next `count`
+       GETs to that store answer with the given status and error
+       instead of the document (default 503 blob_not_configured)
+       — a cold backend misreporting, or a genuinely absent store.
+       The client's init / poll must treat one such verdict as
+       transient and retry, and latch local-only only after
+       consecutive confirmations (PR #18). */
   var postDelays = {};
   var postResponseDelays = {};
   var getDelays = {};
   var stallBodies = {};
   var failPosts = {};
+  var failGets = {};
   var loseNextResponses = {};
   var delayNextResponses = {};
   var forceNextConflicts = {};
@@ -890,6 +898,9 @@ function createFakeCloud() {
   function delayNextGet(name, ms) { getDelays[name] = ms; }
   function stallNextGetBody(name) { stallBodies[name] = true; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
+  function failNextGets(name, count, status, error) {
+    failGets[name] = { count: count, status: status || 503, error: error || 'blob_not_configured' };
+  }
   function loseNextPostResponse(name) { loseNextResponses[name] = true; }
   function delayNextResponse(name, ms) { delayNextResponses[name] = ms; }
   function forceConflictNextPost(name) { forceNextConflicts[name] = true; }
@@ -970,6 +981,11 @@ function createFakeCloud() {
       var name = m[1];
       if (method === 'GET') {
         calls[name]++;
+        var fg = failGets[name];
+        if (fg && fg.count > 0) {
+          fg.count--;
+          return jsonResp(fg.status, { error: fg.error, blobConfigured: false, diag: { hasStoreId: false, hasOidc: false, hasRwToken: false } });
+        }
         var gd = getDelays[name];
         if (gd) {
           delete getDelays[name];
@@ -1152,7 +1168,7 @@ function createFakeCloud() {
      local state, with the server's semantics (temp absorption,
      death-save clear on heal, uid dedupe) — the same function the
      fake cloud's POST path applies. */
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, loadSheetCss: loadSheetCss, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };
