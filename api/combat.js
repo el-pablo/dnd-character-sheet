@@ -207,7 +207,7 @@ module.exports = async (req, res) => {
 
     return res.status(405).json({ error: 'method_not_allowed' });
   } catch (e) {
-    return lib.sendError(res, e, info);
+    return lib.sendError(res, e, info, store.storeName());
   }
 };
 

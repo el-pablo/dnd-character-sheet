@@ -79,8 +79,11 @@
 //   opening with stale local state), cloudSeed: a map object the fake
 //   cloud already holds, cloudSeedRolls: a rolls object the fake cloud
 //   already holds (stored verbatim — the fake cloud does NOT coerce
-//   `at` or implement removeEntry), or twoBrowser: true (two sheets,
-//   one cloud).
+//   `at` or implement removeEntry), failMapGets: N (the next N GETs
+//   to /api/map answer 503 blob_not_configured instead of the document
+//   — PR #18: the load-time init must treat one such verdict as
+//   transient and latch local-only only after consecutive
+//   confirmations), or twoBrowser: true (two sheets, one cloud).
 //   Expected fields dmDisplay / dmDisplayAbsent read the DM view text,
 //   rosterDisplay / rosterDisplayAbsent read the roster text,
 //   storedAbsent asserts the localStorage party file does NOT contain
@@ -1736,6 +1739,20 @@ var CASES = [
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     action: { type: 'map-upload-button-in-setup' },
     expected: { mapState: { uploadRow: 'same-row', noteFixed: true, fileInputClicked: true, playerUpload: false, playerUrlInput: false } } },
+  { id: 'map-nostore-init-recovers', group: 'map', name: 'No-store verdict is retryable, not permanent (PR #18, 10 Dec 2026): the cloud already holds a map with a token at (7,3) and this browser\'s first /api/map GET answers blob_not_configured (the cold window Paul\'s watcher loaded in) — the init must NOT latch local-only, the tick must retry it, and the browser must adopt the server doc. FAILS on main: the first verdict latches, the tick never retries, the token is never seen',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    cloudSeed: { version: 1, rev: 5, updatedAt: '2026-12-10T21:00:00.000Z', name: 'Live Map', map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } }, tokens: [{ id: 'tok-live-fighter', kind: 'character', charId: 'x', foeId: null, name: 'Test Fighter', x: 7, y: 3, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }], ruler: null, dm: { visitorId: null, claimedAt: null }, fog: { enabled: false, revealed: [] }, combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false }, templates: [], pings: [] },
+    failMapGets: 1,
+    action: { type: 'map-nostore-init-recovers' },
+    expected: { mapState: { sheetX: 7, sheetY: 3, sheetRev: 5, knownAbsent: false, status: 'Shared map — every browser in the party sees the same map.' } } },
+  { id: 'map-nostore-latches-after-three', group: 'map', name: 'Genuine no-store still latches local-only — after three consecutive verdicts (PR #18, 10 Dec 2026): with no store at all, one blob_not_configured must NOT latch (still retrying), two must NOT latch, three must latch, and only then is the local map authoritative with the party\'s tokens creatable when the map opens. FAILS on main: the first verdict latches at once',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'map-nostore-latches-after-three' },
+    expected: { mapState: { afterOneKnownAbsent: false, afterOneInitDone: false, afterOneStatus: 'Map cloud sync failed — using this browser’s copy. The map may be out of sync with the group.', afterTwoKnownAbsent: false, afterTwoInitDone: false, afterThreeKnownAbsent: true, afterThreeInitDone: true, afterThreeStatus: 'Map is saved in this browser only — the cloud store is not set up for this link.', tokenCount: 2 }, mapDisplay: ['saved in this browser only'] } },
+  { id: 'map-retrying-message-honest', group: 'map', name: 'Honest retrying message (PR #18, 10 Dec 2026): the first transient flush failure must show the neutral "Saving map…" status, not the retrying text — the cold-backend first attempt usually lands on retry. Only when a retry ALSO fails does the retrying text appear; once the store recovers the save lands, the server holds the dragged token at (2,0), and the status clears to Shared. FAILS on main: the first failure shows the retrying text at once',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-retrying-message-honest' },
+    expected: { mapState: { statusAfterFirst: 'Saving map…', statusAfterSecond: 'Map not saved to cloud — retrying. Your changes are safe in this browser.', statusAfterRecovery: 'Shared map — every browser in the party sees the same map.', serverX: 2 } } },
   { id: 'map-claim-taken-over', group: 'map', name: 'Footer claim vs map claim: the identity panel follows the LIVE server token owner — after B takes the Fighter over, A sees the taken-over panel and Re-claim (never "You are playing X"); Re-claim hands it back; a release puts the panel back to "You are playing X"',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     seed: { 'dnd-visitor-id-v1': 'v-browser-a-00000001' },

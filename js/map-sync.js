@@ -52,6 +52,24 @@ var mapCloudKnownAbsent = false;
 var mapRenderPending = false;
 var mapInitDone = false;
 var mapInitInFlight = false;
+/* "No store" is a verdict, not a fact: a single blob_not_configured
+   can be a cold backend misreporting (a Postgres error whose message
+   matches the blob pattern — see lib/blob-store.js sendError) or a
+   transient 503. Local-only mode latches only after N CONSECUTIVE
+   confirmations, so one bad response can never wedge a tab into
+   local-only for the session (10 Dec 2026: a watcher loaded during
+   the cold window, latched on the first GET, and never saw a move
+   for 3 minutes — warm-up itself is seconds). Any successful server
+   answer — a doc adopt, or a readable /api/versions — clears the
+   streak, so only failures in a row count. */
+var mapNoStoreStrikes = 0;
+var MAP_NO_STORE_STRIKES = 3;
+/* Consecutive transient flush failures. The first failure of a save
+   is usually a cold backend that lands on retry seconds later, so
+   it must not read as a failure: it keeps the neutral "Saving
+   map…" status. Only when a retry ALSO fails does the retrying text
+   appear. Reset on any definitive flush outcome. */
+var mapFlushFailures = 0;
 /* A remote map state that arrived while the user was dragging,
    panning or calibrating (see mapInteractionActive): held here until
    the interaction ends, then applied by mapFlushPendingRemote. */
@@ -125,6 +143,29 @@ function setMapStatus(t) {
   } catch (e) {}
   try { if (window.DND_SYNC && window.DND_SYNC.renderSyncStatus) window.DND_SYNC.renderSyncStatus(); } catch (e) {}
 }
+/* Count one blob_not_configured verdict towards the local-only
+   latch. Returns true when the streak reached the threshold and the
+   tab is now local-only (MAP_LOCAL set); false while the verdict is
+   still unconfirmed and the client must keep retrying. */
+function mapNoteNoStore() {
+  mapNoStoreStrikes++;
+  if (mapNoStoreStrikes < MAP_NO_STORE_STRIKES) return false;
+  mapCloudKnownAbsent = true;
+  mapCloudConfigured = false;
+  setMapStatus(MAP_LOCAL);
+  return true;
+}
+function mapClearNoStoreStrikes() { mapNoStoreStrikes = 0; }
+/* Count one transient flush failure. The first keeps the neutral
+   "Saving map…" status (the retry usually lands seconds later);
+   the second — a retry that also failed — shows the retrying text.
+   Schedules the retry in both cases. */
+function mapNoteFlushFailure() {
+  mapFlushFailures++;
+  scheduleMapRetry();
+  setMapStatus(mapFlushFailures < 2 ? "Saving map…" : MAP_RETRYING);
+}
+function mapClearFlushFailures() { mapFlushFailures = 0; }
 /* Sync-stats hooks (js/cloud.js owns the counters): count this
    store's document fetches and successful saves for the More-menu
    readout. Guarded — map-sync.js also loads in harnesses where the
@@ -223,6 +264,9 @@ function mapCheckIdentity() {
    js/sync-diff.js). When this session made no map edits, the server
    is the truth for a fresh load. */
 function adoptMapDoc(j, rejected, opts) {
+  /* A doc adopted from the server proves the store is reachable:
+     any streak of "no store" verdicts is broken. */
+  mapClearNoStoreStrikes();
   var serverDoc = mapDocFrom(j);
   var firstAdopt = !mapAdopted;
   if (rejected && rejected.length) {
@@ -356,6 +400,7 @@ function flushMapOps(chained) {
   if (!sent.length) {
     mapDirty = false;
     mapFlushWriteId = null;
+    mapClearFlushFailures();
     setMapStatus(MAP_SHARED);
     return Promise.resolve(true);
   }
@@ -409,6 +454,7 @@ function flushMapOps(chained) {
       adoptMapDoc(j, j.rejected, { flushed: true });
       mapFlushWriteId = null;
       mapFlushOps = null;
+      mapClearFlushFailures();
       mapNoteSaved();
       if (mapDirty) {
         if (mapFlushStreak < 2) {
@@ -433,6 +479,7 @@ function flushMapOps(chained) {
       mapConflictAttempts++;
       if (mapConflictAttempts <= 3) return flushMapOps(true);
       mapConflict = true;
+      mapClearFlushFailures();
       setMapStatus(MAP_CONFLICT);
       try { showToast("Map sync conflict", "—", "Your last map change could not be merged. Reload to see the latest map.", ""); } catch (e) {}
       return false;
@@ -447,6 +494,9 @@ function flushMapOps(chained) {
          the old behaviour stands: surface it, do NOT schedule
          a retry, and the ops stay queued for a later edit. */
       if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
+      /* A rejected batch is a definitive outcome, not a transient
+         failure: the retrying counter restarts from here. */
+      mapClearFlushFailures();
       var badMapIdx = (j && typeof j.failedOpIndex === 'number') ? j.failedOpIndex : -1;
       if (badMapIdx >= 0 && badMapIdx < sent.length) {
         var badMapOp = sent[badMapIdx];
@@ -475,25 +525,30 @@ function flushMapOps(chained) {
       return false;
     }
     if (j && j.error === "blob_not_configured") {
-      /* No store: the POST never happened, so the ops did not
-         land — clear the unconfirmed set (see flushPartyOps).
-         The id was never stamped either, so the frozen flush
-         state goes too. */
+      /* No store — or so one response claims: the POST never
+         happened, so the ops did not land — clear the unconfirmed
+         set (see flushPartyOps). The id was never stamped either,
+         so the frozen flush state goes too. The verdict itself is
+         only counted, not trusted: latch local-only mode only after
+         consecutive confirmations (mapNoteNoStore); until then this
+         is a transient failure and the retry runs. */
       if (typeof resolveMapIntentsUnconfirmed === 'function') resolveMapIntentsUnconfirmed(sent);
       mapFlushWriteId = null;
       mapFlushOps = null;
-      mapCloudKnownAbsent = true;
-      mapCloudConfigured = false;
-      setMapStatus(MAP_LOCAL);
+      if (!mapNoteNoStore()) mapNoteFlushFailure();
     } else {
-      scheduleMapRetry();
-      setMapStatus(MAP_RETRYING);
+      /* Any other error is a server answer, not a "no store"
+         verdict: the streak is broken. */
+      mapClearNoStoreStrikes();
+      mapNoteFlushFailure();
     }
     return false;
   }).catch(function () {
     mapSaving = false;
-    scheduleMapRetry();
-    setMapStatus(MAP_RETRYING);
+    /* No verdict was received at all (network error / timeout), so
+       the "no store" streak is broken too. */
+    mapClearNoStoreStrikes();
+    mapNoteFlushFailure();
     return false;
   });
 }
@@ -531,6 +586,10 @@ function mapFlushPendingRemote() {
    /api/versions answer; null means "fetch unconditionally", the
    fallback when versions is unreadable). */
 function mapFetchIfMoved(revs) {
+  /* A readable /api/versions answer proves the backend is up: any
+     streak of "no store" verdicts is broken, even when this poll
+     fetches nothing because the rev has not moved. */
+  if (revs) mapClearNoStoreStrikes();
   if (!mapInitDone || mapCloudKnownAbsent) return Promise.resolve(false);
   /* Never poll while our own POST is in flight (see
      partyFetchIfMoved in js/cloud.js): the poll's adopt would
@@ -546,14 +605,21 @@ function mapFetchIfMoved(revs) {
   return mapFetchTimeout("/api/map").then(function (r) { return r.json(); }).then(function (j) {
     if (!j || j.error) {
       if (j && j.error === "blob_not_configured") {
-        mapCloudKnownAbsent = true;
-        mapCloudConfigured = false;
-        setMapStatus(MAP_LOCAL);
+        /* Count the verdict, do not trust it: latch local-only
+           mode only after consecutive confirmations; until then
+           the poll keeps running and the status is the transient
+           failure text. */
+        if (!mapNoteNoStore()) setMapStatus(MAP_FAILED);
       } else {
+        mapClearNoStoreStrikes();
         setMapStatus(MAP_FAILED);
       }
       return false;
     }
+    /* The doc arrived: the store is reachable. (The non-empty path
+       below resets again via adoptMapDoc; the empty-doc bootstrap
+       needs this one.) */
+    mapClearNoStoreStrikes();
     mapCloudConfigured = !!j.blobConfigured;
     if (!j.updatedAt && !(j.tokens || []).length && !j.name && !(j.map && j.map.image)) {
       /* No shared map yet: push this browser's, but only if this
@@ -587,6 +653,9 @@ function mapFetchIfMoved(revs) {
     if (mapDirty) flushMapOps(false);
     return true;
   }).catch(function () {
+    /* No verdict was received (network error / timeout), so the
+       "no store" streak is broken too. */
+    mapClearNoStoreStrikes();
     setMapStatus(MAP_FAILED);
     return false;
   });
@@ -604,7 +673,9 @@ function mapInit() {
   if (mapInitInFlight) return;
   /* A fresh init is a fresh check: clear the sticky "no store" flag —
      the fetch below will set it again immediately if the store really
-     is absent. */
+     is absent. The strike counter is NOT reset here: the streak must
+     survive across init retries, or "consecutive" would never be
+     reached and a genuinely absent store would never latch. */
   mapCloudKnownAbsent = false;
   mapInitInFlight = true;
   mapNoteDocFetch();
@@ -612,22 +683,33 @@ function mapInit() {
     mapInitInFlight = false;
     if (!j || j.error) {
       if (j && j.error === "blob_not_configured") {
-        mapInitDone = true;
-        mapCloudKnownAbsent = true;
-        mapCloudConfigured = false;
-        setMapStatus(MAP_LOCAL);
-        /* No store exists: the local map is authoritative, so tokens
-           for the open map can be created now. (Any other error leaves
-           the gate closed — the server state is unknown, and creating
-           tokens from a stale local copy could duplicate them.) */
-        mapSyncTokensIfOpen();
+        if (mapNoteNoStore()) {
+          /* Confirmed absent (see mapNoteNoStore): the local map is
+             authoritative, so tokens for the open map can be created
+             now. Until the streak completes, initDone stays false
+             and the sync tick retries the init — the gate stays
+             closed, because the server state is unknown and creating
+             tokens from a stale local copy could duplicate them. */
+          mapInitDone = true;
+          mapCloudConfigured = false;
+          mapSyncTokensIfOpen();
+        } else {
+          /* Not yet confirmed: transient failure, initDone stays
+             false, the sync tick retries the init. */
+          setMapStatus(MAP_FAILED);
+        }
       } else {
         /* Transient failure: initDone stays false, the sync tick
            retries the init. */
+        mapClearNoStoreStrikes();
         setMapStatus(MAP_FAILED);
       }
       return;
     }
+    /* The doc arrived: the store is reachable. (The non-empty path
+       below resets again via adoptMapDoc; the empty-doc bootstrap
+       needs this one.) */
+    mapClearNoStoreStrikes();
     mapInitDone = true;
     mapCloudConfigured = !!j.blobConfigured;
     if (!j.updatedAt && !(j.tokens || []).length && !j.name && !(j.map && j.map.image)) {
@@ -659,7 +741,10 @@ function mapInit() {
     startMapPoller();
   }).catch(function () {
     mapInitInFlight = false;
-    /* initDone stays false: the sync tick retries the init. */
+    /* initDone stays false: the sync tick retries the init. No
+       verdict was received (network error / timeout), so the
+       "no store" streak is broken too. */
+    mapClearNoStoreStrikes();
     setMapStatus(MAP_FAILED);
   });
 }
@@ -698,7 +783,11 @@ if (typeof window !== "undefined" && window.DND_SYNC && window.DND_SYNC.register
   window.DND_SYNC.register({
     name: "map", initDone: function () { return mapInitDone; }, init: mapInit,
     knownAbsent: function () { return mapCloudKnownAbsent; },
-    markAbsent: function () { mapCloudKnownAbsent = true; },
+    /* The versions path reports the same verdict (js/cloud.js
+       marks every store absent when /api/versions answers
+       blob_not_configured): it counts towards the latch like any
+       other verdict, it does not latch on its own. */
+    markAbsent: function () { mapNoteNoStore(); },
     getRev: function () { return mapServerRev; }, getWriteId: function () { return mapWriteId; },
     fetchIfMoved: mapFetchIfMoved, flushBeacon: mapFlushBeacon
   });

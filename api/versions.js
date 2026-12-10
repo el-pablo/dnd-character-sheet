@@ -45,6 +45,6 @@ module.exports = async (req, res) => {
     try { await adapter.seedVersions(derived); } catch (e) {}
     return res.status(200).json(Object.assign(derived, { blobConfigured: info.blobConfigured, diag: info.diag }));
   } catch (e) {
-    return lib.sendError(res, e, info);
+    return lib.sendError(res, e, info, store.storeName());
   }
 };

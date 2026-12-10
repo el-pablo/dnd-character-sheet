@@ -283,8 +283,26 @@ async function waitFor(fn, timeoutMs, label) {
 // it resolves on a microtask, with the stub fetch it resolves to
 // blob_not_configured. Either way, wait until it has finished before
 // a case acts, or the init reconciliation could race the action.
+// PR #18 (10 Dec 2026): one blob_not_configured verdict no longer
+// finishes the init — it stays unfinished until the sync tick retries
+// it (the real browser's tick does that in 4s with the map open, 15s
+// otherwise), and the harness runs no timer loop of its own, so a
+// bare wait would time out on the stub. Drive one tick per wait cycle
+// while the init is unfinished: the tick's pending-init branch calls
+// init() and returns early, so no versions round runs and no extra
+// verdict is counted — each pumped tick is exactly one more init
+// attempt, and after three consecutive verdicts the init latches and
+// this wait passes.
 async function waitMapInit(s) {
-  await waitFor(function () { return s.runInCtx('mapInitDone') === true; }, 5000, 'mapInitDone');
+  var start = Date.now();
+  for (;;) {
+    var done = null;
+    try { done = s.runInCtx('mapInitDone') === true; } catch (e) { done = null; }
+    if (done) return;
+    if (Date.now() - start > 5000) throw new Error('timed out waiting for: mapInitDone');
+    try { await s.runInCtx('window.DND_SYNC.tickNow()'); } catch (e) {}
+    await sleep(50);
+  }
 }
 
 function dispatchPointer(el, type, x, y, pointerType) {
@@ -1568,6 +1586,103 @@ async function doAction(s, c, ctx) {
       var playerUpload = s.runInCtx('!!document.getElementById("mapUpload")');
       var playerUrlInput = s.runInCtx('!!document.getElementById("mapImageUrlInput")');
       setMapCase(s, { uploadRow: uploadRow, noteFixed: noteFixed, fileInputClicked: fileInputClicked, playerUpload: playerUpload, playerUrlInput: playerUrlInput });
+      break;
+    }
+    case 'map-nostore-init-recovers': {
+      // PR #18 (10 Dec 2026): the cloud already holds a map (seeded)
+      // and this browser's FIRST /api/map GET was primed
+      // (failMapGets: 1) to answer blob_not_configured — the cold
+      // window Paul's watcher loaded in. One verdict is transient:
+      // the tick retries the init and the browser adopts the server
+      // doc. On main the first verdict latches local-only, so the
+      // tick never retries and the token is never seen. (The
+      // intermediate strike-1 state — still retrying, not latched —
+      // is pinned by map-nostore-latches-after-three; the fixture
+      // load's party-save catch-up tick can heal the init before an
+      // action reads it, so this case asserts the recovery, not the
+      // intermediate state.)
+      await s.runInCtx('window.DND_SYNC.tickNow()');
+      await waitMapInit(s);
+      var sheetMap = s.runInCtx('map');
+      var tok = (sheetMap.tokens || [])[0] || {};
+      setMapCase(s, {
+        sheetX: tok.x, sheetY: tok.y, sheetRev: sheetMap.rev,
+        knownAbsent: s.runInCtx('mapCloudKnownAbsent'),
+        status: s.runInCtx('window.__mapSyncText'),
+      });
+      break;
+    }
+    case 'map-nostore-latches-after-three': {
+      // PR #18 (10 Dec 2026): no store at all (the harness stub
+      // answers blob_not_configured for every request). The latch
+      // needs THREE consecutive verdicts: after one failure the tab
+      // is still retrying (not local-only), after two it is still
+      // retrying, after three it latches — and only then is the
+      // local map authoritative, with the party's tokens creatable
+      // when the map opens. On main the first verdict latches at
+      // once, so the after-one / after-two assertions fail there.
+      await waitFor(function () { return s.runInCtx('mapInitInFlight') === false ? true : null; }, 5000, 'first map init to settle');
+      var afterOne = {
+        knownAbsent: s.runInCtx('mapCloudKnownAbsent'),
+        initDone: s.runInCtx('mapInitDone'),
+        status: s.runInCtx('window.__mapSyncText'),
+      };
+      await s.runInCtx('window.DND_SYNC.tickNow()');
+      await waitFor(function () { return s.runInCtx('mapInitInFlight') === false ? true : null; }, 5000, 'second map init to settle');
+      var afterTwo = {
+        knownAbsent: s.runInCtx('mapCloudKnownAbsent'),
+        initDone: s.runInCtx('mapInitDone'),
+      };
+      await s.runInCtx('window.DND_SYNC.tickNow()');
+      await waitMapInit(s);
+      var afterThree = {
+        knownAbsent: s.runInCtx('mapCloudKnownAbsent'),
+        initDone: s.runInCtx('mapInitDone'),
+        status: s.runInCtx('window.__mapSyncText'),
+      };
+      // Latched: the local map is authoritative — opening the map
+      // creates the party's tokens, and the view says so.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      var latchedMap = s.runInCtx('map');
+      setMapCase(s, {
+        afterOneKnownAbsent: afterOne.knownAbsent,
+        afterOneInitDone: afterOne.initDone,
+        afterOneStatus: afterOne.status,
+        afterTwoKnownAbsent: afterTwo.knownAbsent,
+        afterTwoInitDone: afterTwo.initDone,
+        afterThreeKnownAbsent: afterThree.knownAbsent,
+        afterThreeInitDone: afterThree.initDone,
+        afterThreeStatus: afterThree.status,
+        tokenCount: (latchedMap.tokens || []).length,
+      });
+      break;
+    }
+    case 'map-retrying-message-honest': {
+      // PR #18 (10 Dec 2026): the first save of a map change must
+      // read as "Saving map…", not as a failure — the cold-backend
+      // first attempt usually lands on retry seconds later. Only
+      // when a retry ALSO fails does the retrying text appear; once
+      // the store recovers, the save lands and the status clears.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the image');
+      var postsBefore = ctx.fakeCloud.posts.map;
+      ctx.fakeCloud.setFailPost('map', true);
+      mapDragToken(s, 0, 20, 20, 100, 20);
+      await waitFor(function () { return ctx.fakeCloud.posts.map >= postsBefore + 1 ? true : null; }, 8000, 'first map flush to reach the server');
+      await sleep(200);
+      var statusAfterFirst = s.runInCtx('window.__mapSyncText');
+      await waitFor(function () { return ctx.fakeCloud.posts.map >= postsBefore + 2 ? true : null; }, 8000, 'retry map flush to reach the server');
+      await sleep(200);
+      var statusAfterSecond = s.runInCtx('window.__mapSyncText');
+      ctx.fakeCloud.setFailPost('map', false);
+      await waitFor(function () { return s.runInCtx('window.__mapSyncText') === 'Shared map — every browser in the party sees the same map.' ? true : null; }, 15000, 'map status to clear to Shared after the store recovers');
+      var serverMap = ctx.fakeCloud.store.map;
+      setMapCase(s, {
+        statusAfterFirst: statusAfterFirst,
+        statusAfterSecond: statusAfterSecond,
+        statusAfterRecovery: s.runInCtx('window.__mapSyncText'),
+        serverX: serverMap && serverMap.tokens && serverMap.tokens[0] ? serverMap.tokens[0].x : null,
+      });
       break;
     }
     case 'map-claim-taken-over': {
@@ -6193,6 +6308,13 @@ async function runCase(code, c) {
   if (c.fakeCloud || c.cloudSeed || c.cloudSeedRolls) {
     fc = harness.createFakeCloud();
     if (c.cloudSeed) fc.store.map = JSON.parse(JSON.stringify(c.cloudSeed));
+    /* failMapGets: the next N GETs to /api/map answer 503
+       blob_not_configured instead of the document (PR #18) — the
+       load-time init must treat one such verdict as transient and
+       retry, and latch local-only only after consecutive
+       confirmations. Primed here, before the sheet loads, so the
+       very first init GET can be the failing one. */
+    if (c.failMapGets) fc.failNextGets('map', c.failMapGets, 503, 'blob_not_configured');
     // A rolls document the fake cloud already holds (seeded before the
     // sheet loads, so the rolls init adopts it): the fake cloud stores
     // entries verbatim — it does NOT coerce `at` or implement
