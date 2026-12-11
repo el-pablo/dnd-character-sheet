@@ -198,8 +198,10 @@ td input,td select{min-height:36px;padding:5px 7px}
    above the spell list. It sits between the Spellcasting block and
    the first group head, so the tight follow (6px) is kept from the
    filter instead of from the .two. */
-.spell-filter{display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0 2px;cursor:pointer}
-.spell-filter + .spell-group-head{margin-top:6px}
+.spell-filter-row{display:flex;justify-content:flex-end;margin:8px 0 2px}
+.spell-filter{display:flex;align-items:center;gap:4px;font-size:11px;padding:2px 6px;cursor:pointer}
+.spell-filter input{width:13px;height:13px;margin:0}
+.spell-filter-row + .spell-group-head{margin-top:6px}
 .cond-grid{display:flex;flex-wrap:wrap;gap:6px}
 .cond-btn.on{background:var(--accent);color:#fff;border-color:var(--accent2)}
 .dice-row{display:flex;flex-wrap:wrap;gap:6px}
