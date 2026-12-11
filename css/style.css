@@ -194,6 +194,12 @@ td input,td select{min-height:36px;padding:5px 7px}
 .spell-row .spell-lvl{max-width:52px;text-align:center}
 .spell-row .spell-castlvl{max-width:64px;text-align:center}
 .spell-prep{display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap}
+/* Prepared-only filter (issue #25, 11 Dec 2026): a checkbox row
+   above the spell list. It sits between the Spellcasting block and
+   the first group head, so the tight follow (6px) is kept from the
+   filter instead of from the .two. */
+.spell-filter{display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0 2px;cursor:pointer}
+.spell-filter + .spell-group-head{margin-top:6px}
 .cond-grid{display:flex;flex-wrap:wrap;gap:6px}
 .cond-btn.on{background:var(--accent);color:#fff;border-color:var(--accent2)}
 .dice-row{display:flex;flex-wrap:wrap;gap:6px}

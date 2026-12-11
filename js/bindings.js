@@ -280,6 +280,10 @@ function bindSheet(c){
   $("shLong").onclick=function(){longRest(liveChar(c));};
   var aa=$("addAttack"); if(aa)aa.onclick=function(){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;c.attacks.push({id:uid(),name:"New weapon",bonus:0,damage:"1d6",damageType:"",notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
   var as=$("addSpell"); if(as)as.onclick=function(){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;c.spells.push({id:uid(),name:"New spell",level:1,prepared:false,notes:""});save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);};
+  /* Prepared-only spells filter (issue #25): a per-browser view
+     toggle — flipping it only re-renders the sheet, it never saves
+     or records anything, so no intent and no rev. */
+  var spf=$("spellPreparedOnly"); if(spf)spf.addEventListener("change",function(){spellsPreparedOnly=spf.checked;renderSheet();});
   $("addItem").onclick=function(){openItemPicker(liveChar(c));};
   var cl=$("clearLog"); if(cl)cl.onclick=function(){c=liveChar(c);c.diceLog=[];if(typeof recordPartyIntent==='function')recordPartyIntent({op:'clearDiceLog',id:c.id});save();renderSheet();};
   on("[data-tabbtn]",function(n){setSheetTab(c,n.getAttribute("data-tabbtn"));});

@@ -579,6 +579,13 @@ function renderDM(){
   });
 }
 
+/* Prepared-only spells filter (issue #25, 11 Dec 2026, DM request):
+   per-browser view state, like the map ruler — it is NOT stored on
+   the character, NOT synced, and changes no data or rev. Off by
+   default; when on, the Spells tab shows cantrips plus leveled
+   spells with Prep ticked, and hides unprepared leveled spells. */
+var spellsPreparedOnly=false;
+
 function renderSheet(){
   /* A render by any path already shows the latest state, so a
      pending deferred render (and its toast) must not fire again on
@@ -844,7 +851,12 @@ function renderSheet(){
      spell-group head follows tight (see .two + .spell-group-head). */
   spellsHtml+="<h3>Spellcasting "+lockBtn(c,"spellAbility")+"</h3>"+
   "<div class='two'><div><label>Spellcasting ability</label><select data-f='spellcastingAbility'"+(spAbLocked?" disabled":"")+">"+ABILITIES.map(function(p){return "<option value='"+p[0]+"' "+(c.spellcastingAbility===p[0]?"selected":"")+">"+ABILITY_FULL[p[0]]+"</option>";}).join("")+"</select></div>"+
-  "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>";
+  "<div><label>Spell save DC / attack</label><input value='DC "+(8+profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+" · attack "+fmtMod(profBonus(c.level)+mod(c.abilities[c.spellcastingAbility]))+"' readonly></div></div>"+
+  /* Prepared-only filter (issue #25): a per-browser toggle above the
+     list, always visible on the Spells tab so it can never strand
+     itself — if it only rendered with the groups, filtering to an
+     empty list would hide the way back. */
+  "<label class='spell-filter' title='Show only prepared spells and cantrips'><input type='checkbox' id='spellPreparedOnly'"+(spellsPreparedOnly?" checked":"")+"> <span>Prepared only</span></label>";
   if(c.spells.length){
     /* Grouped by level, in level order, only levels present. Each
        section is headed with the level and the slots remaining at
@@ -859,7 +871,15 @@ function renderSheet(){
        re-levelled into a leveled spell. */
     var byLevel={};
     c.spells.forEach(function(sp,i){var lv=Math.max(0,Math.min(9,+sp.level||0));(byLevel[lv]=byLevel[lv]||[]).push({sp:sp,i:i});});
+    /* Prepared-only filter (issue #25): when on, a level shows only
+       its cantrips and its prepared leveled spells; a level with
+       nothing visible after filtering renders no group at all. */
+    var anySpellVisible=false;
     Object.keys(byLevel).map(Number).sort(function(a,b){return a-b;}).forEach(function(lv){
+      var rows=byLevel[lv];
+      if(spellsPreparedOnly)rows=rows.filter(function(row){return +row.sp.level===0||!!row.sp.prepared;});
+      if(!rows.length)return;
+      anySpellVisible=true;
       var slot2=c.spellSlots[lv];
       var head=lv===0?"Cantrips":"Level "+lv;
       if(lv!==0)head+=slot2&&slot2.max>0?" — "+(slot2.max-slot2.used)+" of "+slot2.max+" slots left":" — no slots";
@@ -886,7 +906,7 @@ function renderSheet(){
         headPips+="<span style='margin-left:auto;display:flex;gap:5px'><button class='small' data-slotadj='"+lv+"|1'>+ slot</button><button class='small' data-slotadj='"+lv+"|-1'>− slot</button></span>";
       }
       spellsHtml+="<div class='spell-group-head'><h3 class='spell-group-h'>"+head+"</h3>"+headPips+"</div><div class='spell-group'>";
-      byLevel[lv].forEach(function(row){
+      rows.forEach(function(row){
         var sp=row.sp,i=row.i;
         var isCantrip=+sp.level===0;
         var showLevelPrep=!isCantrip||!spLocked;
@@ -931,6 +951,7 @@ function renderSheet(){
       });
       spellsHtml+="</div>";
     });
+    if(spellsPreparedOnly&&!anySpellVisible)spellsHtml+="<p class='muted small-txt'>No prepared spells — untick Prepared only to see the full list.</p>";
   } else spellsHtml+="<p class='muted small-txt'>No spells yet — add one below, or import from Foundry.</p>";
   spellsHtml+=(spLocked?"":"<button class='small mt' id='addSpell'>+ Add spell</button>");
   spellsHtml+="</section>";
