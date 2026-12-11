@@ -16,11 +16,18 @@
    (HeadersTimeoutError after ~300 s) — the same check passes via
    curl in ~3 s, so if node fetch stalls on the big upload, run that
    one check with curl (see STATUS.md) instead of re-running node.
-   Target is staging only: https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/
+   Target is staging only (DND_STAGING_URL, set in the shell — this repo
+   is public and the sheet has no auth, so no environment URL may be
+   hardcoded here).
    Exits non-zero on any failure. */
 'use strict';
 
-const BASE = 'https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app';
+// Live target comes from the environment, never from a hardcoded URL.
+const BASE = (function () {
+  var url = process.env.DND_STAGING_URL;
+  if (!url) throw new Error('DND_STAGING_URL is not set — live test targets come from the environment, never from a hardcoded URL');
+  return url;
+})();
 
 let failures = [];
 function check(name, cond, extra) {

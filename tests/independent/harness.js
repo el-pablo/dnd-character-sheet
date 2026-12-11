@@ -6,7 +6,11 @@
 // asserts the code really came from the local tree. An explicit live
 // target that cannot be fetched fails hard instead of silently testing
 // the local tree: a network blip must never present a local run as a
-// live one. Every <script src="..."> in the page, in document order
+// live one. The live target URLs come from the environment (see
+// TARGETS below), never from a hardcoded URL: this repo is public and
+// the sheet has no auth, so an environment URL in the tree is
+// effectively publishing access to it. Every <script src="..."> in the
+// page, in document order
 // (data/srd.js, the js/* modules, js/cloud.js, js/reference.js), plus
 // any inline <script> blocks, is run in a Node vm context against a
 // small, purpose-built DOM implementation below.
@@ -39,9 +43,21 @@ const combatApi = require(path.join(LOCAL_DIR, 'api', 'combat'));
 const mapApi = require(path.join(LOCAL_DIR, 'api', 'map'));
 const rollsApi = require(path.join(LOCAL_DIR, 'api', 'rolls'));
 
+// Live targets come from the environment, never from a hardcoded URL:
+// this repo is public and the sheet has no auth, so an environment URL
+// in the tree is effectively publishing access to it. Set
+// DND_STAGING_URL / DND_PROD_URL in the shell before any live-target
+// run. A missing variable fails loudly on first access — a live test
+// must never silently fall back to a wrong URL or to the local tree.
+// Local mode (--target local) never touches TARGETS at all.
+function envTarget(name) {
+  var url = process.env[name];
+  if (!url) throw new Error(name + ' is not set — live test targets come from the environment (DND_STAGING_URL / DND_PROD_URL), never from a hardcoded URL');
+  return url;
+}
 const TARGETS = {
-  production: 'https://dnd-character-sheet-paulgthomas01-6586.vercel.app/',
-  staging: 'https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/',
+  get production() { return envTarget('DND_PROD_URL'); },
+  get staging() { return envTarget('DND_STAGING_URL'); },
 };
 // SHEET_URL (set by run.js) points the suite at a custom deployment.
 if (process.env.SHEET_URL) TARGETS.custom = process.env.SHEET_URL;
