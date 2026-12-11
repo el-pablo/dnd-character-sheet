@@ -895,6 +895,19 @@ async function doAction(s, c, ctx) {
       if (!cycleClose) throw new Error('spell-details-cycle: no Close button in the open modal');
       cycleClose.click();
       break;
+    case 'spell-prepared-filter': {
+      // Prepared-only filter (issue #25): switch to the Spells tab,
+      // tick (or untick) the filter checkbox the way a player would,
+      // and fire change — the sheet re-renders with only prepared
+      // spells + cantrips (or the full list when off). Throws on a
+      // tree without the toggle, so the case fails on pristine main.
+      s.switchTab('spells');
+      var flt = s.doc.getElementById('spellPreparedOnly');
+      if (!flt) throw new Error('spell-prepared-filter: no Prepared only toggle');
+      flt.checked = !!a.on;
+      flt.dispatch('change');
+      break;
+    }
     case 'slot-toggle':
       // Handled in runCase: slot pips share data-slot per level, so the
       // pip must be picked by data-slot AND data-sloti.
