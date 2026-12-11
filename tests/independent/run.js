@@ -4468,6 +4468,111 @@ async function syncTickWaitsForPartyFetch(ctx) {
   };
 }
 
+// Pending init must not block the other stores' polling (PR #19):
+// the sync tick's pending gate returned false whenever ANY store
+// had not finished init, so one store stuck in init-pending — here
+// the rolls GET's body stalls, wedging rollsInitInFlight true
+// forever — stopped every store fetching on every tick, and the map
+// never updated even though the watcher was visible and the server
+// had the move. With the gate fixed, the tick kicks the pending
+// init off and still polls versions and fetches the ready stores,
+// so A adopts B's token move on the first tick. FAILS on the old
+// code (versions +0, map fetches +0, Warlock still at (2,0)).
+async function syncTickPendingInitBlocksMap(ctx) {
+  var fc = ctx.fc;
+  // Stall the body of the next rolls GET: headers arrive, .json()
+  // never resolves. The rolls init at load consumes it, so rolls is
+  // wedged in init-pending for the whole case.
+  fc.stallNextGetBody('rolls');
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  // Drive one tick so the wedge is in force however the load-time
+  // init raced, then prove it: the roster's dice-log panel still
+  // says "Loading…" (rollsInitDone is false). Captured now, before
+  // the 10 s init timeout could heal it on the fixed code.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  a.runInCtx('state.activeId=null; renderRoster(); "ok"');
+  var rollsLoading = false;
+  try {
+    var logEl = a.doc.getElementById('sharedDiceLog');
+    rollsLoading = !!logEl && logEl.textContent.indexOf('Loading the shared dice log') !== -1;
+  } catch (e) { rollsLoading = false; }
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].ownerVisitorId === 'v-browser-a-00000001' ? true : null;
+  }, 8000, 'server map to hold A\'s claim');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  // B joins, adopts the map, and moves the Warlock as DM.
+  var b = syncSheet(ctx, 'B', 'v-browser-b-00000002');
+  await waitFor(function () {
+    var m = b.runInCtx('map');
+    return m && m.tokens && m.tokens.length === 2 ? true : null;
+  }, 8000, 'B to adopt A\'s tokens');
+  await openMapFor(b, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+  mapDragToken(b, 1, 100, 20, 180, 100);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[1] && m.tokens[1].x === 4 && m.tokens[1].y === 2 ? true : null;
+  }, 8000, 'server map to hold B\'s move');
+  var baseStats = a.runInCtx('window.DND_SYNC.stats()');
+  // One manual tick: on the old code it returns false at the pending
+  // gate (no versions poll, no map fetch); on the fixed code it
+  // polls versions and fetches the moved map.
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(300);
+  var stats = a.runInCtx('window.DND_SYNC.stats()');
+  var aMap = a.runInCtx('map');
+  var aWarlock = (aMap && aMap.tokens && aMap.tokens[1]) || {};
+  ctx.actual = {
+    rollsLoading: rollsLoading,
+    versionsDelta: stats.versionsPolls - baseStats.versionsPolls,
+    mapFetches: stats.fetches.map - baseStats.fetches.map,
+    warlockX: aWarlock.x,
+    warlockY: aWarlock.y,
+  };
+}
+
+// A stalled init body must time out and retry (PR #19): rollsInit
+// raced only fetch(), so a rolls GET whose body never arrives left
+// rollsInitInFlight true forever and the dice log sat on "Loading…"
+// for the whole session. With the init fetch+body raced against the
+// 10 s timeout, the first init rejects, the flag clears, and the
+// next tick retries the init against the healthy server — the log
+// loads. FAILS on the old code (still "Loading…" after the timeout
+// and a tick).
+async function syncTickStalledRollsInitRecovers(ctx) {
+  var fc = ctx.fc;
+  fc.stallNextGetBody('rolls');
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  // Prove the wedge is in force at the start (panel still loading).
+  var rollsLoading = false;
+  try {
+    a.runInCtx('state.activeId=null; renderRoster(); "ok"');
+    var logEl = a.doc.getElementById('sharedDiceLog');
+    rollsLoading = !!logEl && logEl.textContent.indexOf('Loading the shared dice log') !== -1;
+  } catch (e) { rollsLoading = false; }
+  // Wait out the 10 s init timeout, then tick: the tick retries the
+  // init (fresh GET, the stall was one-shot) and the log loads.
+  await sleep(12000);
+  await a.runInCtx('window.DND_SYNC.tickNow()');
+  var recovered = false;
+  try {
+    await waitFor(function () {
+      try {
+        a.runInCtx('state.activeId=null; renderRoster(); "ok"');
+        var el = a.doc.getElementById('sharedDiceLog');
+        return el && el.textContent.indexOf('No rolls yet') !== -1 ? true : null;
+      } catch (e) { return null; }
+    }, 3000, 'rolls init to recover and the dice log to load');
+    recovered = true;
+  } catch (e) { /* fall through: recovered stays false */ }
+  ctx.actual = {
+    rollsLoading: rollsLoading,
+    rollsRecovered: recovered,
+  };
+}
+
 // Post-200 catch-up must not fetch the party unconditionally
 // (review 6153571900, 2 Dec 2026): with the fight gate gone, the
 // old partyFetchIfMoved(null) catch-up ran after every flush, so
@@ -5741,6 +5846,8 @@ var SYNC_SCENARIOS = {
   'sync-focus-restored-after-sheet-refresh': syncFocusRestoredAfterSheetRefresh,
   'sync-tick-waits-for-party-fetch': syncTickWaitsForPartyFetch,
   'sync-tick-stalled-body-resumes': syncTickStalledBodyResumes,
+  'sync-tick-pending-init-blocks-map': syncTickPendingInitBlocksMap,
+  'sync-tick-stalled-rolls-init-recovers': syncTickStalledRollsInitRecovers,
   'sync-flush-catchup-no-extra-party-fetch': syncFlushCatchupNoExtraPartyFetch,
   'sync-focus-restored-idless-row': syncFocusRestoredIdlessRow,
   'sync-typing-survives-remote-edit': syncTypingSurvivesRemoteEdit,

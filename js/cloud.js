@@ -111,6 +111,26 @@
     raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
     return raced;
   }
+  /* fetch + body read raced against one timeout: fetchTimeout races
+     only fetch(), so a response whose headers arrive but whose body
+     never does leaves the caller's .json() hanging — and an init
+     hanging there keeps *InitInFlight true forever, so the init
+     never retries and (before the PR #19 tick fix) the sync tick's
+     pending gate never opened. The timeout matches fetchTimeout's
+     10 s default; on timeout the caller's .catch resets its
+     in-flight flag and the next tick retries. The losing timer is
+     cleared on settle, like fetchTimeout's own. */
+  function fetchJsonTimeout(url, opts, ms) {
+    var timer = null;
+    var raced = Promise.race([
+      fetchTimeout(url, opts, ms || 10000).then(function (r) { return r.json(); }),
+      new Promise(function (_, reject) {
+        timer = setTimeout(function () { reject(new Error('fetch timeout')); }, ms || 10000);
+      })
+    ]);
+    raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
+    return raced;
+  }
   function postJson(url, obj) {
     return fetchTimeout(url, {
       method: 'POST',
@@ -216,12 +236,16 @@
       try { flushSheetRender(); } catch (e) {}
     }
     /* Inits first: a store that has not read the server yet may not
-       be polled, and may not write. */
+       be polled, and may not write — but one store's pending init
+       must not block the others' polling. Each store's fetchIfMoved
+       already no-ops until its own init completes, so kick the
+       pending inits off and keep going to the versions poll: on the
+       old code a single store stuck in init-pending (a stalled
+       response body wedges its *InitInFlight true forever, PR #19)
+       returned false here on every tick, so no store ever fetched
+       and the map never updated. */
     var pending = syncStores.filter(function (s) { return !s.initDone() && !s.knownAbsent(); });
-    if (pending.length) {
-      pending.forEach(function (s) { try { s.init(); } catch (e) {} });
-      return Promise.resolve(false);
-    }
+    pending.forEach(function (s) { try { s.init(); } catch (e) {} });
     if (syncStores.length && syncStores.every(function (s) { return s.knownAbsent(); })) {
       stopSyncPoller();
       return Promise.resolve(false);
@@ -273,8 +297,19 @@
     return fetchTimeout('/api/versions').then(function (r) { return r.json(); }).then(function (v) {
       if (!v || v.error) {
         if (v && v.error === 'blob_not_configured') {
-          syncStores.forEach(function (s) { if (s.markAbsent) s.markAbsent(); });
-          stopSyncPoller();
+          /* One tick is one verdict: while a store is still
+             initialising, its own init already delivered this
+             tick's "no store" verdict — counting the versions
+             answer too would double-count a single observation
+             towards the latch (PR #19: the tick now polls
+             versions even while a store is pending, so without
+             this the map latched after two inits instead of
+             three). The init retries keep counting; once nothing
+             is pending the verdict lands here as before. */
+          if (!pending.length) {
+            syncStores.forEach(function (s) { if (s.markAbsent) s.markAbsent(); });
+            stopSyncPoller();
+          }
           return false;
         }
         /* Versions unreadable: fall back to fetching each document
@@ -1257,7 +1292,7 @@
     partyInitInFlight = true;
     partyKnownAbsent = false;
     noteDocFetch('party');
-    fetchTimeout('/api/party').then(function (r) { return r.json(); }).then(function (j) {
+    fetchJsonTimeout('/api/party').then(function (j) {
       partyInitInFlight = false;
       if (!j || j.error) {
         if (j && j.error === 'blob_not_configured') {
@@ -1960,7 +1995,7 @@
     combatCloudKnownAbsent = false;
     combatInitInFlight = true;
     noteDocFetch('combat');
-    fetchTimeout('/api/combat').then(function (r) { return r.json(); }).then(function (j) {
+    fetchJsonTimeout('/api/combat').then(function (j) {
       combatInitInFlight = false;
       if (!j || j.error) {
         // One-shot check only: do NOT set combatCloudKnownAbsent here
