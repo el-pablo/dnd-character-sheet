@@ -4532,6 +4532,142 @@ async function syncTickPendingInitBlocksMap(ctx) {
   };
 }
 
+// Map watcher, live render (11 Dec 2026): a watcher on the Battle
+// Map must SEE a remote token move on screen after a real unified
+// tick. The suite only ever asserted the in-memory map —
+// map-two-browser polls via mapPollNow() and sync-version-poll
+// asserts adopted tokens — so a render that never fires passes the
+// suite while a real watcher sees nothing move. B opens the map as
+// a plain watcher (not DM), A drags the token to (4,2), B ticks
+// once through window.DND_SYNC.tickNow(): B's in-memory token AND
+// its rendered token element must both move.
+async function syncMapWatcherLiveRender(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  mapDragToken(a, 0, 20, 20, 100, 20);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 ? true : null;
+  }, 5000, 'fake cloud to hold A\'s dragged token');
+  // B joins as a plain watcher (not DM) and opens the map: it adopts
+  // A's token at (2,0) at init. Stop B's poller so no background
+  // tick adopts the second move before the measured manual tick.
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await openMapFor(b, { imageUrl: undefined });
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var bMemBefore = b.runInCtx('map').tokens[0] || {};
+  var bDomBefore = domTokenPos(b);
+  // A drags the same token again, to (4,2); it lands on the server.
+  mapDragToken(a, 0, 100, 20, 180, 100);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 4 && m.tokens[0].y === 2 ? true : null;
+  }, 5000, 'fake cloud to hold A\'s second drag');
+  var baseStats = b.runInCtx('window.DND_SYNC.stats()');
+  // One manual tick through the real unified tick — the live watcher
+  // path, not mapPollNow().
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(300);
+  var stats = b.runInCtx('window.DND_SYNC.stats()');
+  var bMemAfter = b.runInCtx('map').tokens[0] || {};
+  var bDomAfter = domTokenPos(b);
+  ctx.actual = {
+    bMemBeforeX: bMemBefore.x,
+    bMemBeforeY: bMemBefore.y,
+    bDomBeforeLeft: bDomBefore ? bDomBefore[0] : null,
+    bDomBeforeTop: bDomBefore ? bDomBefore[1] : null,
+    mapFetches: stats.fetches.map - baseStats.fetches.map,
+    bMemAfterX: bMemAfter.x,
+    bMemAfterY: bMemAfter.y,
+    bDomAfterLeft: bDomAfter ? bDomAfter[0] : null,
+    bDomAfterTop: bDomAfter ? bDomAfter[1] : null,
+    bServerRev: b.runInCtx('mapServerRev'),
+  };
+}
+
+// A render deferred at adopt time must flush on the next tick (PR
+// #20): the live watcher's sync panel proved the map fetch fired and
+// the adopt landed (map fetches 1→2, then stopped — the adopt updated
+// mapServerRev, so later ticks early-return on rev equality), yet the
+// token never redrew. The flush in mapFetchIfMoved sat AFTER the
+// rev-equal early return, so no later tick ever flushed a render
+// deferred at adopt time. FAILS on the old code (the rendered token
+// stays at (2,0) after the second tick, even though the in-memory
+// token moved and the input is long blurred).
+async function syncMapDeferredRenderFlushes(ctx) {
+  var fc = ctx.fc;
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await openMapFor(a, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+  mapDragToken(a, 0, 20, 20, 100, 20);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 2 ? true : null;
+  }, 5000, 'fake cloud to hold A\'s dragged token');
+  // B joins as a plain watcher (not DM) and opens the map: it adopts
+  // A's token at (2,0) at init. Stop B's poller so no background
+  // tick adopts the second move before the measured manual ticks.
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await openMapFor(b, { imageUrl: undefined });
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  var bDomBefore = domTokenPos(b);
+  // B is typing in the map identity picker (a <select>, so
+  // mapIsTyping() is true) when the remote move lands.
+  var identPick = b.doc.getElementById('mapIdentityPick');
+  if (!identPick) throw new Error('mapIdentityPick not found');
+  identPick.focus();
+  var typing = b.runInCtx('document.activeElement && document.activeElement.tagName === "SELECT"');
+  // A drags the same token again, to (4,2); it lands on the server.
+  mapDragToken(a, 0, 100, 20, 180, 100);
+  await waitFor(function () {
+    var m = fc.store.map;
+    return m && m.tokens && m.tokens[0] && m.tokens[0].x === 4 && m.tokens[0].y === 2 ? true : null;
+  }, 5000, 'fake cloud to hold A\'s second drag');
+  var baseStats = b.runInCtx('window.DND_SYNC.stats()');
+  // One manual tick while still typing: fetches, adopts, defers.
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(300);
+  var deferred = b.runInCtx('mapRenderPending');
+  var bDomDeferred = domTokenPos(b);
+  var bMemAfter = b.runInCtx('map').tokens[0] || {};
+  // Typing ends; the next tick must flush the pending render even
+  // though the rev has not moved since the adopt (no second fetch).
+  identPick.blur();
+  var stats2 = b.runInCtx('window.DND_SYNC.stats()');
+  await b.runInCtx('window.DND_SYNC.tickNow()');
+  await sleep(300);
+  var stats = b.runInCtx('window.DND_SYNC.stats()');
+  var bDomAfter = domTokenPos(b);
+  ctx.actual = {
+    typing: !!typing,
+    deferred: !!deferred,
+    bDomBeforeLeft: bDomBefore ? bDomBefore[0] : null,
+    bDomBeforeTop: bDomBefore ? bDomBefore[1] : null,
+    mapFetches: stats.fetches.map - baseStats.fetches.map,
+    mapFetchesSecondTick: stats.fetches.map - stats2.fetches.map,
+    bMemAfterX: bMemAfter.x,
+    bMemAfterY: bMemAfter.y,
+    bDomDeferredLeft: bDomDeferred ? bDomDeferred[0] : null,
+    bDomDeferredTop: bDomDeferred ? bDomDeferred[1] : null,
+    bDomAfterLeft: bDomAfter ? bDomAfter[0] : null,
+    bDomAfterTop: bDomAfter ? bDomAfter[1] : null,
+    bServerRev: b.runInCtx('mapServerRev'),
+  };
+}
+
+// Read a token element's rendered position (left/top in px) from the
+// DOM — the thing a watcher actually sees, as opposed to the
+// in-memory map object. Returns [left, top] or null when no token
+// element is rendered.
+function domTokenPos(s) {
+  var els = mapTokenEls(s);
+  if (!els.length) return null;
+  var style = els[0].getAttribute('style') || '';
+  var mL = style.match(/left:(-?\d+)px/);
+  var mT = style.match(/top:(-?\d+)px/);
+  return [mL ? +mL[1] : null, mT ? +mT[1] : null];
+}
+
 // A stalled init body must time out and retry (PR #19): rollsInit
 // raced only fetch(), so a rolls GET whose body never arrives left
 // rollsInitInFlight true forever and the dice log sat on "Loading…"
@@ -5847,6 +5983,8 @@ var SYNC_SCENARIOS = {
   'sync-tick-waits-for-party-fetch': syncTickWaitsForPartyFetch,
   'sync-tick-stalled-body-resumes': syncTickStalledBodyResumes,
   'sync-tick-pending-init-blocks-map': syncTickPendingInitBlocksMap,
+  'sync-map-watcher-live-render': syncMapWatcherLiveRender,
+  'sync-map-deferred-render-flushes': syncMapDeferredRenderFlushes,
   'sync-tick-stalled-rolls-init-recovers': syncTickStalledRollsInitRecovers,
   'sync-flush-catchup-no-extra-party-fetch': syncFlushCatchupNoExtraPartyFetch,
   'sync-focus-restored-idless-row': syncFocusRestoredIdlessRow,
