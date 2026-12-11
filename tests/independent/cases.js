@@ -432,6 +432,20 @@ var CASES = [
   { id: 'spell-cantrip-fields-hidden', group: 'spell-casting', name: 'Cantrips show no level or Prep field while the Spells section is locked; leveled spells still show both (4 Dec 2026)',
     fixture: warlock(), action: { type: 'display', tab: 'spells' }, dice: [],
     expected: { domAbsent: ['.cantrip .spell-lvl', '.cantrip .spell-prep'], domPresent: ['.spell-lvl', '.spell-prep', '[data-castlevel]', '.spell-row.cantrip'] } },
+  { id: 'spell-notes-snippet-removed', group: 'spell-casting', name: 'Compact spells list (issue #24, 11 Dec 2026): spells that carry notes render no snippet line under the row; name, level, Prep, cast level, Cast and Details all still render, and the tightened item padding is in the stylesheet',
+    fixture: warlock({ spells: [
+      { name: 'Eldritch Blast', level: 0, prepared: true, notes: 'Agonizing Blast: +CHA to damage' },
+      { name: 'Hex', level: 1, prepared: true, notes: 'Concentration, 1 hour' },
+      { name: 'Hunger of Hadar', level: 3, prepared: true, notes: 'Concentration, 10 minutes' },
+    ] }), action: { type: 'display', tab: 'spells' }, dice: [],
+    expected: { domAbsent: ['.spell-notes'], domPresent: ['.spell-row', '.spell-name', '.spell-lvl', '.spell-prep', '[data-castlevel]', '[data-cast]', '[data-spelldetails]'], cssContains: ['.spell-item{border-bottom:1px solid var(--line); padding-bottom:3px}'] } },
+  { id: 'spell-notes-still-in-details-popup', group: 'spell-casting', name: 'Compact spells list (issue #24, 11 Dec 2026): the removed snippet is not lost — a spell’s notes are still shown in its Details popup under “Your notes”',
+    fixture: warlock({ spells: [
+      { name: 'Eldritch Blast', level: 0, prepared: true, notes: 'Agonizing Blast: +CHA to damage' },
+      { name: 'Hex', level: 1, prepared: true, notes: 'Concentration, 1 hour' },
+      { name: 'Hunger of Hadar', level: 3, prepared: true, notes: 'Concentration, 10 minutes' },
+    ] }), action: { type: 'spell-details', index: 1 }, dice: [],
+    expected: { modalOpen: true, modalDisplay: ['Hex', 'Your notes:', 'Concentration, 1 hour'] } },
   { id: 'spell-details-non-srd', group: 'spell-casting', name: 'Spell details popup: Hex is not in the SRD list, so the popup says so instead of inventing a description (4 Dec 2026)',
     fixture: warlock(), action: { type: 'spell-details', index: 1 }, dice: [],
     expected: { modalOpen: true, modalDisplay: ['Hex', 'Level 1', 'No full description available'] } },
@@ -1337,8 +1351,10 @@ var CASES = [
       // Layout fix (4 Dec 2026): identity values tight under their
       // labels in read mode; hairline dividers between spell rows;
       // the summary bar wraps instead of scrolling sideways.
+      // 11 Dec 2026 (issue #24): the spell-item padding tightened
+      // from 6px to 3px when the notes snippet line was removed.
       '.grid-head input[readonly]{',
-      '.spell-item{border-bottom:1px solid var(--line); padding-bottom:6px}',
+      '.spell-item{border-bottom:1px solid var(--line); padding-bottom:3px}',
       '.quickbar{display:flex;flex-wrap:wrap;',
     ] } },
   { id: 'ux-readmode-locked-readonly', group: 'read-mode', name: 'Read mode: locked identity and ability fields render readonly, so the borderless rules apply — while HP stays editable (a play control, deliberately bordered) (4 Dec 2026)',
