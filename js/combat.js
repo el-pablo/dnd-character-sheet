@@ -914,8 +914,11 @@ function renderSheet(){
           for(var cl=+sp.level;cl<=capLvl;cl++)castLvlHtml+="<option value='"+cl+"'"+(cl===+sp.level?" selected":"")+">Lvl "+cl+"</option>";
           castLvlHtml+="</select>";
         }
-        /* Each spell is one .spell-item (row + its notes line) so
-           the hairline divider sits under the whole entry. */
+        /* Each spell is one .spell-item: a single compact row, and
+           the hairline divider sits right under the row. The
+           per-spell notes snippet line is gone (issue #24, 11 Dec
+           2026, DM request) — the notes stay stored on the spell
+           and are still shown in the Details popup ("Your notes"). */
         spellsHtml+="<div class='spell-item'><div class='spell-row"+(isCantrip?" cantrip":"")+"'>"+
         "<input data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='name' value='"+esc(sp.name)+"' class='spell-name'"+(spLocked?" readonly":"")+">"+
         (showLevelPrep?"<input type='number' min='0' max='9' data-arr='spells' data-i='"+i+"' data-id='"+esc(sp.id||"")+"' data-k='level' value='"+sp.level+"' class='spell-lvl' aria-label='Spell level'"+(spLocked?" readonly":"")+">":"")+
@@ -924,8 +927,7 @@ function renderSheet(){
         "<button class='small primary' data-cast='"+i+"' data-id='"+esc(sp.id||"")+"'>Cast</button>"+
         "<button class='small' data-spelldetails='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Full description of "+esc(sp.name)+"' title='Full description'>Details</button>"+
         (spLocked?"":" <button class='small danger' data-delspell='"+i+"' data-id='"+esc(sp.id||"")+"' aria-label='Delete spell'>✕</button>")+
-        "</div>"+
-        (sp.notes?"<div class='spell-notes small-txt muted'>"+esc(sp.notes)+"</div>":"")+"</div>";
+        "</div></div>";
       });
       spellsHtml+="</div>";
     });

@@ -175,24 +175,25 @@ td input,td select{min-height:36px;padding:5px 7px}
 /* Spells grouped by level: compact rows, Cast inline, notes as a small
    muted second line. */
 .spell-group-h{margin:14px 0 6px;font-size:15px}
-.spell-group-head{display:flex;align-items:center;gap:10px;margin:14px 0 6px}
+.spell-group-head{display:flex;align-items:center;gap:10px;margin:10px 0 4px}
 .spell-group-head .spell-group-h{margin:0}
 /* First spell group follows the Spellcasting block tight (4 Dec
    2026, Paul — layout fix: the .two's 12px bottom margin plus this
    head's 14px top margin left a dead gap before Cantrips). */
 .two + .spell-group-head{margin-top:6px}
-.spell-group{display:grid;gap:4px}
+.spell-group{display:grid;gap:2px}
 /* Spell rows: a hairline divider between rows (4 Dec 2026, Paul —
-   without one the list reads as random wording). Each row + its
-   notes line is one .spell-item; the divider sits under the notes. */
-.spell-item{border-bottom:1px solid var(--line); padding-bottom:6px}
+   without one the list reads as random wording). Each spell is one
+   compact .spell-item; the divider sits right under the row
+   (issue #24, 11 Dec 2026 — the notes snippet line is gone, so the
+   item needs only enough padding to clear the divider). */
+.spell-item{border-bottom:1px solid var(--line); padding-bottom:3px}
 .spell-item:last-child{border-bottom:0; padding-bottom:0}
 .spell-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .spell-row .spell-name{flex:1;min-width:0}
 .spell-row .spell-lvl{max-width:52px;text-align:center}
 .spell-row .spell-castlvl{max-width:64px;text-align:center}
 .spell-prep{display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap}
-.spell-notes{padding:0 0 2px 2px}
 .cond-grid{display:flex;flex-wrap:wrap;gap:6px}
 .cond-btn.on{background:var(--accent);color:#fff;border-color:var(--accent2)}
 .dice-row{display:flex;flex-wrap:wrap;gap:6px}
