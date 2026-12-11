@@ -187,6 +187,25 @@ function mapFetchTimeout(url, opts, ms) {
   raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
   return raced;
 }
+/* fetch + body read raced against one timeout: mapFetchTimeout
+   races only fetch(), so a response whose headers arrive but whose
+   body never does leaves the caller's .json() hanging — and an init
+   hanging there keeps mapInitInFlight true forever, so the init
+   never retries (PR #19). The timeout matches mapFetchTimeout's
+   10 s default; on timeout the caller's .catch resets its in-flight
+   flag and the next tick retries. The losing timer is cleared on
+   settle, like mapFetchTimeout's own. */
+function mapFetchJsonTimeout(url, ms) {
+  var timer = null;
+  var raced = Promise.race([
+    mapFetchTimeout(url, null, ms || 10000).then(function (r) { return r.json(); }),
+    new Promise(function (_, reject) {
+      timer = setTimeout(function () { reject(new Error("fetch timeout")); }, ms || 10000);
+    })
+  ]);
+  raced.then(function () { if (timer) clearTimeout(timer); }, function () { if (timer) clearTimeout(timer); });
+  return raced;
+}
 function mapPostJson(url, obj) {
   return mapFetchTimeout(url, {
     method: "POST",
@@ -679,7 +698,7 @@ function mapInit() {
   mapCloudKnownAbsent = false;
   mapInitInFlight = true;
   mapNoteDocFetch();
-  mapFetchTimeout("/api/map").then(function (r) { return r.json(); }).then(function (j) {
+  mapFetchJsonTimeout("/api/map").then(function (j) {
     mapInitInFlight = false;
     if (!j || j.error) {
       if (j && j.error === "blob_not_configured") {
