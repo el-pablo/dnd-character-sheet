@@ -2,8 +2,8 @@
 """Deploy the D&D character sheet to Vercel via the Direct API token.
 
 Usage:
-  python3 deploy.py --project dnd-character-sheet-staging --target preview
-  python3 deploy.py --project dnd-character-sheet --target production
+  python3 deploy.py --project <staging-project> --target preview
+  python3 deploy.py --project <production-project> --target production
 
 Uses the custom.vercel-direct credential (bearer) through the same
 surrogate mechanism as bin/vercel.py. Kept in the project dir (not /tmp)

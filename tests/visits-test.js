@@ -19,9 +19,19 @@
 'use strict';
 const harness = require('./independent/harness');
 
+// Live targets come from the environment, never from a hardcoded URL:
+// this repo is public and the sheet has no auth, so an environment URL
+// in the tree is effectively publishing access to it. Set
+// DND_STAGING_URL / DND_PROD_URL in the shell before running. A missing
+// variable fails loudly on first access.
+function envTarget(name) {
+  var url = process.env[name];
+  if (!url) throw new Error(name + ' is not set — live test targets come from the environment (DND_STAGING_URL / DND_PROD_URL), never from a hardcoded URL');
+  return url;
+}
 const BASES = {
-  staging: 'https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/',
-  production: 'https://dnd-character-sheet-paulgthomas01-6586.vercel.app/',
+  get staging() { return envTarget('DND_STAGING_URL'); },
+  get production() { return envTarget('DND_PROD_URL'); },
 };
 const args = process.argv.slice(2);
 let target = 'staging';

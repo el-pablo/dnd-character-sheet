@@ -19,12 +19,18 @@
    removes it and clears the tombstone, so staging is left as it was
    (the serverRev moves — one bump per accepted write batch — but the
    tokens, name, grid and image are restored exactly).
-   Target is staging only:
-   https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/
+   Target is staging only (DND_STAGING_URL, set in the shell — this repo
+   is public and the sheet has no auth, so no environment URL may be
+   hardcoded here).
    Exits non-zero on any failure. */
 'use strict';
 
-const BASE = 'https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app';
+// Live target comes from the environment, never from a hardcoded URL.
+const BASE = (function () {
+  var url = process.env.DND_STAGING_URL;
+  if (!url) throw new Error('DND_STAGING_URL is not set — live test targets come from the environment, never from a hardcoded URL');
+  return url;
+})();
 
 let failures = [];
 function check(name, cond, extra) {

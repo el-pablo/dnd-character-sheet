@@ -1,7 +1,7 @@
 # Live two-browser proof scripts — sync fix (staging only)
 
 Deployment under test: **dpl_F9Uyf8Yn79AAxahcm1rsNF3Qbiyg** (30 Nov 2026 ~07:50 UTC)
-Staging URL: https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/
+Staging URL: $STAGING_URL (set in the shell — this repo is public, so no environment URL is written here)
 **Never run these against production.** Production is untouched by this build.
 
 ## Setup (read first)
@@ -15,7 +15,7 @@ Staging URL: https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/
   combat inactive, no entries; map tokens Proof A (6,6), Proof B (11,5),
   Corvum (4,0), all unclaimed; rolls log empty, hidden false.
   Cross-check any time with curl (read-only):
-  `curl -s https://dnd-character-sheet-staging-paulgthomas01-6586.vercel.app/api/party | python3 -m json.tool`
+  `curl -s $STAGING_URL/api/party | python3 -m json.tool`
   (same for `/api/combat`, `/api/map`, `/api/rolls`, `/api/versions`).
 - **Cleanup after each proof** (steps given at the end of each) so staging returns
   to the starting state. The next proof assumes the starting state.
