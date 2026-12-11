@@ -615,11 +615,20 @@ function mapFetchIfMoved(revs) {
      prune the landed head of the queue and the 200 drain would
      delete intents recorded during the flight. */
   if (mapSaving) return Promise.resolve(false);
+  /* A render deferred at adopt time (typing, or a drag/pan in
+     progress) is marked pending — and the adopt already updated
+     mapServerRev, so the rev check below early-returns on every
+     later tick. The flush used to sit after that check, so a
+     deferred render was never retried and the token stayed put on
+     screen until some other change moved the rev (11 Dec 2026, live
+     watcher: fetch fired, adopt landed, token never redrew). Flush
+     first, on every tick that gets this far, so the render lands as
+     soon as the interaction ends. */
+  if (mapRenderPending) requestMapRender();
   if (revs) {
     var r = revs.map;
     if (r && r.rev === mapServerRev && (r.writeId || null) === (mapWriteId || null)) return Promise.resolve(false);
   }
-  if (mapRenderPending) requestMapRender();
   mapNoteDocFetch();
   return mapFetchTimeout("/api/map").then(function (r) { return r.json(); }).then(function (j) {
     if (!j || j.error) {
