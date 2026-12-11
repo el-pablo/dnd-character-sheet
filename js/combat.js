@@ -856,7 +856,7 @@ function renderSheet(){
      list, always visible on the Spells tab so it can never strand
      itself — if it only rendered with the groups, filtering to an
      empty list would hide the way back. */
-  "<label class='spell-filter' title='Show only prepared spells and cantrips'><input type='checkbox' id='spellPreparedOnly'"+(spellsPreparedOnly?" checked":"")+"> <span>Prepared only</span></label>";
+  "<div class='spell-filter-row'><label class='spell-filter' title='Show only prepared spells and cantrips'><input type='checkbox' id='spellPreparedOnly'"+(spellsPreparedOnly?" checked":"")+"> <span>Prepared only</span></label></div>";
   if(c.spells.length){
     /* Grouped by level, in level order, only levels present. Each
        section is headed with the level and the slots remaining at

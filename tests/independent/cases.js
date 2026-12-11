@@ -454,7 +454,16 @@ var CASES = [
       { name: 'Darkness', level: 2, prepared: false },
       { name: 'Hunger of Hadar', level: 3, prepared: true },
     ] }), action: { type: 'spell-prepared-filter', on: true }, dice: [],
-    expected: { display: ['Eldritch Blast', 'Hex', 'Hunger of Hadar', 'Prepared only'], displayAbsent: ['Witch Bolt', 'Darkness'], domPresent: ['#spellPreparedOnly', '.spell-row', '[data-cast]', '[data-spelldetails]'], spellGroups: ['Cantrips', 'Level 1 — no slots', 'Level 3 — 1 of 2 slots left'], cssContains: ['.spell-filter{display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0 2px;cursor:pointer}'] } },
+    expected: { display: ['Eldritch Blast', 'Hex', 'Hunger of Hadar', 'Prepared only'], displayAbsent: ['Witch Bolt', 'Darkness'], domPresent: ['#spellPreparedOnly', '.spell-row', '[data-cast]', '[data-spelldetails]'], spellGroups: ['Cantrips', 'Level 1 — no slots', 'Level 3 — 1 of 2 slots left'], cssContains: ['.spell-filter{display:flex;align-items:center;gap:4px;font-size:11px;padding:2px 6px;cursor:pointer}'] } },
+  { id: 'spell-prepared-filter-right-compact', group: 'spell-casting', name: 'Prepared-only filter position (issue #25 feedback, 11 Dec 2026, DM request): the checkbox sits at the right edge in a right-aligned row and is smaller — compact label and checkbox — while the filter still hides unprepared spells',
+    fixture: warlock({ spells: [
+      { name: 'Eldritch Blast', level: 0, prepared: true },
+      { name: 'Hex', level: 1, prepared: true },
+      { name: 'Witch Bolt', level: 1, prepared: false },
+      { name: 'Darkness', level: 2, prepared: false },
+      { name: 'Hunger of Hadar', level: 3, prepared: true },
+    ] }), action: { type: 'spell-prepared-filter', on: true }, dice: [],
+    expected: { display: ['Eldritch Blast', 'Hex', 'Hunger of Hadar', 'Prepared only'], displayAbsent: ['Witch Bolt', 'Darkness'], domPresent: ['.spell-filter-row', '.spell-filter-row .spell-filter', '.spell-filter-row #spellPreparedOnly', '.spell-row', '[data-cast]', '[data-spelldetails]'], cssContains: ['.spell-filter-row{display:flex;justify-content:flex-end;margin:8px 0 2px}', '.spell-filter{display:flex;align-items:center;gap:4px;font-size:11px;padding:2px 6px;cursor:pointer}', '.spell-filter input{width:13px;height:13px;margin:0}'] } },
   { id: 'spell-prepared-filter-off-shows-all', group: 'spell-casting', name: 'Prepared-only filter (issue #25, 11 Dec 2026): with the filter off (the default), every spell shows — prepared, unprepared and cantrips',
     fixture: warlock({ spells: [
       { name: 'Eldritch Blast', level: 0, prepared: true },
