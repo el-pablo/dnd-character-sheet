@@ -387,6 +387,26 @@ function mapDragToken(s, index, fromX, fromY, toX, toY, pointerType) {
   dispatchPointer(tok, 'pointerup', toX, toY, pointerType);
 }
 
+// Set a token's aura through the DM claims-panel editor, the way a
+// DM would: name, radius, then the Show checkbox. Each change
+// re-renders the panel, so the inputs are re-queried every time.
+// Throws when the editor is absent, so a case using it fails on a
+// tree without the aura UI.
+function mapSetAuraUI(s, index, name, radius, on) {
+  var names = s.doc.querySelectorAll('[data-map-aura-name]');
+  if (!names[index]) throw new Error('mapSetAuraUI: no aura name input at index ' + index);
+  names[index].value = name;
+  names[index].dispatch('change');
+  var radii = s.doc.querySelectorAll('[data-map-aura-radius]');
+  if (!radii[index]) throw new Error('mapSetAuraUI: no aura radius input at index ' + index);
+  radii[index].value = String(radius);
+  radii[index].dispatch('change');
+  var boxes = s.doc.querySelectorAll('[data-map-aura-on]');
+  if (!boxes[index]) throw new Error('mapSetAuraUI: no aura Show checkbox at index ' + index);
+  boxes[index].checked = !!on;
+  boxes[index].dispatch('change');
+}
+
 // A ruler tap on the canvas (the ruler measures between two taps).
 function mapTap(s, x, y, pointerType) {
   var canvas = s.doc.getElementById('mapCanvas');
@@ -1659,6 +1679,103 @@ async function doAction(s, c, ctx) {
       var playerUpload = s.runInCtx('!!document.getElementById("mapUpload")');
       var playerUrlInput = s.runInCtx('!!document.getElementById("mapImageUrlInput")');
       setMapCase(s, { uploadRow: uploadRow, noteFixed: noteFixed, fileInputClicked: fileInputClicked, playerUpload: playerUpload, playerUrlInput: playerUrlInput });
+      break;
+    }
+    case 'map-token-aura-add': {
+      // Token aura (issue #23): the DM names an aura and a radius
+      // in the Token claims panel; the token carries the aura, the
+      // map renders a ring in the token's colour sized by the grid
+      // calibration (10 ft at 5 ft/square and 40 px/square is a
+      // 160 px ring), and the aura lands on the fake cloud's server
+      // doc after the flush. Throws on a tree without the aura
+      // editor, so the case fails on pristine main.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
+      mapSetAuraUI(s, 0, 'Aura of Protection', 10, true);
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after setting the aura');
+      await sleep(300);
+      var rings = s.doc.querySelectorAll('.map-aura-ring');
+      var serverMap = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      var serverTok = serverMap && serverMap.tokens && serverMap.tokens[0];
+      setMapCase(s, {
+        auraName: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.name'),
+        auraRadius: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.radius'),
+        auraEnabled: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.enabled'),
+        ringCount: rings.length,
+        ringStyle: rings.length ? rings[0].getAttribute('style') : null,
+        serverAuraName: serverTok && serverTok.aura && serverTok.aura.name,
+        serverAuraRadius: serverTok && serverTok.aura && serverTok.aura.radius,
+        serverAuraEnabled: serverTok && serverTok.aura && serverTok.aura.enabled,
+      });
+      break;
+    }
+    case 'map-token-aura-toggle-off': {
+      // Token aura (issue #23): unticking Show hides the ring but
+      // keeps the aura on the token (name and radius stored, enabled
+      // false) — locally and on the server after the flush.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
+      mapSetAuraUI(s, 0, 'Aura of Protection', 10, true);
+      var onBox = s.doc.querySelectorAll('[data-map-aura-on]')[0];
+      if (!onBox) throw new Error('map-token-aura-toggle-off: no aura Show checkbox');
+      onBox.checked = false;
+      onBox.dispatch('change');
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after toggling the aura off');
+      await sleep(300);
+      var ringsOff = s.doc.querySelectorAll('.map-aura-ring');
+      var serverMapOff = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      var serverTokOff = serverMapOff && serverMapOff.tokens && serverMapOff.tokens[0];
+      setMapCase(s, {
+        auraName: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.name'),
+        auraRadius: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.radius'),
+        auraEnabled: s.runInCtx('map.tokens[0].aura && map.tokens[0].aura.enabled'),
+        ringCount: ringsOff.length,
+        serverAuraEnabled: serverTokOff && serverTokOff.aura && serverTokOff.aura.enabled,
+        serverAuraRadius: serverTokOff && serverTokOff.aura && serverTokOff.aura.radius,
+      });
+      break;
+    }
+    case 'map-token-aura-remove': {
+      // Token aura (issue #23): Remove clears the aura entirely —
+      // no ring, aura null locally and on the server after the
+      // flush.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
+      mapSetAuraUI(s, 0, 'Aura of Protection', 10, true);
+      var tokId = s.runInCtx('map.tokens[0].id');
+      s.clickData('data-map-aura-clear', tokId);
+      await s.runInCtx('window.DND_MAP_SYNC.saveNow()');
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after removing the aura');
+      await sleep(300);
+      var ringsGone = s.doc.querySelectorAll('.map-aura-ring');
+      var serverMapGone = ctx.fakeCloud && ctx.fakeCloud.store.map;
+      var serverTokGone = serverMapGone && serverMapGone.tokens && serverMapGone.tokens[0];
+      setMapCase(s, {
+        aura: s.runInCtx('map.tokens[0].aura'),
+        ringCount: ringsGone.length,
+        serverAura: serverTokGone ? serverTokGone.aura : undefined,
+      });
+      break;
+    }
+    case 'map-token-aura-diff': {
+      // Token aura (issue #23): the merge fallback must catch an
+      // aura change too — a local aura set with no recorded intent
+      // still diffs to an updateToken carrying the aura. On pristine
+      // main the aura is in neither the token key nor the diff
+      // field list, so the diff is empty.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      var opsJson = s.runInCtx('(function(){ var adopted = JSON.parse(JSON.stringify(map)); var local = JSON.parse(JSON.stringify(map)); local.tokens[0].aura = {name: "Aura of Protection", radius: 10, enabled: true}; return JSON.stringify(diffMap(adopted, local).ops); })()');
+      var parsed = JSON.parse(opsJson);
+      var auraOp = null;
+      parsed.forEach(function (o) { if (o.op === 'updateToken' && o.fields && o.fields.aura) auraOp = o; });
+      setMapCase(s, {
+        diffAuraOp: !!auraOp,
+        diffAuraRadius: auraOp ? auraOp.fields.aura.radius : null,
+        diffAuraName: auraOp ? auraOp.fields.aura.name : null,
+        diffOpCount: parsed.length,
+      });
       break;
     }
     case 'map-nostore-init-recovers': {

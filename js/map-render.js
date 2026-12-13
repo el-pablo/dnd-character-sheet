@@ -417,7 +417,8 @@ function renderMap() {
         var moved = t.movedBy && t.movedBy.visitorId ? " <span class='small-txt muted'>last moved by " + (t.movedBy.visitorId === vid ? "you" : "another browser") + "</span>" : "";
         return "<div class='map-claim-row'><span><strong>" + esc(t.name) + "</strong> <span class='small-txt muted'>" + owner + "</span>" + moved + "</span>" +
           (t.ownerVisitorId ? "<button class='small' data-map-release='" + t.id + "'>Release claim</button>" : "") +
-          "<button class='small' data-map-del-token='" + t.id + "'>Delete token</button></div>";
+          "<button class='small' data-map-del-token='" + t.id + "'>Delete token</button></div>" +
+          mapAuraRowHtml(t);
       }).join("") + "</div>";
     }
     h += "</div>";
@@ -581,6 +582,37 @@ function renderMap() {
         if (releaseToken(map, n.getAttribute("data-map-release"))) { mapMutate(); renderMap(); }
       });
     });
+    /* Aura editor (issue #23): name, radius and the Show toggle
+       each record an updateToken; clearing the radius input leaves
+       the stored radius alone (the input re-renders with it). */
+    el.querySelectorAll("[data-map-aura-name]").forEach(function (n) {
+      n.addEventListener("change", function () {
+        mapSetTokenAura(n.getAttribute("data-map-aura-name"), { name: String(n.value || "") });
+      });
+    });
+    el.querySelectorAll("[data-map-aura-radius]").forEach(function (n) {
+      n.addEventListener("change", function () {
+        /* An emptied radius input leaves the stored radius alone
+           (the input re-renders with it); a non-number does the
+           same via mapSetTokenAura's isFinite guard. */
+        if (String(n.value || "").trim() === "") { renderMap(); return; }
+        mapSetTokenAura(n.getAttribute("data-map-aura-radius"), { radius: +n.value });
+      });
+    });
+    el.querySelectorAll("[data-map-aura-on]").forEach(function (n) {
+      n.addEventListener("change", function () {
+        mapSetTokenAura(n.getAttribute("data-map-aura-on"), { enabled: !!n.checked });
+      });
+    });
+    el.querySelectorAll("[data-map-aura-clear]").forEach(function (n) {
+      n.addEventListener("click", function () {
+        var id = n.getAttribute("data-map-aura-clear");
+        var t = tokenById(map, id);
+        if (!t || !t.aura) return;
+        if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'updateToken', tokenId: id, fields: { aura: null } })) return;
+        t.aura = null; mapMutate(); renderMap();
+      });
+    });
     /* Per-token delete (DM): removes one token — the fix for two
        browsers' parties diverging into duplicate same-name tokens
        with no way to remove one. The charId is remembered in
@@ -601,6 +633,44 @@ function renderMap() {
   }
   bindMapCanvas();
 }
+/* ---- Token auras (issue #23) ---- */
+/* One aura per token: a name, a radius in feet, and a toggle. The
+   editor lives in the DM's Token claims panel — the DM manages the
+   map, and the ring is visible to the whole party. The ring's
+   colour is the token's own colour. */
+function mapAuraRowHtml(t) {
+  var a = t.aura || null;
+  return "<div class='map-aura-row'><span class='small-txt'>Aura</span>" +
+    "<input data-map-aura-name='" + t.id + "' value='" + esc(a ? a.name : "") + "' placeholder='e.g. Aura of Protection' style='flex:2;min-width:140px'>" +
+    "<label class='small-txt'><input data-map-aura-radius='" + t.id + "' type='number' min='5' max='120' step='5' value='" + (a ? a.radius : 10) + "' style='max-width:64px'> ft</label>" +
+    "<label class='small-txt'><input data-map-aura-on='" + t.id + "' type='checkbox'" + (a && a.enabled ? " checked" : "") + "> Show</label>" +
+    (a ? "<button class='small' data-map-aura-clear='" + t.id + "'>✕ Remove</button>" : "") +
+    "</div>";
+}
+/* Set (or create) a token's aura. The value is sanitised here
+   exactly the way the server sanitises it (api/map.js sanitizeAura),
+   so the local token and the adopted server doc agree and the
+   updateToken intent prunes cleanly — a radius the server would
+   clamp, recorded unclamped, would never read as reflected. Record
+   FIRST: a dropped intent leaves the local token untouched, like
+   setImage. A radius that is not a number keeps the current radius
+   (the input re-renders with the stored value). */
+function mapSetTokenAura(tokenId, partial) {
+  var t = tokenById(map, tokenId);
+  if (!t) return;
+  var cur = t.aura || { name: "", radius: 10, enabled: true };
+  var r = (partial && partial.radius !== undefined) ? +partial.radius : cur.radius;
+  if (!isFinite(r)) r = cur.radius;
+  var next = {
+    name: String((partial && partial.name !== undefined) ? partial.name : cur.name || "").slice(0, 80),
+    radius: Math.max(5, Math.min(120, Math.round(r))),
+    enabled: (partial && partial.enabled !== undefined) ? !!partial.enabled : !!cur.enabled
+  };
+  if (typeof recordMapIntent === 'function' && !recordMapIntent({ op: 'updateToken', tokenId: tokenId, fields: { aura: next } })) return;
+  t.aura = next;
+  mapMutate();
+  renderMap();
+}
 function mapTokenHtml(t, isDm, vid) {
   var g = map.map.grid;
   var px = g.sizePx || 40;
@@ -617,10 +687,25 @@ function mapTokenHtml(t, isDm, vid) {
   var title = t.name + (unlinked ? " — unlinked (character not in the party)" : "") +
     (t.hp && t.hp.max ? " · HP " + t.hp.current + "/" + t.hp.max : "") +
     (t.ac !== null && t.ac !== undefined ? " · AC " + t.ac : "") +
+    (t.aura && t.aura.enabled ? " · Aura" + (t.aura.name ? ": " + t.aura.name : "") + " (" + t.aura.radius + " ft)" : "") +
     (t.movedBy && t.movedBy.visitorId ? " · last moved by " + (t.movedBy.visitorId === vid ? "you" : "another browser") : "") +
     (locked ? " · locked — " + (unlinked ? "only the DM can move it" : "played on another browser") : mine ? " · your token" : "");
+  /* An enabled aura renders as a ring around the token, centred on
+     the token's centre and scaled by the grid calibration: radius
+     feet / feet-per-square squares, each sizePx wide. The ring is
+     the token's own colour (no separate colour field, issue #23).
+     It is a child of the token element so it follows a drag, and
+     pointer-events:none so the ring never swallows a pan or a
+     ruler tap. */
+  var auraHtml = "";
+  if (t.aura && t.aura.enabled && t.aura.radius > 0) {
+    var rPx = (t.aura.radius / (g.feetPerSquare || 5)) * px;
+    var d = Math.round(rPx * 2);
+    auraHtml = "<div class='map-aura-ring' style='width:" + d + "px;height:" + d + "px;border-color:" + esc(t.color) + "'></div>";
+  }
   return "<div class='map-token" + (locked ? " locked" : "") + (mine ? " mine" : "") + (unlinked ? " unlinked" : "") + "'" +
     " data-maptoken='" + t.id + "' style='left:" + left + "px;top:" + top + "px;width:" + sizePx + "px;height:" + sizePx + "px;background:" + esc(t.color) + "' title='" + esc(title) + "'>" +
+    auraHtml +
     "<span class='map-token-initials'>" + esc(t.initials || "?") + "</span>" +
     (unlinked ? "<span class='map-token-tag'>unlinked</span>" : locked ? "<span class='map-token-tag'>🔒</span>" : "") +
     "</div>";

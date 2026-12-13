@@ -486,7 +486,7 @@ function combatIntentReflected(op, adoptedDoc, entries, tomb) {
 }
 
 /* ---- Map ---------------------------------------------------------- */
-var MAP_UPDATE_FIELDS = ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId', 'hp', 'ac', 'conditions'];
+var MAP_UPDATE_FIELDS = ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId', 'hp', 'ac', 'conditions', 'aura'];
 function recordMapIntent(op) {
   if (!op || typeof op.op !== 'string') { intentWarn('dropped malformed map intent (no op type)'); return false; }
   switch (op.op) {

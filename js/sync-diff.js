@@ -571,7 +571,21 @@ function mapTokenKey(t) {
     color: t.color || '#6b5f52', initials: t.initials || '',
     ownerVisitorId: t.ownerVisitorId || null,
     movedBy: t.movedBy ? { visitorId: t.movedBy.visitorId || null, at: t.movedBy.at || null } : null,
-    visible: t.visible !== false
+    visible: t.visible !== false,
+    aura: auraKey(t.aura)
+  };
+}
+/* The comparable form of an aura: the same normalisation as the
+   server's sanitizeAura (api/map.js) and the client's (js/map.js),
+   so an adopted aura and a local aura compare equal. */
+function auraKey(a) {
+  if (!a || typeof a !== 'object') return null;
+  var r = +a.radius;
+  if (!isFinite(r)) return null;
+  return {
+    name: String(a.name || '').slice(0, 80),
+    radius: Math.max(5, Math.min(120, Math.round(r))),
+    enabled: !!a.enabled
   };
 }
 function mapTokenPosKey(t) { return [t.x, t.y, t.movedBy ? (t.movedBy.visitorId + '@' + t.movedBy.at) : '']; }
@@ -614,7 +628,7 @@ function diffMap(adopted, local, forceClaims) {
       else ops.push({ op: 'releaseClaim', tokenId: id, ownerVisitorId: ak.ownerVisitorId });
     }
     var fields = {};
-    ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId'].forEach(function (f) {
+    ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId', 'aura'].forEach(function (f) {
       if (!syncSame(ak[f], lk[f])) fields[f] = syncClone(lk[f]);
     });
     if (Object.keys(fields).length) ops.push({ op: 'updateToken', tokenId: id, fields: fields });
