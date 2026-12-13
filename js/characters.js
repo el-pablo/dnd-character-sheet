@@ -162,10 +162,13 @@ function ensureShape(c){
   if(!out.appliedRaceASI) out.appliedRaceASI={};
   if(!out.autoAC) out.autoAC={armour:"",shield:false};
   if(!Array.isArray(out.limitedFeatures)) out.limitedFeatures=[];
-  /* Old entries predate the description field (issue #22): give
-     them an empty one rather than leaving it undefined, so the
-     popup's empty state and the edit path always have a string. */
-  out.limitedFeatures.forEach(function(f){if(f.description===undefined)f.description="";});
+  /* No backfill of the description field here (issue #22 review):
+     pre-existing entries have no description, and the popup and the
+     save path already handle undefined via String(f.description||"").
+     Backfilling description:"" would make every existing character
+     differ from the raw server doc, so mergePartyChar would treat
+     limitedFeatures as locally changed and another browser's Use
+     would never arrive. */
   if(!out.story||typeof out.story!=="object") out.story={appearance:"",traits:"",ideals:"",bonds:"",flaws:""};
   ["appearance","traits","ideals","bonds","flaws"].forEach(function(k){if(out.story[k]===undefined)out.story[k]="";});
   out.id=(c&&c.id)||out.id;

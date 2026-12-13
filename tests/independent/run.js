@@ -2733,6 +2733,63 @@ async function syncFeatureUseRestoreUseRapid(ctx) {
   };
 }
 
+// Feature-details backfill regression (review of PR #33, 13 Dec 2026):
+// the old ensureShape backfill gave pre-existing limitedFeatures
+// entries description:"", so the local character differed from the raw
+// server doc and mergePartyChar treated limitedFeatures as locally
+// changed — another browser's Use never arrived. The server doc here
+// is the live shape (entries predate the description field), seeded
+// raw: a seeder browser writes the fixture, the doc is rewritten
+// without descriptions, then a fresh browser joins — its first adopt
+// keeps the raw doc as the baseline while ensureShape shapes the
+// local copy. A remote Use (old-code writer, still no description)
+// must then arrive locally.
+// Feature-details backfill regression (review of PR #33, 13 Dec 2026),
+// the review's own repro at the merge level: adopted is the raw server
+// doc (entries predate the description field), the server holds
+// another browser's Use (used:1, still no description), and the local
+// copy went through the real ensureShape. On the pre-fix tree
+// ensureShape backfills description:"", so mergeParty treats
+// limitedFeatures as locally changed and keeps used:0 (and diffParty
+// emits a spurious updateCharacter). On the fixed tree ensureShape
+// adds nothing, the remote Use arrives, and no update is emitted.
+//
+// NOTE: this is deliberately a function-level case, not a two-browser
+// one. In a live two-browser run the first adopt shapes the fetched
+// doc's entries in place (ensureShape shares the limitedFeatures
+// array with the server doc), which contaminates the adopted baseline
+// to match local and masks the divergence -- so a two-browser case
+// passes on both trees. The divergence the review found is real at
+// the merge level, and this case pins it there.
+async function syncFeatureUseRemoteArrivesNoDescription(ctx) {
+  var F = convergence.loadSyncDiff(ctx.code);
+  var s = syncSheet(ctx, 'A', 'v-browser-a-00000001');
+  // A complete character from the sheet's own factory, so ensureShape
+  // is a no-op on it except for the description backfill under test:
+  // the adopted/server docs hold the raw entry (no description), the
+  // server has another browser's Use (used:1, still no description).
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  var base = s.T.newCharacter('Test Fighter');
+  base.id = 'c-fighter'; base.level = 3;
+  base.hp = { current: 44, max: 44, temp: 0 };
+  base.limitedFeatures = [{ id: 'lf-rage', name: 'Rage', max: 3, used: 0, recharge: 'long' }];
+  var adopted = { characters: [clone(base)], deletedCharacters: [], ruleset: '5e2014' };
+  var serverChar = clone(base); serverChar.limitedFeatures[0].used = 1;
+  var server = { characters: [serverChar], deletedCharacters: [], ruleset: '5e2014' };
+  // The local copy through the REAL ensureShape from the tree under test.
+  var localChar = s.T.ensureShape(clone(base));
+  // Diff first: mergeParty mutates the local character in place.
+  var diff = F.diffParty(adopted, [localChar], '5e2014');
+  var merged = F.mergeParty(adopted, server, [localChar], {}, []);
+  var spurious = diff.ops.some(function (o) {
+    return o.op === 'updateCharacter' && o.fields && ('limitedFeatures' in o.fields);
+  });
+  ctx.actual = {
+    mergedUsed: merged[0].limitedFeatures[0].used,
+    spuriousUpdate: spurious,
+  };
+}
+
 // Re-bind on a genuine remote edit: B rolls on the Fighter A is
 // viewing. A's next poll adopts the changed character, which replaces
 // the open sheet's object — adoptPartyDoc must re-render (re-bind) and
@@ -5993,6 +6050,7 @@ var SYNC_SCENARIOS = {
   'sync-orphan-after-adopt': syncOrphanAfterAdopt,
   'sync-feature-use-restore-use': syncFeatureUseRestoreUse,
   'sync-feature-use-restore-use-rapid': syncFeatureUseRestoreUseRapid,
+  'sync-feature-use-remote-arrives-no-description': syncFeatureUseRemoteArrivesNoDescription,
   'sync-rebind-remote-edit': syncRebindRemoteEdit,
   'sync-toast-no-refresh-on-own-writes': syncToastNoRefreshOnOwnWrites,
   'sync-toast-keyorder-own-write': syncToastKeyorderOwnWrite,
