@@ -60,6 +60,8 @@
 //   map-live-hint (gap) | map-tablet-layout (viewport 820).
 //   Token aura (issue #23): map-token-aura-add | map-token-aura-toggle-off
 //   | map-token-aura-remove | map-token-aura-diff.
+//   Move distance (issue #26): map-move-distance (toggle on/off, ring
+//   size from the linked character's speed, local only).
 //   Bug-fix cases (28 Nov 2026): map-offset-render, map-offset-drop
 //   (grid offset), map-drag-rerender (drag survives a re-render),
 //   map-claim-second, map-claim-unclaim, map-claim-dm-two (one
@@ -1853,6 +1855,14 @@ var CASES = [
     fixture: fighter(), party: [warlock()],
     action: { type: 'map-token-aura-diff' },
     expected: { mapState: { diffAuraOp: true, diffAuraRadius: 10, diffAuraName: 'Aura of Protection', diffOpCount: 1 } } },
+  { id: 'map-move-distance', group: 'map', name: 'Move distance (issue #26): the Move distance toggle shows a ring around each character token for how far its character can move — 30 ft at 5 ft/square and 40 px/square is a 480 px ring, dashed blue so it never reads as an aura — and toggling it off hides the rings again. Local only, like the ruler: the toggle records no intent and writes nothing to the shared map. FAILS on pristine main: no Move distance toggle',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-move-distance' },
+    expected: { mapState: { ringCountOff: 0, ringCount: 2, ringStyles: 'width:480px;height:480px;border-color:#1976d2|width:480px;height:480px;border-color:#1976d2', intentsBefore: 0, intentsAfter: 0, ringCountBackOff: 0 }, mapDisplay: ['Move distance'] } },
+  { id: 'map-move-distance-speed', group: 'map', name: 'Move distance radius comes from the character speed (issue #26): a Fighter with speed 25 shows a 400 px ring while the Warlock with speed 30 shows a 480 px ring. FAILS on pristine main: no Move distance toggle',
+    fixture: fighter({ speed: 25 }), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-move-distance' },
+    expected: { mapState: { ringCountOff: 0, ringCount: 2, ringStyles: 'width:400px;height:400px;border-color:#1976d2|width:480px;height:480px;border-color:#1976d2', intentsBefore: 0, intentsAfter: 0, ringCountBackOff: 0 }, mapDisplay: ['Move distance'] } },
   { id: 'map-nostore-init-recovers', group: 'map', name: 'No-store verdict is retryable, not permanent (PR #18, 10 Dec 2026): the cloud already holds a map with a token at (7,3) and this browser\'s first /api/map GET answers blob_not_configured (the cold window Paul\'s watcher loaded in) — the init must NOT latch local-only, the tick must retry it, and the browser must adopt the server doc. FAILS on main: the first verdict latches, the tick never retries, the token is never seen',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     cloudSeed: { version: 1, rev: 5, updatedAt: '2026-12-10T21:00:00.000Z', name: 'Live Map', map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } }, tokens: [{ id: 'tok-live-fighter', kind: 'character', charId: 'x', foeId: null, name: 'Test Fighter', x: 7, y: 3, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }], ruler: null, dm: { visitorId: null, claimedAt: null }, fog: { enabled: false, revealed: [] }, combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false }, templates: [], pings: [] },

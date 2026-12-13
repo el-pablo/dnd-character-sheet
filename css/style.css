@@ -340,6 +340,13 @@ textarea[readonly]:hover, textarea[readonly]:focus{
    element so it follows a drag; pointer-events:none so the ring
    never swallows a pan or a ruler tap. */
 .map-aura-ring{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:2px solid;border-radius:50%;pointer-events:none}
+/* Move-distance ring (issue #26): a circle around the token showing
+   how far its character can move this turn, from the linked
+   character's speed. Dashed blue, so it never reads as an aura
+   (solid, token colour). A child of the token element so it follows
+   a drag; pointer-events:none so the ring never swallows a pan or a
+   ruler tap. */
+.map-move-ring{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:2px dashed #1976d2;border-radius:50%;pointer-events:none}
 .map-aura-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:6px 10px}
 .map-calibrate-box{background:var(--gold-bg);border:1px solid var(--gold);border-radius:9px;padding:10px;margin-top:10px}
 .map-claims{display:grid;gap:6px}
