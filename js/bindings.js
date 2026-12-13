@@ -165,6 +165,27 @@ function bindSheet(c){
     f.used=(+f.used||0)-1; save(); renderSheet();
     if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
   });
+  /* Edit remaining uses (issue #21, 13 Dec 2026): the Uses-left input
+     only renders with the section unlocked. The change event fires on
+     blur/Enter, not on every keystroke, so typing is not interrupted
+     by the re-render. Empty or non-numeric input re-renders without
+     changing anything; out-of-range input clamps to 0..max. */
+  root.querySelectorAll("[data-featureusesleft]").forEach(function(inp){
+    inp.addEventListener("change",function(){
+      c=liveChar(c);
+      var f=rowById(c.limitedFeatures,inp.getAttribute("data-id"),+inp.getAttribute("data-featureusesleft")); if(!f)return;
+      var raw=String(inp.value==null?"":inp.value).trim();
+      if(raw===""){renderSheet();return;}
+      var typed=Math.floor(+raw);
+      if(isNaN(typed)){renderSheet();return;}
+      var max=+f.max||0;
+      var left=Math.max(0,Math.min(max,typed));
+      var before=(typeof syncClone==='function')?syncClone(c):null;
+      f.used=max-left; save(); renderSheet();
+      if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);
+      flushSheetRenderIfPending();
+    });
+  });
   on("[data-featuredel]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var f=rowById(c.limitedFeatures,n.getAttribute("data-id"),+n.getAttribute("data-featuredel"));if(!f)return;c.limitedFeatures.splice(c.limitedFeatures.indexOf(f),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var fpAdd=$("featurePresetAdd"); if(fpAdd)fpAdd.onclick=function(){
     c=liveChar(c);
