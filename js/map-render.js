@@ -35,6 +35,12 @@ var mapView = false;
 var mapRulerOn = false;
 var mapRulerFrom = null;
 var mapRulerTo = null;
+/* Move-distance rings (issue #26): like the ruler, a per-browser
+   view toggle — local only, never written to map.json, no other
+   browser ever sees them. When on, each character token shows a
+   ring for how far its character can move, from the linked
+   character's speed. */
+var mapMoveRingOn = false;
 var mapCalibrating = false;
 var mapCalDrag = null;
 var mapDrag = null;
@@ -339,6 +345,7 @@ function renderMap() {
   "<div style='display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px'>" +
   "<button class='small' id='mapBack'>← Back to roster</button>" +
   "<button class='small' id='mapRulerToggle'>" + (mapRulerOn ? "📏 Ruler: on — tap two points" : "📏 Ruler") + "</button>" +
+  "<button class='small' id='mapMoveToggle'>" + (mapMoveRingOn ? "🚶 Move: on" : "🚶 Move distance") + "</button>" +
   "<button class='small' id='mapZoomOut' aria-label='Zoom out'>−</button><span class='small-txt' id='mapZoomLabel'>" + Math.round(mapViewState().zoom * 100) + "%</span><button class='small' id='mapZoomIn' aria-label='Zoom in'>+</button>" +
   "<button class='small' id='mapZoomReset'>Reset view</button>" +
   "<button class='small' id='mapGridToggle'>" + (grid.visible ? "Grid: on" : "Grid: off") + "</button>" +
@@ -437,7 +444,8 @@ function renderMap() {
       map.tokens.map(function (t) { return mapTokenHtml(t, isDm, vid); }).join("") +
       "</div></div>" +
       "<p class='small-txt muted' style='margin:8px 0 0'>Drag your token to move it (it snaps to a square when you let go). Drag empty map to pan. " +
-      (mapRulerOn ? "Ruler is on: tap two points to measure. The ruler is local only — only you see it." : "") + "</p>";
+      (mapRulerOn ? "Ruler is on: tap two points to measure. The ruler is local only — only you see it. " : "") +
+      (mapMoveRingOn ? "Move distance is on: each token shows how far its character can move. Local only — only you see the rings." : "") + "</p>";
   }
   el.innerHTML = h;
   mapApplyWorldTransform();
@@ -445,6 +453,11 @@ function renderMap() {
   /* Wire up. */
   var b = $("mapBack"); if (b) b.onclick = function () { exitMap(); };
   var rt = $("mapRulerToggle"); if (rt) rt.onclick = function () { mapRulerOn = !mapRulerOn; mapRulerFrom = null; mapRulerTo = null; renderMap(); };
+  /* Move-distance toggle (issue #26): local view state only, like
+     the ruler — no intent is recorded, nothing is written to the
+     shared map, and the ring is re-derived from the party doc on
+     every render. */
+  var mt = $("mapMoveToggle"); if (mt) mt.onclick = function () { mapMoveRingOn = !mapMoveRingOn; renderMap(); };
   var zo = $("mapZoomOut"); if (zo) zo.onclick = function () { mapSetZoom(mapViewState().zoom / 1.25); };
   var zi = $("mapZoomIn"); if (zi) zi.onclick = function () { mapSetZoom(mapViewState().zoom * 1.25); };
   var zr = $("mapZoomReset"); if (zr) zr.onclick = function () { mapSaveViewState({ zoom: 1, panX: 0, panY: 0 }); mapApplyWorldTransform(); };
@@ -703,9 +716,30 @@ function mapTokenHtml(t, isDm, vid) {
     var d = Math.round(rPx * 2);
     auraHtml = "<div class='map-aura-ring' style='width:" + d + "px;height:" + d + "px;border-color:" + esc(t.color) + "'></div>";
   }
+  /* A move-distance ring (issue #26) works the same way as the aura
+     ring — a circle around the token, centred on its centre and
+     scaled by the grid calibration — but the radius is the linked
+     character's speed, not a stored aura. It is local only: the
+     toggle lives in this browser (like the ruler), the ring is
+     rendered from the party doc at render time, and nothing is
+     recorded or synced. Dashed blue, so it never reads as an aura
+     (solid, token colour). Unlinked tokens and foes have no
+     character speed, so they get no ring. */
+  var moveHtml = "";
+  if (mapMoveRingOn) {
+    var ch = null;
+    (state.characters || []).forEach(function (c) { if (c.id === t.charId) ch = c; });
+    var sp = ch ? +ch.speed : 0;
+    if (isFinite(sp) && sp > 0) {
+      var mPx = (sp / (g.feetPerSquare || 5)) * px;
+      var md = Math.round(mPx * 2);
+      moveHtml = "<div class='map-move-ring' style='width:" + md + "px;height:" + md + "px;border-color:#1976d2'></div>";
+    }
+  }
   return "<div class='map-token" + (locked ? " locked" : "") + (mine ? " mine" : "") + (unlinked ? " unlinked" : "") + "'" +
     " data-maptoken='" + t.id + "' style='left:" + left + "px;top:" + top + "px;width:" + sizePx + "px;height:" + sizePx + "px;background:" + esc(t.color) + "' title='" + esc(title) + "'>" +
     auraHtml +
+    moveHtml +
     "<span class='map-token-initials'>" + esc(t.initials || "?") + "</span>" +
     (unlinked ? "<span class='map-token-tag'>unlinked</span>" : locked ? "<span class='map-token-tag'>🔒</span>" : "") +
     "</div>";

@@ -1778,6 +1778,39 @@ async function doAction(s, c, ctx) {
       });
       break;
     }
+    case 'map-move-distance': {
+      // Move distance (issue #26): a toolbar toggle shows a ring
+      // around each character token for how far its character can
+      // move — the radius comes from the linked character's speed
+      // (30 ft at 5 ft/square and 40 px/square is a 480 px ring),
+      // reusing the aura ring's shape in dashed blue so it never
+      // reads as an aura. Local only, like the ruler: the toggle
+      // records no intent and writes nothing to the shared map.
+      // Throws on a tree without the toggle, so the case fails on
+      // pristine main.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
+      var ringsOff = s.doc.querySelectorAll('.map-move-ring');
+      var intentsBefore = s.runInCtx('mapIntents.length');
+      s.clickById('mapMoveToggle');
+      await sleep(300);
+      var rings = s.doc.querySelectorAll('.map-move-ring');
+      var intentsAfter = s.runInCtx('mapIntents.length');
+      var styles = [];
+      for (var i = 0; i < rings.length; i++) styles.push(rings[i].getAttribute('style'));
+      s.clickById('mapMoveToggle');
+      await sleep(300);
+      var ringsBackOff = s.doc.querySelectorAll('.map-move-ring');
+      setMapCase(s, {
+        ringCountOff: ringsOff.length,
+        ringCount: rings.length,
+        ringStyles: styles.join('|'),
+        intentsBefore: intentsBefore,
+        intentsAfter: intentsAfter,
+        ringCountBackOff: ringsBackOff.length,
+      });
+      break;
+    }
     case 'map-nostore-init-recovers': {
       // PR #18 (10 Dec 2026): the cloud already holds a map (seeded)
       // and this browser's FIRST /api/map GET was primed
