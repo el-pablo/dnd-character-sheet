@@ -986,7 +986,13 @@ function renderSheet(){
     lfHtml+="<table><thead><tr><th>Feature</th><th>Uses left</th><th>Recharge</th><th></th></tr></thead><tbody>";
     c.limitedFeatures.forEach(function(f,i){
       var left=Math.max(0,(+f.max||0)-(+f.used||0));
-      lfHtml+="<tr><td><strong>"+esc(f.name)+"</strong></td><td>"+left+" / "+(+f.max||0)+"</td><td>"+esc(f.recharge==="short"?"Short rest":f.recharge==="long"?"Long rest":"—")+"</td>"+
+      /* Edit remaining uses (issue #21, 13 Dec 2026): with the section
+         unlocked the Uses-left cell is a number input, so a pool like
+         Lay on Hands can be set to the right value without tapping
+         Use / +1 back. Locked, it stays plain text — gameplay buttons
+         still work as before. */
+      var usesCell=lfLocked?left+" / "+(+f.max||0):"<input type='number' data-featureusesleft='"+i+"' data-id='"+esc(f.id||"")+"' value='"+left+"' min='0' max='"+(+f.max||0)+"' style='max-width:64px' aria-label='Uses left for "+esc(f.name)+"'> / "+(+f.max||0);
+      lfHtml+="<tr><td><strong>"+esc(f.name)+"</strong></td><td>"+usesCell+"</td><td>"+esc(f.recharge==="short"?"Short rest":f.recharge==="long"?"Long rest":"—")+"</td>"+
       "<td style='white-space:nowrap'><button class='small' data-featuredetails='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Full description of "+esc(f.name)+"' title='Full description'>Details</button> <button class='small primary' data-featureuse='"+i+"' data-id='"+esc(f.id||"")+"'"+(left<=0?" disabled":"")+">Use</button> <button class='small' data-featurerestore='"+i+"' data-id='"+esc(f.id||"")+"'"+((+f.used||0)<=0?" disabled":"")+">+1 back</button>"+(lfLocked?"":" <button class='small danger' data-featuredel='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Delete feature'>✕</button>")+"</td></tr>";
     });
     lfHtml+="</tbody></table>";

@@ -930,6 +930,31 @@ async function doAction(s, c, ctx) {
       featSave.click();
       break;
     }
+    case 'feature-uses-edit': {
+      // Edit remaining uses (issue #21): unlock the limited-features
+      // section, type a number into the Uses-left input and commit —
+      // the stored used count must update (used = max - typed left).
+      // Throws on a tree without the input, so the case fails on
+      // pristine main.
+      s.switchTab('features');
+      var usesLockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var usesLb = usesLockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'limitedFeatures'; });
+      if (!usesLb) throw new Error('lock button not found: limitedFeatures');
+      if (usesLb.textContent.indexOf('Edit') >= 0) usesLb.click();
+      var usesInp = s.doc.querySelector("[data-featureusesleft='" + a.index + "']");
+      if (!usesInp) throw new Error('feature-uses-edit: no Uses-left input for feature index ' + a.index);
+      usesInp.value = a.value;
+      usesInp.dispatch('change');
+      break;
+    }
+    case 'feature-uses-edit-locked': {
+      // Locked section (issue #21): no Uses-left input is rendered —
+      // the cell stays plain text. Throws if an input is present.
+      s.switchTab('features');
+      var lockedInp = s.doc.querySelector("[data-featureusesleft='" + a.index + "']");
+      if (lockedInp) throw new Error('feature-uses-edit-locked: Uses-left input rendered while locked');
+      break;
+    }
     case 'spell-prepared-filter': {
       // Prepared-only filter (issue #25): switch to the Spells tab,
       // tick (or untick) the filter checkbox the way a player would,
