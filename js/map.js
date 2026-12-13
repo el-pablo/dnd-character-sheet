@@ -132,6 +132,23 @@ function sanitizeMovedBy(m) {
     at: m.at ? String(m.at).slice(0, 64) : null
   };
 }
+/* An aura is a named radius ring around a token (issue #23): { name,
+   radius (feet), enabled }. The ring's colour is the token's own
+   colour — no separate colour field. This mirrors the server's
+   sanitizeAura (api/map.js) exactly, so a token shaped here and a
+   token read back from the server compare equal: a radius the
+   server would clamp, kept unclamped locally, would read as a
+   local change on every merge (the PR #33 lesson). */
+function sanitizeAura(a) {
+  if (!a || typeof a !== "object") return null;
+  var radius = +a.radius;
+  if (!isFinite(radius)) return null;
+  return {
+    name: String(a.name || "").slice(0, 80),
+    radius: Math.max(5, Math.min(120, Math.round(radius))),
+    enabled: !!a.enabled
+  };
+}
 /* Fill in anything an older or hand-made map.json is missing, so the
    renderer never has to guess. Unknown fields are dropped — the shape
    above is the whole of it. */
@@ -187,7 +204,8 @@ function ensureMapShape(m) {
         } : { current: 0, max: 0, temp: 0 },
         ac: (t.ac === null || t.ac === undefined || t.ac === "") ? null : Math.max(0, +t.ac || 0),
         conditions: Array.isArray(t.conditions) ? t.conditions.slice(0, 20).map(String) : [],
-        visible: t.visible !== false
+        visible: t.visible !== false,
+        aura: sanitizeAura(t.aura)
       };
     });
   }
@@ -279,7 +297,8 @@ function tokenForCharacter(c, index) {
     ownerVisitorId: null,
     movedBy: null,
     hp: { current: c.hp.current, max: c.hp.max, temp: c.hp.temp || 0 },
-    ac: c.ac, conditions: (c.conditions || []).slice(), visible: true
+    ac: c.ac, conditions: (c.conditions || []).slice(), visible: true,
+    aura: null
   };
 }
 function tokenByCharId(map, charId) {

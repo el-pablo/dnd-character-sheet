@@ -58,6 +58,8 @@
 //   map-stale-check (fakeCloud + seed + cloudSeed) | map-two-browser
 //   (twoBrowser: true) | map-image-check {file} | map-unlinked
 //   map-live-hint (gap) | map-tablet-layout (viewport 820).
+//   Token aura (issue #23): map-token-aura-add | map-token-aura-toggle-off
+//   | map-token-aura-remove | map-token-aura-diff.
 //   Bug-fix cases (28 Nov 2026): map-offset-render, map-offset-drop
 //   (grid offset), map-drag-rerender (drag survives a re-render),
 //   map-claim-second, map-claim-unclaim, map-claim-dm-two (one
@@ -1835,6 +1837,22 @@ var CASES = [
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     action: { type: 'map-upload-button-in-setup' },
     expected: { mapState: { uploadRow: 'same-row', noteFixed: true, fileInputClicked: true, playerUpload: false, playerUrlInput: false } } },
+  { id: 'map-token-aura-add', group: 'map', name: 'Token aura (issue #23): the DM names an aura and a radius in the Token claims panel — the token carries it, the map renders a ring in the token\'s colour sized by the grid calibration (10 ft at 5 ft/square and 40 px/square is a 160 px ring), and the aura lands on the server after the flush. FAILS on pristine main: no aura editor, no ring, no aura on the server',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-token-aura-add' },
+    expected: { mapState: { auraName: 'Aura of Protection', auraRadius: 10, auraEnabled: true, ringCount: 1, ringStyle: 'width:160px;height:160px;border-color:#2e7d32', serverAuraName: 'Aura of Protection', serverAuraRadius: 10, serverAuraEnabled: true } } },
+  { id: 'map-token-aura-toggle-off', group: 'map', name: 'Token aura toggle (issue #23): unticking Show hides the ring but keeps the aura on the token (name and radius stored, enabled false) — locally and on the server after the flush. FAILS on pristine main: no aura editor at all',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-token-aura-toggle-off' },
+    expected: { mapState: { auraName: 'Aura of Protection', auraRadius: 10, auraEnabled: false, ringCount: 0, serverAuraEnabled: false, serverAuraRadius: 10 } } },
+  { id: 'map-token-aura-remove', group: 'map', name: 'Token aura remove (issue #23): Remove clears the aura entirely — no ring, aura null locally and on the server after the flush. FAILS on pristine main: no aura editor at all',
+    fixture: fighter(), party: [warlock()], fakeCloud: true,
+    action: { type: 'map-token-aura-remove' },
+    expected: { mapState: { aura: null, ringCount: 0, serverAura: null } } },
+  { id: 'map-token-aura-diff', group: 'map', name: 'Token aura in the merge fallback (issue #23): a local aura set with no recorded intent still diffs to an updateToken carrying the aura — the rebase path must not silently drop it. FAILS on pristine main: the aura is in neither the token key nor the diff field list, so the diff is empty',
+    fixture: fighter(), party: [warlock()],
+    action: { type: 'map-token-aura-diff' },
+    expected: { mapState: { diffAuraOp: true, diffAuraRadius: 10, diffAuraName: 'Aura of Protection', diffOpCount: 1 } } },
   { id: 'map-nostore-init-recovers', group: 'map', name: 'No-store verdict is retryable, not permanent (PR #18, 10 Dec 2026): the cloud already holds a map with a token at (7,3) and this browser\'s first /api/map GET answers blob_not_configured (the cold window Paul\'s watcher loaded in) — the init must NOT latch local-only, the tick must retry it, and the browser must adopt the server doc. FAILS on main: the first verdict latches, the tick never retries, the token is never seen',
     fixture: fighter(), party: [warlock()], fakeCloud: true,
     cloudSeed: { version: 1, rev: 5, updatedAt: '2026-12-10T21:00:00.000Z', name: 'Live Map', map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } }, tokens: [{ id: 'tok-live-fighter', kind: 'character', charId: 'x', foeId: null, name: 'Test Fighter', x: 7, y: 3, size: 1, color: '#2e7d32', initials: 'TF', ownerVisitorId: null, hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true }], ruler: null, dm: { visitorId: null, claimedAt: null }, fog: { enabled: false, revealed: [] }, combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false }, templates: [], pings: [] },

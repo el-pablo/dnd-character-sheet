@@ -19,7 +19,7 @@
      clearDeletedTokens {} — the "Refresh tokens from party" path.
      updateToken {tokenId, fields} — fields subset of size, color,
        initials, visible, name, kind, charId, foeId, hp, ac,
-       conditions. x/y/ownerVisitorId are NOT accepted here (use
+       conditions, aura. x/y/ownerVisitorId are NOT accepted here (use
        moveToken / claimToken / releaseClaim).
    The map lives in the team's private Vercel Blob store in a SEPARATE
    key from party.json and combat.json: a map save can never overwrite
@@ -66,6 +66,25 @@ function emptyMap() {
 function num(v, fallback) {
   var n = +v;
   return isFinite(n) ? n : fallback;
+}
+
+/* An aura is a named radius ring around a token (issue #23, e.g. a
+   paladin's Aura of Protection, 10 ft): { name, radius (feet),
+   enabled }. The ring's colour is the token's own colour — no
+   separate colour field. Radius is clamped to 5..120 ft; a missing
+   or non-numeric radius means "no aura" (null), never a zero ring.
+   The client sanitises the same way before recording (js/map.js
+   sanitizeAura), so the local token and the adopted server doc
+   agree and the updateToken intent prunes cleanly. */
+function sanitizeAura(a) {
+  if (!a || typeof a !== 'object') return null;
+  var radius = num(a.radius, NaN);
+  if (!isFinite(radius)) return null;
+  return {
+    name: String(a.name || '').slice(0, 80),
+    radius: Math.max(5, Math.min(120, Math.round(radius))),
+    enabled: !!a.enabled
+  };
 }
 
 /* Keep only the fields the map owns, so a bad client cannot smuggle
@@ -135,7 +154,8 @@ function sanitizeTokens(tokens, grid, image) {
       hp: hp,
       ac: (t.ac === null || t.ac === undefined || t.ac === '') ? null : Math.max(0, num(t.ac, 0)),
       conditions: Array.isArray(t.conditions) ? t.conditions.slice(0, 20).map(String) : [],
-      visible: t.visible !== false
+      visible: t.visible !== false,
+      aura: sanitizeAura(t.aura)
     };
   }).filter(function (t) { return t && t.id && t.name; });
 }
@@ -281,7 +301,7 @@ function badOp(msg) {
   return e;
 }
 
-var TOKEN_FIELDS = ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId', 'hp', 'ac', 'conditions'];
+var TOKEN_FIELDS = ['size', 'color', 'initials', 'visible', 'name', 'kind', 'charId', 'foeId', 'hp', 'ac', 'conditions', 'aura'];
 
 function applyOp(doc, op) {
   if (!op || typeof op !== 'object' || !op.op) throw badOp('malformed op');

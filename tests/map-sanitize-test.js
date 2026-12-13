@@ -114,7 +114,20 @@ const DIRTY_MAP = {
     name: 'Dirty Fighter', x: 100, y: 100, size: 4, color: '#2e7d32', initials: 'DF',
     ownerVisitorId: 'v-dirty-test',
     movedBy: { visitorId: 'v-dirty-test', at: '2026-11-28T20:00:00.000Z' },
-    hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true
+    hp: { current: 44, max: 44, temp: 0 }, ac: 16, conditions: [], visible: true,
+    aura: { name: 'Aura of Protection', radius: 10, enabled: true }
+  }, {
+    id: 'tok-dirty-2', kind: 'character', charId: 'char-dirty-2', foeId: null,
+    name: 'Dirty Warlock', x: 2, y: 2, size: 1, color: '#5e35b1', initials: 'DW',
+    ownerVisitorId: null, movedBy: null,
+    hp: { current: 38, max: 38, temp: 0 }, ac: 16, conditions: [], visible: true,
+    aura: { name: 'Too Big', radius: 500, enabled: 'yes', color: '#fff', junk: 1 }
+  }, {
+    id: 'tok-dirty-3', kind: 'character', charId: 'char-dirty-3', foeId: null,
+    name: 'Dirty Ranger', x: 3, y: 3, size: 1, color: '#00695c', initials: 'DR',
+    ownerVisitorId: null, movedBy: null,
+    hp: { current: 40, max: 40, temp: 0 }, ac: 15, conditions: [], visible: true,
+    aura: { name: 'No Radius', radius: 'x', enabled: true }
   }],
   deletedTokens: ['char-deleted-1'],
   ruler: { from: { x: 0, y: 0 }, to: { x: 5, y: 5 } },
@@ -169,6 +182,26 @@ async function main() {
   assert.strictEqual(m.fog && Array.isArray(m.fog.revealed) && m.fog.revealed.length, 1, 'fog.revealed: only the well-formed rect survives');
   assert.strictEqual(m.fog.revealed[0].id, 'f1', 'fog.revealed: the survivor is f1');
   assert.strictEqual(m.fog.revealed[0].shape, 'rect', 'fog.revealed: the survivor is a rect');
+  /* Auras (issue #23): a well-formed aura survives; a radius over
+     the 120 ft cap clamps to 120 and stray fields are dropped; a
+     non-numeric radius means no aura at all; a token with no aura
+     reads back null. */
+  assert.deepStrictEqual(tok.aura, { name: 'Aura of Protection', radius: 10, enabled: true }, 'aura: a well-formed aura survives the read');
+  var tok2 = (m.tokens || [])[1] || {};
+  assert.deepStrictEqual(tok2.aura, { name: 'Too Big', radius: 120, enabled: true }, 'aura: radius clamps to 120, extra fields dropped, truthy enabled becomes true');
+  var tok3 = (m.tokens || [])[2] || {};
+  assert.strictEqual(tok3.aura, null, 'aura: a non-numeric radius means no aura');
+
+  /* updateToken with an aura, through the real applyOp: the aura
+     lands, and a later updateToken can clear it again. */
+  var doc = JSON.parse(JSON.stringify(m));
+  var res = handler.applyOp(doc, { op: 'updateToken', tokenId: 'tok-dirty-2', fields: { aura: { name: 'Darkness', radius: 15, enabled: false } } });
+  assert.strictEqual(res, 'applied', 'updateToken with an aura applies');
+  assert.deepStrictEqual(doc.tokens[1].aura, { name: 'Darkness', radius: 15, enabled: false }, 'updateToken: the aura lands on the token');
+  assert.strictEqual(doc.tokens[1].x, 2, 'updateToken: x is untouched by an aura update');
+  var res2 = handler.applyOp(doc, { op: 'updateToken', tokenId: 'tok-dirty-2', fields: { aura: null } });
+  assert.strictEqual(res2, 'applied', 'updateToken can clear an aura');
+  assert.strictEqual(doc.tokens[1].aura, null, 'updateToken: clearing leaves aura null');
 
   // The sanitiser runs on the read path only — the stored doc itself
   // is untouched until an op writes it. A no-op read must not bump
