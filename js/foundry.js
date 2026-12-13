@@ -425,7 +425,7 @@ function foundryParse(actor){
       var uUses=isys.uses||{};
       var uMax=foundryUsesMax(uUses.max,c);
       if(uMax!==null){
-        var lf=addLimitedFeature(c,it.name,uMax,foundryRecharge(uUses));
+        var lf=addLimitedFeature(c,it.name,uMax,foundryRecharge(uUses),desc);
         lf.used=Math.max(0,Math.min(uMax,+uUses.spent||0));
       }
     }else if(it.type==="equipment"||it.type==="armor"){

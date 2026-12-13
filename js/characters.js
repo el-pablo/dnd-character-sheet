@@ -16,8 +16,12 @@ function newCharacter(name){
     inventory:[], coins:{pp:0,gp:0,ep:0,sp:0,cp:0},
     features:"", proficiencies:"", notes:"", diceLog:[],
     /* Limited-use class features (Rage, Bladesong, ...): each entry is
-       {id, name, max, used, recharge:"short"|"long"|"none"}. Rests
-       restore them automatically (see restoreFeatureUses). */
+       {id, name, max, used, recharge:"short"|"long"|"none",
+       description:""}. The description is the full text shown in the
+       feature-details popup (issue #22); Foundry import fills it from
+       the feat's description, and the popup itself lets the player
+       write one when the section is unlocked. Rests restore uses
+       automatically (see restoreFeatureUses). */
     limitedFeatures:[],
     /* Character story details, shown on the Features tab. */
     story:{appearance:"",traits:"",ideals:"",bonds:"",flaws:""},
@@ -158,6 +162,13 @@ function ensureShape(c){
   if(!out.appliedRaceASI) out.appliedRaceASI={};
   if(!out.autoAC) out.autoAC={armour:"",shield:false};
   if(!Array.isArray(out.limitedFeatures)) out.limitedFeatures=[];
+  /* No backfill of the description field here (issue #22 review):
+     pre-existing entries have no description, and the popup and the
+     save path already handle undefined via String(f.description||"").
+     Backfilling description:"" would make every existing character
+     differ from the raw server doc, so mergePartyChar would treat
+     limitedFeatures as locally changed and another browser's Use
+     would never arrive. */
   if(!out.story||typeof out.story!=="object") out.story={appearance:"",traits:"",ideals:"",bonds:"",flaws:""};
   ["appearance","traits","ideals","bonds","flaws"].forEach(function(k){if(out.story[k]===undefined)out.story[k]="";});
   out.id=(c&&c.id)||out.id;

@@ -987,7 +987,7 @@ function renderSheet(){
     c.limitedFeatures.forEach(function(f,i){
       var left=Math.max(0,(+f.max||0)-(+f.used||0));
       lfHtml+="<tr><td><strong>"+esc(f.name)+"</strong></td><td>"+left+" / "+(+f.max||0)+"</td><td>"+esc(f.recharge==="short"?"Short rest":f.recharge==="long"?"Long rest":"—")+"</td>"+
-      "<td style='white-space:nowrap'><button class='small primary' data-featureuse='"+i+"' data-id='"+esc(f.id||"")+"'"+(left<=0?" disabled":"")+">Use</button> <button class='small' data-featurerestore='"+i+"' data-id='"+esc(f.id||"")+"'"+((+f.used||0)<=0?" disabled":"")+">+1 back</button>"+(lfLocked?"":" <button class='small danger' data-featuredel='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Delete feature'>✕</button>")+"</td></tr>";
+      "<td style='white-space:nowrap'><button class='small' data-featuredetails='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Full description of "+esc(f.name)+"' title='Full description'>Details</button> <button class='small primary' data-featureuse='"+i+"' data-id='"+esc(f.id||"")+"'"+(left<=0?" disabled":"")+">Use</button> <button class='small' data-featurerestore='"+i+"' data-id='"+esc(f.id||"")+"'"+((+f.used||0)<=0?" disabled":"")+">+1 back</button>"+(lfLocked?"":" <button class='small danger' data-featuredel='"+i+"' data-id='"+esc(f.id||"")+"' aria-label='Delete feature'>✕</button>")+"</td></tr>";
     });
     lfHtml+="</tbody></table>";
   } else lfHtml+="<p class='muted small-txt'>No limited-use features tracked yet — add Rage, Bladesong or your own below.</p>";
@@ -1128,6 +1128,67 @@ function logHtml(c){
   return c.diceLog.map(function(l){
     return "<div class='log-item "+l.kind+"'><span class='lt'>"+esc(l.total)+"</span> · "+esc(l.label)+"<br><span class='muted'>"+esc(l.detail)+" · "+esc(l.t)+"</span></div>";
   }).join("");
+}
+
+/* ---- Feature details popup (issue #22, 13 Dec 2026) ---- */
+/* Tap Details on a limited-use feature (Rage, Bladesong, Lay on
+   Hands, ...) to read its full description, like the spell-details
+   popup (4 Dec 2026): same wide modal, same Close, back on the
+   Features tab exactly where you were. Unlike spells there is no
+   SRD API for feature text, so the popup shows the description
+   stored on the feature itself — limitedFeatures entries carry a
+   description field (see js/characters.js), filled by Foundry
+   import from the feat's description. A feature with none stored
+   says so honestly instead of inventing text, and when the
+   limited-features section is unlocked the popup lets the player
+   write the description there and then — the six live characters'
+   entries predate the field, so without the edit path the popup
+   would be an empty state for every one of them. Saving follows
+   the usual feature-edit path (syncClone before, save, re-render,
+   recordCharacterFieldChanges), so it syncs like any other edit:
+   limitedFeatures is already in PARTY_UPDATE_FIELDS. */
+var featureDetailFor=null;
+function featureDetailHtml(c,f,locked){
+  var left=Math.max(0,(+f.max||0)-(+f.used||0));
+  var recharge=f.recharge==="short"?"Short rest":f.recharge==="long"?"Long rest":"No recharge";
+  var h="<h2 class='serif' style='margin-top:0'>"+esc(f.name)+"</h2>";
+  h+="<p class='small-txt muted'>"+left+" / "+(+f.max||0)+" uses left · "+esc(recharge)+"</p>";
+  var desc=String(f.description||"").trim();
+  if(desc){
+    h+=desc.split(/\n+/).map(function(p){return "<p>"+esc(p)+"</p>";}).join("");
+  } else {
+    h+="<p>No description stored for this feature yet.</p>";
+  }
+  if(!locked){
+    h+="<label class='small-txt' for='featureDetailText' style='display:block;margin-top:12px'>Description</label>"+
+    "<textarea id='featureDetailText' rows='5' style='width:100%;box-sizing:border-box' placeholder='Write the full description of this feature…'>"+esc(f.description||"")+"</textarea>";
+  }
+  h+="<div style='display:flex;justify-content:flex-end;gap:8px;margin-top:14px'>"+(!locked?"<button id='featureDetailSave' class='primary'>Save description</button>":"")+"<button id='featureDetailClose'>Close</button></div>";
+  return h;
+}
+function showFeatureDetailModal(c,f){
+  var locked=isLocked(c,"limitedFeatures");
+  $("modalBox").className="modal wide";
+  showModal(featureDetailHtml(c,f,locked));
+  var b=$("featureDetailClose");
+  if(b) b.onclick=function(){closeModal();};
+  var s=$("featureDetailSave");
+  if(s) s.onclick=function(){
+    var ta=$("featureDetailText");
+    var cc=liveChar(c); if(!cc){closeModal();return;}
+    var ff=null;
+    cc.limitedFeatures.forEach(function(x){if(x.id===f.id)ff=x;});
+    if(!ff){closeModal();return;}
+    var before=(typeof syncClone==='function')?syncClone(cc):null;
+    ff.description=ta?String(ta.value||""):"";
+    save(); closeModal(); renderSheet();
+    if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(cc.id,before,cc,false);
+  };
+}
+function openFeatureDetail(c,f){
+  if(!c||!f) return;
+  featureDetailFor=f.id||f.name;
+  showFeatureDetailModal(c,f);
 }
 function renderSheetLogOnly(){var c=activeChar();var el=$("diceLog");if(c&&el)el.innerHTML=logHtml(c);var q=$("qbLastRoll");if(c&&q)q.textContent=lastRollText(c);}
 

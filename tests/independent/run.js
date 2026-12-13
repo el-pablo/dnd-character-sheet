@@ -895,6 +895,41 @@ async function doAction(s, c, ctx) {
       if (!cycleClose) throw new Error('spell-details-cycle: no Close button in the open modal');
       cycleClose.click();
       break;
+    case 'feature-details':
+      // Feature details popup (issue #22): switch to the Features tab
+      // and tap Details on a limited-use feature. Throws on a tree
+      // without the button, so the case fails on pristine main.
+      s.switchTab('features');
+      s.clickData('data-featuredetails', String(a.index));
+      break;
+    case 'feature-details-cycle':
+      // Open a feature's details popup, then close it: the sheet must
+      // come back exactly as it was.
+      s.switchTab('features');
+      s.clickData('data-featuredetails', String(a.index));
+      var featCycleClose = s.doc.getElementById('featureDetailClose');
+      if (!featCycleClose) throw new Error('feature-details-cycle: no Close button in the open modal');
+      featCycleClose.click();
+      break;
+    case 'feature-details-save': {
+      // Feature details popup, unlocked (issue #22): unlock the
+      // limited-features section if it is locked, open the popup,
+      // type a description and save it — the stored description
+      // must update and the modal must close.
+      s.switchTab('features');
+      var featLockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var featLb = featLockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'limitedFeatures'; });
+      if (!featLb) throw new Error('lock button not found: limitedFeatures');
+      if (featLb.textContent.indexOf('Edit') >= 0) featLb.click();
+      s.clickData('data-featuredetails', String(a.index));
+      var featTa = s.doc.getElementById('featureDetailText');
+      if (!featTa) throw new Error('feature-details-save: no description textarea in the open modal');
+      featTa.value = a.value;
+      var featSave = s.doc.getElementById('featureDetailSave');
+      if (!featSave) throw new Error('feature-details-save: no Save button in the open modal');
+      featSave.click();
+      break;
+    }
     case 'spell-prepared-filter': {
       // Prepared-only filter (issue #25): switch to the Spells tab,
       // tick (or untick) the filter checkbox the way a player would,
@@ -2695,6 +2730,63 @@ async function syncFeatureUseRestoreUseRapid(ctx) {
     serverUsed: serverF.limitedFeatures[0].used,
     localUsed: localF.limitedFeatures[0].used,
     serverRev: fc.store.party.serverRev,
+  };
+}
+
+// Feature-details backfill regression (review of PR #33, 13 Dec 2026):
+// the old ensureShape backfill gave pre-existing limitedFeatures
+// entries description:"", so the local character differed from the raw
+// server doc and mergePartyChar treated limitedFeatures as locally
+// changed — another browser's Use never arrived. The server doc here
+// is the live shape (entries predate the description field), seeded
+// raw: a seeder browser writes the fixture, the doc is rewritten
+// without descriptions, then a fresh browser joins — its first adopt
+// keeps the raw doc as the baseline while ensureShape shapes the
+// local copy. A remote Use (old-code writer, still no description)
+// must then arrive locally.
+// Feature-details backfill regression (review of PR #33, 13 Dec 2026),
+// the review's own repro at the merge level: adopted is the raw server
+// doc (entries predate the description field), the server holds
+// another browser's Use (used:1, still no description), and the local
+// copy went through the real ensureShape. On the pre-fix tree
+// ensureShape backfills description:"", so mergeParty treats
+// limitedFeatures as locally changed and keeps used:0 (and diffParty
+// emits a spurious updateCharacter). On the fixed tree ensureShape
+// adds nothing, the remote Use arrives, and no update is emitted.
+//
+// NOTE: this is deliberately a function-level case, not a two-browser
+// one. In a live two-browser run the first adopt shapes the fetched
+// doc's entries in place (ensureShape shares the limitedFeatures
+// array with the server doc), which contaminates the adopted baseline
+// to match local and masks the divergence -- so a two-browser case
+// passes on both trees. The divergence the review found is real at
+// the merge level, and this case pins it there.
+async function syncFeatureUseRemoteArrivesNoDescription(ctx) {
+  var F = convergence.loadSyncDiff(ctx.code);
+  var s = syncSheet(ctx, 'A', 'v-browser-a-00000001');
+  // A complete character from the sheet's own factory, so ensureShape
+  // is a no-op on it except for the description backfill under test:
+  // the adopted/server docs hold the raw entry (no description), the
+  // server has another browser's Use (used:1, still no description).
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  var base = s.T.newCharacter('Test Fighter');
+  base.id = 'c-fighter'; base.level = 3;
+  base.hp = { current: 44, max: 44, temp: 0 };
+  base.limitedFeatures = [{ id: 'lf-rage', name: 'Rage', max: 3, used: 0, recharge: 'long' }];
+  var adopted = { characters: [clone(base)], deletedCharacters: [], ruleset: '5e2014' };
+  var serverChar = clone(base); serverChar.limitedFeatures[0].used = 1;
+  var server = { characters: [serverChar], deletedCharacters: [], ruleset: '5e2014' };
+  // The local copy through the REAL ensureShape from the tree under test.
+  var localChar = s.T.ensureShape(clone(base));
+  // Diff first: mergeParty mutates the local character in place.
+  var diff = F.diffParty(adopted, [localChar], '5e2014');
+  var merged = F.mergeParty(adopted, server, [localChar], {}, []);
+  var spurious = diff.ops.some(function (o) {
+    return o.op === 'updateCharacter' && o.fields && ('limitedFeatures' in o.fields);
+  });
+  ctx.actual = {
+    mergedUsed: merged[0].limitedFeatures[0].used,
+    spuriousUpdate: spurious,
   };
 }
 
@@ -5958,6 +6050,7 @@ var SYNC_SCENARIOS = {
   'sync-orphan-after-adopt': syncOrphanAfterAdopt,
   'sync-feature-use-restore-use': syncFeatureUseRestoreUse,
   'sync-feature-use-restore-use-rapid': syncFeatureUseRestoreUseRapid,
+  'sync-feature-use-remote-arrives-no-description': syncFeatureUseRemoteArrivesNoDescription,
   'sync-rebind-remote-edit': syncRebindRemoteEdit,
   'sync-toast-no-refresh-on-own-writes': syncToastNoRefreshOnOwnWrites,
   'sync-toast-keyorder-own-write': syncToastKeyorderOwnWrite,
