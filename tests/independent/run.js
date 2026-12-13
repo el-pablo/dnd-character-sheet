@@ -895,6 +895,41 @@ async function doAction(s, c, ctx) {
       if (!cycleClose) throw new Error('spell-details-cycle: no Close button in the open modal');
       cycleClose.click();
       break;
+    case 'feature-details':
+      // Feature details popup (issue #22): switch to the Features tab
+      // and tap Details on a limited-use feature. Throws on a tree
+      // without the button, so the case fails on pristine main.
+      s.switchTab('features');
+      s.clickData('data-featuredetails', String(a.index));
+      break;
+    case 'feature-details-cycle':
+      // Open a feature's details popup, then close it: the sheet must
+      // come back exactly as it was.
+      s.switchTab('features');
+      s.clickData('data-featuredetails', String(a.index));
+      var featCycleClose = s.doc.getElementById('featureDetailClose');
+      if (!featCycleClose) throw new Error('feature-details-cycle: no Close button in the open modal');
+      featCycleClose.click();
+      break;
+    case 'feature-details-save': {
+      // Feature details popup, unlocked (issue #22): unlock the
+      // limited-features section if it is locked, open the popup,
+      // type a description and save it — the stored description
+      // must update and the modal must close.
+      s.switchTab('features');
+      var featLockBtns = s.doc.querySelectorAll('[data-locktoggle]');
+      var featLb = featLockBtns.find(function (b) { return b.getAttribute('data-locktoggle') === 'limitedFeatures'; });
+      if (!featLb) throw new Error('lock button not found: limitedFeatures');
+      if (featLb.textContent.indexOf('Edit') >= 0) featLb.click();
+      s.clickData('data-featuredetails', String(a.index));
+      var featTa = s.doc.getElementById('featureDetailText');
+      if (!featTa) throw new Error('feature-details-save: no description textarea in the open modal');
+      featTa.value = a.value;
+      var featSave = s.doc.getElementById('featureDetailSave');
+      if (!featSave) throw new Error('feature-details-save: no Save button in the open modal');
+      featSave.click();
+      break;
+    }
     case 'spell-prepared-filter': {
       // Prepared-only filter (issue #25): switch to the Spells tab,
       // tick (or untick) the filter checkbox the way a player would,

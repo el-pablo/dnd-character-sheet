@@ -205,6 +205,8 @@ function bindSheet(c){
   on("[data-cast]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-cast"));if(!sp)return;var idx=c.spells.indexOf(sp);var lvl=+sp.level;var sel=document.querySelector("[data-castlevel][data-id='"+sp.id+"']");if(sel){var v=+sel.value;if(v>=+sp.level&&v<=9)lvl=v;}castSpell(c,idx,lvl);});
   /* Spell details popup (4 Dec 2026). */
   on("[data-spelldetails]",function(n){c=liveChar(c);var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-spelldetails"));if(!sp)return;openSpellDetail(c,sp);});
+  /* Feature details popup (issue #22, 13 Dec 2026). */
+  on("[data-featuredetails]",function(n){c=liveChar(c);var f=rowById(c.limitedFeatures,n.getAttribute("data-id"),+n.getAttribute("data-featuredetails"));if(!f)return;openFeatureDetail(c,f);});
   on("[data-delspell]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var sp=rowById(c.spells,n.getAttribute("data-id"),+n.getAttribute("data-delspell"));if(!sp)return;c.spells.splice(c.spells.indexOf(sp),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   on("[data-delitem]",function(n){c=liveChar(c);var before=(typeof syncClone==='function')?syncClone(c):null;var it=rowById(c.inventory,n.getAttribute("data-id"),+n.getAttribute("data-delitem"));if(!it)return;c.inventory.splice(c.inventory.indexOf(it),1);save();renderSheet();if(before&&typeof recordCharacterFieldChanges==='function')recordCharacterFieldChanges(c.id,before,c,false);});
   var initEl=root.querySelector("[data-roll-init]"); if(initEl)initEl.addEventListener("click",function(){rollInitiative(liveChar(c));});
@@ -392,11 +394,13 @@ var FEATURE_PRESETS=[
  {name:"Lay on Hands",recharge:"long",maxFor:function(c){return Math.max(0,(+c.level||1)*5);}}
 ];
 function presetMaxFor(preset,c){return preset.maxFor?+preset.maxFor(c)||0:0;}
-function addLimitedFeature(c,name,max,recharge){
+function addLimitedFeature(c,name,max,recharge,description){
   if(!c.limitedFeatures)c.limitedFeatures=[];
   var ex=null;c.limitedFeatures.forEach(function(f){if(f.name===name)ex=f;});
-  if(ex){ex.max=Math.max(0,+max||0);ex.recharge=recharge||"long";return ex;}
-  var f={id:uid(),name:name,max:Math.max(0,+max||0),used:0,recharge:recharge||"long"};
+  /* A re-import fills an empty description from the feat, but never
+     overwrites one the player wrote (issue #22). */
+  if(ex){ex.max=Math.max(0,+max||0);ex.recharge=recharge||"long";if(!ex.description&&description)ex.description=description;return ex;}
+  var f={id:uid(),name:name,max:Math.max(0,+max||0),used:0,recharge:recharge||"long",description:description||""};
   c.limitedFeatures.push(f); return f;
 }
 /* A short rest restores short-rest features; a long rest restores both

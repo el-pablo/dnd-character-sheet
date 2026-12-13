@@ -1,7 +1,7 @@
 "use strict";
 /* ============ Modal ============ */
 function showModal(html){$("modalBox").innerHTML=html;$("modalBg").className="modal-bg open";}
-function closeModal(){$("modalBg").className="modal-bg";$("modalBox").className="modal";if(typeof spellDetailFor!=="undefined")spellDetailFor=null;}
+function closeModal(){$("modalBg").className="modal-bg";$("modalBox").className="modal";if(typeof spellDetailFor!=="undefined")spellDetailFor=null;if(typeof featureDetailFor!=="undefined")featureDetailFor=null;}
 $("modalBg").addEventListener("click",function(e){if(e.target===$("modalBg"))closeModal();});
 /* Escape closes an open modal (spell details, confirmations) — the
    same key already closes the More menu (see bindSheet). */
