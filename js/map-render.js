@@ -446,7 +446,7 @@ function renderMap() {
       "</div></div>" +
       "<p class='small-txt muted' style='margin:8px 0 0'>Drag your token to move it (it snaps to a square when you let go). Drag empty map to pan. " +
       (mapRulerOn ? "Ruler is on: tap two points to measure. The ruler is local only — only you see it. " : "") +
-      (mapMoveRingOn ? "Move distance is on: each token shows how far its character can move. Local only — only you see the rings." : "") + "</p>";
+      (mapMoveRingOn ? "Move distance is on: each of your tokens shows how far its character can move. Local only — only you see the rings." : "") + "</p>";
   }
   el.innerHTML = h;
   mapApplyWorldTransform();

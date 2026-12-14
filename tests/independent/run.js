@@ -1800,6 +1800,11 @@ async function doAction(s, c, ctx) {
       var intentsAfter = s.runInCtx('mapIntents.length');
       var styles = [];
       for (var i = 0; i < rings.length; i++) styles.push(rings[i].getAttribute('style'));
+      /* Review fix (PR #37, 14 Dec 2026): the footer hint must say
+         "your tokens", not "each token" — only your own tokens show
+         rings, so the old wording read too broadly. Capture the hint
+         while the toggle is on; it is gone again once toggled off. */
+      var hintOn = mapText(s);
       s.clickById('mapMoveToggle');
       await sleep(300);
       var ringsBackOff = s.doc.querySelectorAll('.map-move-ring');
@@ -1810,6 +1815,8 @@ async function doAction(s, c, ctx) {
         intentsBefore: intentsBefore,
         intentsAfter: intentsAfter,
         ringCountBackOff: ringsBackOff.length,
+        hintSaysYourTokens: hintOn.indexOf('your tokens') !== -1,
+        hintSaysEachToken: hintOn.indexOf('each token shows') !== -1,
       });
       break;
     }
