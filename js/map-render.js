@@ -37,9 +37,10 @@ var mapRulerFrom = null;
 var mapRulerTo = null;
 /* Move-distance rings (issue #26): like the ruler, a per-browser
    view toggle — local only, never written to map.json, no other
-   browser ever sees them. When on, each character token shows a
-   ring for how far its character can move, from the linked
-   character's speed. */
+   browser ever sees them. When on, each of your character tokens
+   shows a ring for how far its character can move, from the linked
+   character's speed — only your own tokens, never another player's
+   (DM feedback, 14 Dec 2026). */
 var mapMoveRingOn = false;
 var mapCalibrating = false;
 var mapCalDrag = null;
@@ -724,9 +725,13 @@ function mapTokenHtml(t, isDm, vid) {
      rendered from the party doc at render time, and nothing is
      recorded or synced. Dashed blue, so it never reads as an aura
      (solid, token colour). Unlinked tokens and foes have no
-     character speed, so they get no ring. */
+     character speed, so they get no ring. Only your own tokens get
+     a ring (DM feedback, 14 Dec 2026): a ring on every token is
+     clutter and shows other players' move distances — the ring is
+     a planning aid for your own character, so it follows `mine`,
+     the same ownership the drag and claim rules use. */
   var moveHtml = "";
-  if (mapMoveRingOn) {
+  if (mapMoveRingOn && mine) {
     var ch = null;
     (state.characters || []).forEach(function (c) { if (c.id === t.charId) ch = c; });
     var sp = ch ? +ch.speed : 0;

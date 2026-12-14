@@ -1780,15 +1780,17 @@ async function doAction(s, c, ctx) {
     }
     case 'map-move-distance': {
       // Move distance (issue #26): a toolbar toggle shows a ring
-      // around each character token for how far its character can
-      // move — the radius comes from the linked character's speed
-      // (30 ft at 5 ft/square and 40 px/square is a 480 px ring),
-      // reusing the aura ring's shape in dashed blue so it never
-      // reads as an aura. Local only, like the ruler: the toggle
-      // records no intent and writes nothing to the shared map.
-      // Throws on a tree without the toggle, so the case fails on
-      // pristine main.
-      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg' });
+      // around your own character token for how far your character
+      // can move — the radius comes from the linked character's
+      // speed (30 ft at 5 ft/square and 40 px/square is a 480 px
+      // ring), reusing the aura ring's shape in dashed blue so it
+      // never reads as an aura. Only your own tokens get a ring
+      // (DM feedback, 14 Dec 2026), so the action claims the
+      // Fighter first; the other token gets none. Local only, like
+      // the ruler: the toggle records no intent and writes nothing
+      // to the shared map. Throws on a tree without the toggle, so
+      // the case fails on pristine main.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
       await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
       var ringsOff = s.doc.querySelectorAll('.map-move-ring');
       var intentsBefore = s.runInCtx('mapIntents.length');
@@ -1805,6 +1807,56 @@ async function doAction(s, c, ctx) {
         ringCountOff: ringsOff.length,
         ringCount: rings.length,
         ringStyles: styles.join('|'),
+        intentsBefore: intentsBefore,
+        intentsAfter: intentsAfter,
+        ringCountBackOff: ringsBackOff.length,
+      });
+      break;
+    }
+    case 'map-move-distance-own-only': {
+      // DM feedback (issue #26, 14 Dec 2026): the move-distance
+      // ring must show only for the characters that belong to the
+      // viewing player, not for other players' characters. This
+      // browser claims the Fighter; the Warlock belongs to another
+      // browser. That ownership is recorded as a claimToken intent
+      // for the other visitor — the state the server adopts after
+      // that browser claims it — because the divergence guard folds
+      // recorded intents, so the ownership must arrive through one,
+      // not a bare assignment (a bare assignment fails the guard:
+      // the fold holds owner null while local holds the other
+      // visitor). Toggle on: exactly one ring, on the Fighter.
+      // Toggle off: none. Local only: the toggle itself records no
+      // intent. On pristine main the toggle exists but the ring
+      // shows on both tokens, so ringCount 2 fails the case.
+      await openMapFor(s, { dm: true, imageUrl: 'https://example.com/maps/tavern.jpg', claimIndex: 0 });
+      var fighterId = s.T.state.characters[0].id;
+      var warlockId = s.T.state.characters[1].id;
+      var warlockTokId = s.runInCtx("(map.tokens || []).filter(function (t) { return t.charId === '" + warlockId + "'; })[0].id;");
+      s.runInCtx("if (typeof recordMapIntent === 'function') recordMapIntent({ op: 'claimToken', tokenId: '" + warlockTokId + "', ownerVisitorId: 'v-other-browser-12345678' });");
+      s.runInCtx("map.tokens.forEach(function (t) { if (t.charId === '" + warlockId + "') t.ownerVisitorId = 'v-other-browser-12345678'; }); renderMap();");
+      await waitFor(function () { return s.runInCtx('mapIntents.length') === 0 ? true : null; }, 8000, 'map queue did not drain after opening the map');
+      var ringsOff = s.doc.querySelectorAll('.map-move-ring');
+      var intentsBefore = s.runInCtx('mapIntents.length');
+      s.clickById('mapMoveToggle');
+      await sleep(300);
+      var rings = s.doc.querySelectorAll('.map-move-ring');
+      var intentsAfter = s.runInCtx('mapIntents.length');
+      var ringCharIds = [];
+      for (var i = 0; i < rings.length; i++) {
+        /* The fake DOM has no parentElement — the Node's parent is
+           `.parent`; the ring is a child of its token element. */
+        var tokId = rings[i].parent.getAttribute('data-maptoken');
+        var ch = s.runInCtx("var _t = (map.tokens || []).filter(function (t) { return t.id === '" + tokId + "'; })[0]; _t ? _t.charId : null;");
+        ringCharIds.push(ch);
+      }
+      s.clickById('mapMoveToggle');
+      await sleep(300);
+      var ringsBackOff = s.doc.querySelectorAll('.map-move-ring');
+      setMapCase(s, {
+        ringCountOff: ringsOff.length,
+        ringCount: rings.length,
+        ringOnMine: ringCharIds.length === 1 && ringCharIds[0] === fighterId,
+        ringOnOther: ringCharIds.indexOf(warlockId) !== -1,
         intentsBefore: intentsBefore,
         intentsAfter: intentsAfter,
         ringCountBackOff: ringsBackOff.length,
