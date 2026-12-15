@@ -4,9 +4,9 @@
 Usage:
   python3 deploy-react-preview.py --project legion-ledger-react
 
-Deploys the built React client (dist/) plus the unchanged backend
-(api/ + lib/ + package.json) to a new preview deployment. NEVER
-targets legion-ledger or legion-ledger-staging.
+Deploys the React client source (Vercel runs `npm run build`) plus the
+unchanged backend (api/ + lib/ + package.json) to a new preview
+deployment. NEVER targets legion-ledger or legion-ledger-staging.
 
 Mechanism: same as deploy.py (Vercel Direct API via the
 custom.vercel-direct credential surrogate): upload each file to
@@ -34,9 +34,13 @@ BASE = "https://api.vercel.com"
 TEAM = "team_th4nSJWOOfvgHXXfIMwGKeiR"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# Only these trees go to the preview: the built client + the backend.
-INCLUDE_DIRS = {"dist", "api", "lib"}
-INCLUDE_FILES = {"package.json", "vercel.json"}
+# Only these trees go to the preview: the client source (Vercel runs
+# `npm run build` itself, so src/ + index.html + vite.config.js must
+# be uploaded — an earlier attempt uploaded dist/ only and the Vercel
+# build failed with "Cannot resolve entry module index.html") plus
+# the unchanged backend (api/ + lib/ + package.json).
+INCLUDE_DIRS = {"dist", "api", "lib", "src"}
+INCLUDE_FILES = {"package.json", "vercel.json", "index.html", "vite.config.js"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
