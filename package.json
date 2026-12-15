@@ -1,1 +1,33 @@
-{"dependencies":{"@neondatabase/serverless":"^1.2.2","@vercel/blob":"^2.8.0"},"description":"Shared D&D 5e party character sheet with cloud persistence on Vercel Blob","devDependencies":{"pg-mem":"^3.0.14","playwright":"^1.65.1"},"engines":{"node":"26.x"},"name":"dnd-character-sheet","private":true,"version":"1.0.0"}
+{
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "@vercel/blob": "^2.8.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "description": "Shared D&D 5e party character sheet with cloud persistence on Vercel Blob",
+  "devDependencies": {
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.3.0",
+    "pg-mem": "^3.0.14",
+    "playwright": "^1.65.1",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": "26.x"
+  },
+  "name": "dnd-character-sheet",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  }
+}

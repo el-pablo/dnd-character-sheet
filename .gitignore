@@ -13,3 +13,5 @@ __pycache__/
 # removed with git rm --cached in bd1d46e.
 tests/independent/REPORT.md
 tests/independent/results.json
+
+dist/

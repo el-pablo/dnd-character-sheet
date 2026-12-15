@@ -551,19 +551,16 @@ async function main() {
   assert.strictEqual(lgLabels, 'Arcana check,Perception check', 'the survivors are the unseen entries');
 
   // Review 6131907752 minor (c) — the updateCharacter whitelist
-  // exists in api/party.js and js/sync-diff.js: the two production
-  // copies must agree, so a field added in one place and missed in
-  // the other cannot silently never sync.
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const syncDiffSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'sync-diff.js'), 'utf8');
-  const syncDiffCtx = {};
-  vm.createContext(syncDiffCtx);
-  vm.runInContext(syncDiffSrc, syncDiffCtx);
+  // exists in api/party.js and the client's sync-diff copy: the two
+  // production copies must agree, so a field added in one place and
+  // missed in the other cannot silently never sync. On the
+  // react-rebuild branch the client copy lives at
+  // src/lib/sync/sync-diff.js (the old js/sync-diff.js is gone).
+  const syncDiff = await import('../src/lib/sync/sync-diff.js');
   /* Compare as JSON: the vm context's array carries a different
      realm's prototype, so deepStrictEqual would fail on prototype
      alone even when the lists are identical. */
-  assert.strictEqual(JSON.stringify(handler.PARTY_UPDATE_FIELDS), JSON.stringify(syncDiffCtx.PARTY_UPDATE_FIELDS), 'api and client whitelists must agree');
+  assert.strictEqual(JSON.stringify(handler.PARTY_UPDATE_FIELDS), JSON.stringify(syncDiff.PARTY_UPDATE_FIELDS), 'api and client whitelists must agree');
 
   console.log('party-api-test: all assertions passed');
 }

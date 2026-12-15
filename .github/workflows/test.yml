@@ -1,19 +1,11 @@
 # Runs the test suite on every pull request and every push to main.
 #
-# What runs, and why it is safe on a throwaway runner with no secrets:
-# - The independent suite (tests/independent/run.js) drives the sheet's
-#   own code in a VM against an in-memory fake cloud. It runs with
-#   --local, which reads the checked-out tree and skips the fetch
-#   entirely — and the runner asserts the code really came from the
-#   local tree, exiting 2 otherwise. That is the whole point of this
-#   job: test this code. (An explicit live target that cannot be
-#   fetched fails hard instead of falling back to local.)
+# React client (src/): Vitest + React Testing Library
+# (src/tests/*.test.js). The old independent suite
+# (tests/independent/run.js) drove the vanilla js/ client in a VM
+# and is removed on this branch with the vanilla client.
 # - Four API unit tests run the real api/*.js handlers against an
 #   in-memory fake Blob store. No network, no credentials.
-# - The suite's REPORT.md / results.json are published as the
-#   `test-report` artifact below instead of being committed: every run
-#   rewrites them with fresh random fixture ids, so committing them
-#   would be ~300 lines of churn per run. They are gitignored.
 #
 # Deliberately NOT run here:
 # - tests/cloud-harness-test.js hardcodes the production URL and its
@@ -58,8 +50,10 @@ jobs:
           # major here, so CI tests what production runs.
           node-version: 26
       - run: npm ci
-      - name: Independent suite (local tree)
-        run: node tests/independent/run.js --local
+      - name: React client tests (Vitest)
+        run: npm test
+      - name: Build check
+        run: npm run build
       - name: API unit tests
         run: |
           node tests/party-api-test.js
@@ -70,11 +64,3 @@ jobs:
           node tests/send-error-adapter-test.js
           node tests/store-conformance-test.js
           node tests/migrate-reverse-test.js --target staging --reverse --stores=party
-      - name: Upload test report
-        uses: actions/upload-artifact@v5
-        if: always()
-        with:
-          name: test-report
-          path: |
-            tests/independent/REPORT.md
-            tests/independent/results.json
