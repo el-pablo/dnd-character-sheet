@@ -3486,10 +3486,19 @@ async function syncStatusReadout(ctx) {
 // hint to the sheet's subscribers; __fakeAblySetConnected(false)
 // drops the socket and (true) restores it.
 var FAKE_ABLY_SRC = `(function () {
-  function FakeChannel(name) { this.name = name; this.subs = {}; }
+  /* Channel state (PR 3 review 6353791327): the real Ably client
+     tracks per-channel state — a channel is 'initialized' until
+     subscribe() implicitly attaches it, and a connection 'closed'
+     moves every channel to 'detached', where it receives nothing
+     until an explicit attach(). The fake models that state so a
+     pageshow restore that reconnects without re-attaching is
+     caught here, not only in a live browser. */
+  function FakeChannel(name) { this.name = name; this.subs = {}; this.state = 'initialized'; }
   FakeChannel.prototype.subscribe = function (event, fn) {
     (this.subs[event] = this.subs[event] || []).push(fn);
+    this.state = 'attached';
   };
+  FakeChannel.prototype.attach = function () { this.state = 'attached'; };
   FakeChannel.prototype.publish = function (type, data) {};
   function FakeRealtime(opts) {
     var self = this;
@@ -3498,7 +3507,16 @@ var FAKE_ABLY_SRC = `(function () {
     this.connection = {
       _handlers: {},
       on: function (ev, fn) { (this._handlers[ev] = this._handlers[ev] || []).push(fn); },
-      _emit: function (ev) { (this._handlers[ev] || []).slice().forEach(function (fn) { try { fn(); } catch (e) {} }); }
+      _emit: function (ev) {
+        /* Ably v1 closes move every channel to 'detached' (PR 3
+           review 6353791327): client.connect() does NOT re-attach
+           them. 'disconnected' is transient and leaves channels
+           attached (the client re-attaches on reconnect). */
+        if (ev === 'closed') {
+          Object.keys(self._channels).forEach(function (name) { self._channels[name].state = 'detached'; });
+        }
+        (this._handlers[ev] || []).slice().forEach(function (fn) { try { fn(); } catch (e) {} });
+      }
     };
     this.channels = { get: function (name) { if (!self._channels[name]) self._channels[name] = new FakeChannel(name); return self._channels[name]; } };
     /* Reconnect (PR 3 review 6351589109 fix 2): the sheet calls
@@ -3527,6 +3545,9 @@ var FAKE_ABLY_SRC = `(function () {
     if (!c) return;
     var ch = c._channels[channel];
     if (!ch) return;
+    /* A detached channel receives nothing (PR 3 review 6353791327):
+       after an Ably v1 close, hints are lost until attach(). */
+    if (ch.state !== 'attached') return;
     (ch.subs[event] || []).slice().forEach(function (fn) { try { fn({ data: data }); } catch (e) {} });
   };
   window.__fakeAblySetConnected = function (live) {
@@ -3800,6 +3821,48 @@ async function syncSocketClosedNotLive(ctx) {
     closedStatus: closedStatus,
     afterPageshowInterval: afterPageshowInterval,
     suspendedInterval: suspendedInterval
+  };
+}
+
+/* A pageshow restore must re-attach the channels (PR 3 review
+   6353791327): Ably v1 closes move every channel to 'detached',
+   and client.connect() does NOT re-attach them, so without the
+   fix the socket is connected, the sheet says "Live" and polls
+   every 60 s, but no hint arrives until reload. The fake client
+   models channel state, so this fails on the pre-fix code (all
+   four channels stay detached and the party hint never lands)
+   and passes once the pageshow handler attaches each channel. */
+async function syncPageshowReattachChannels(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  b.runInCtx('window.__fakeAblyEmitConnection("closed")');
+  await sleep(200);
+  b.runInCtx('window.__firePageshow(true)');
+  await waitFor(function () { return b.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null; }, 5000, 'transport to go live again after pageshow');
+  await sleep(100);
+  var states = {};
+  ['party', 'combat', 'map', 'rolls'].forEach(function (store) {
+    states[store] = b.runInCtx('window.__fakeAbly._channels["store:' + store + '"].state');
+  });
+  /* A damages the Fighter; the hint to B must now arrive. */
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  emitHint(b, hintFor(ctx, 'party'));
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage from the hint after pageshow restore');
+  await sleep(100);
+  ctx.actual = {
+    partyAttached: states.party === 'attached',
+    combatAttached: states.combat === 'attached',
+    mapAttached: states.map === 'attached',
+    rollsAttached: states.rolls === 'attached',
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
   };
 }
 
@@ -6630,6 +6693,7 @@ var SYNC_SCENARIOS = {
   'sync-hint-stale-map-no-regress': syncHintStaleMapNoRegress,
   'sync-hint-stale-rolls-no-regress': syncHintStaleRollsNoRegress,
   'sync-socket-closed-not-live': syncSocketClosedNotLive,
+  'sync-pageshow-reattach-channels': syncPageshowReattachChannels,
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
   'sync-last-roll-adopt': syncLastRollAdopt,

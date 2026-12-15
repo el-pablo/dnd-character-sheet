@@ -49,12 +49,18 @@ function AblyTransport() {
      instead of two (the client asks for a token immediately on
      creation). Later refreshes fetch fresh. */
   var firstTokenRequest = null;
-  /* Back/forward-cache restore (PR 3 review 6351589109 fix 2): Ably
-     v1 closes its connection on beforeunload, so a page restored
-     from the bfcache has a closed client. The pageshow listener is
-     registered once, when the client is created, and reconnects on a
-     persisted restore; the 'connected' handler above then marks the
-     transport live again and does the one immediate versions check. */
+  /* Back/forward-cache restore (PR 3 review 6351589109 fix 2, and
+     6353791327): Ably v1 closes its connection on beforeunload, so
+     a page restored from the bfcache has a closed client. The
+     pageshow listener is registered once, when the client is
+     created, and reconnects on a persisted restore; the 'connected'
+     handler above then marks the transport live again and does the
+     one immediate versions check. Reconnecting alone is not
+     enough: when Ably v1 closes a connection it moves every
+     channel to 'detached', and client.connect() does NOT re-attach
+     them, so the handler also attaches each store channel. attach()
+     is safe to call while the connection is still coming up — the
+     channel attaches once it is established. */
   var pageshowWired = false;
   function wirePageshow() {
     if (pageshowWired) return;
@@ -64,6 +70,13 @@ function AblyTransport() {
         window.addEventListener('pageshow', function (e) {
           if (e && e.persisted && client) {
             try { client.connect(); } catch (err) {}
+            REALTIME_STORES.forEach(function (store) {
+              try {
+                var ch = client.channels.get(REALTIME_CHANNEL_PREFIX + store);
+                var p = ch.attach();
+                if (p && typeof p.catch === 'function') p.catch(function () {});
+              } catch (err) {}
+            });
           }
         });
       }
