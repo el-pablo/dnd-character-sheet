@@ -546,6 +546,11 @@ function createSheet(code, opts) {
   // unchanged. opts.initialHash seeds the hash a case opens with,
   // so a cold load at #/map can be tested for real.
   var hashListeners = [];
+  /* pageshow listeners (PR 3 review 6351589109 fix 2): the Ably
+     transport reconnects on a persisted pageshow (back/forward-cache
+     restore). Recorded like hashchange; a scenario fires them with
+     window.__firePageshow(persisted). */
+  var pageshowListeners = [];
   var currentHash = (opts && typeof opts.initialHash === 'string') ? opts.initialHash : '';
   var locationStub = { href: 'http://localhost/' };
   Object.defineProperty(locationStub, 'hash', {
@@ -605,10 +610,17 @@ function createSheet(code, opts) {
     parseFloat: parseFloat, encodeURIComponent: encodeURIComponent,
     document: doc,
     location: locationStub,
-    // window.addEventListener: only hashchange is recorded (routing,
-    // PR #17) — bindMapWindow's pointer listeners register here too
-    // and simply never fire in the harness, as before.
-    addEventListener: function (t, fn) { if (t === 'hashchange' && typeof fn === 'function') hashListeners.push(fn); },
+    // window.addEventListener: only hashchange and pageshow are
+    // recorded (routing, PR #17; bfcache restore, PR 3 review
+    // 6351589109) — bindMapWindow's pointer listeners register here
+    // too and simply never fire in the harness, as before.
+    addEventListener: function (t, fn) {
+      if (t === 'hashchange' && typeof fn === 'function') hashListeners.push(fn);
+      if (t === 'pageshow' && typeof fn === 'function') pageshowListeners.push(fn);
+    },
+    __firePageshow: function (persisted) {
+      pageshowListeners.slice().forEach(function (fn) { try { fn({ type: 'pageshow', persisted: !!persisted }); } catch (e) {} });
+    },
     localStorage: {
       getItem: function (k) { return store.has(k) ? store.get(k) : null; },
       setItem: function (k, v) { store.set(k, String(v)); },
@@ -875,6 +887,10 @@ function createFakeCloud() {
      - delayNextGet(name, ms): the document is READ when the delay
        expires, not when the GET started, so a write that lands while
        the GET is in flight is visible in the response (R4 init-race).
+     - delayNextGetResponse(name, ms): the document is READ at once
+       but the response only resolves after ms — a slow first GET
+       whose answer lands after a second, newer GET already adopted
+       (PR 3 review 6351589109: the stale-adopt regression).
      - delayNextPostResponse(name, ms): the POST is validated and
        applied IMMEDIATELY, but the 200 response only resolves
        after ms — the write landed and the client has not heard
@@ -923,6 +939,7 @@ function createFakeCloud() {
   var postDelays = {};
   var postResponseDelays = {};
   var getDelays = {};
+  var getResponseDelays = {};
   var stallBodies = {};
   var failPosts = {};
   var failGets = {};
@@ -933,6 +950,7 @@ function createFakeCloud() {
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextPostResponse(name, ms) { postResponseDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
+  function delayNextGetResponse(name, ms) { getResponseDelays[name] = ms; }
   function stallNextGetBody(name) { stallBodies[name] = true; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function failNextGets(name, count, status, error) {
@@ -1043,6 +1061,19 @@ function createFakeCloud() {
           delete getDelays[name];
           return new Promise(function (resolve) {
             setTimeout(function () { resolve(jsonResp(200, getDoc(name))); }, gd);
+          });
+        }
+        /* delayNextGetResponse: the document is READ now but the
+           response only resolves after ms — a slow first GET whose
+           answer lands after a second, newer GET already adopted
+           (PR 3 review 6351589109: the stale-adopt regression). The
+           adopt must refuse the older serverRev, not the read. */
+        var gdr = getResponseDelays[name];
+        if (gdr) {
+          delete getResponseDelays[name];
+          var resp = jsonResp(200, getDoc(name));
+          return new Promise(function (resolve) {
+            setTimeout(function () { resolve(resp); }, gdr);
           });
         }
         if (stallBodies[name]) {
@@ -1220,7 +1251,7 @@ function createFakeCloud() {
      local state, with the server's semantics (temp absorption,
      death-save clear on heal, uid dedupe) — the same function the
      fake cloud's POST path applies. */
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, setRealtimeLive: setRealtimeLive, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, setRealtimeLive: setRealtimeLive, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, delayNextGetResponse: delayNextGetResponse, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, loadSheetCss: loadSheetCss, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

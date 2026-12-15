@@ -88,6 +88,14 @@ function rollsDoc() {
 }
 function rollsIsHidden() { return !!(rollsAdopted && rollsAdopted.hidden); }
 function adoptRollsDoc(j) {
+  /* Monotonic adopt (PR 3 review 6351589109 fix 1): a doc older than
+     the one already adopted must not move the shared log backwards.
+     Two hints in quick succession start two overlapping GETs, and the
+     first answer can arrive last — adopting it would drop the newest
+     roll from the log, and with polling now at 60 s the wrong state
+     can sit there for up to a minute. Equal revs are not stale, and
+     the first adopt has no adopted rev to regress from. */
+  if (rollsAdopted && j.serverRev !== undefined && +j.serverRev < rollsServerRev) return;
   rollsAdopted = {
     hidden: !!j.hidden,
     entries: Array.isArray(j.entries) ? j.entries : []

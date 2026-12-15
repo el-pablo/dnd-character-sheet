@@ -49,6 +49,26 @@ function AblyTransport() {
      instead of two (the client asks for a token immediately on
      creation). Later refreshes fetch fresh. */
   var firstTokenRequest = null;
+  /* Back/forward-cache restore (PR 3 review 6351589109 fix 2): Ably
+     v1 closes its connection on beforeunload, so a page restored
+     from the bfcache has a closed client. The pageshow listener is
+     registered once, when the client is created, and reconnects on a
+     persisted restore; the 'connected' handler above then marks the
+     transport live again and does the one immediate versions check. */
+  var pageshowWired = false;
+  function wirePageshow() {
+    if (pageshowWired) return;
+    pageshowWired = true;
+    try {
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pageshow', function (e) {
+          if (e && e.persisted && client) {
+            try { client.connect(); } catch (err) {}
+          }
+        });
+      }
+    } catch (e) {}
+  }
   function emit(type, data) {
     var list = handlers[type] || [];
     for (var i = 0; i < list.length; i++) {
@@ -115,6 +135,14 @@ function AblyTransport() {
             setConnected(false);
             if (!connectSettled) { connectSettled = true; resolve(false); }
           });
+          /* 'closed' and 'suspended' are not 'disconnected': Ably v1
+             closes its connection on beforeunload and emits
+             closing/closed instead, so without these a page restored
+             from the back/forward cache would keep saying "Live" and
+             polling every 60 s with no hints arriving. */
+          client.connection.on("closed", function () { setConnected(false); });
+          client.connection.on("suspended", function () { setConnected(false); });
+          wirePageshow();
         });
       }, function () { return false; });
       return connectPromise;

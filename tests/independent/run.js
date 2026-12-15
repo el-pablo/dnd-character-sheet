@@ -3501,6 +3501,12 @@ var FAKE_ABLY_SRC = `(function () {
       _emit: function (ev) { (this._handlers[ev] || []).slice().forEach(function (fn) { try { fn(); } catch (e) {} }); }
     };
     this.channels = { get: function (name) { if (!self._channels[name]) self._channels[name] = new FakeChannel(name); return self._channels[name]; } };
+    /* Reconnect (PR 3 review 6351589109 fix 2): the sheet calls
+       client.connect() on a persisted pageshow, and the client
+       re-emits 'connected' asynchronously, like the real one. */
+    this.connect = function () {
+      setTimeout(function () { self.connection._emit('connected'); }, 0);
+    };
     window.__fakeAbly = this;
     setTimeout(function () {
       if (self.opts && typeof self.opts.authCallback === 'function') {
@@ -3527,6 +3533,14 @@ var FAKE_ABLY_SRC = `(function () {
     var c = window.__fakeAbly;
     if (!c) return;
     c.connection._emit(live ? 'connected' : 'disconnected');
+  };
+  /* Emit a connection-state event (PR 3 review 6351589109 fix 2):
+     __fakeAblyEmitConnection('closed') / ('suspended') drops the
+     transport to the poll fallback, like a bfcache restore does. */
+  window.__fakeAblyEmitConnection = function (event) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    c.connection._emit(event);
   };
 })();`;
 
@@ -3673,6 +3687,119 @@ async function syncPollInterval60sLive(ctx) {
     downStatus: downStatus,
     reconnectVersionsDelta: fc.calls.versions - baseVersions,
     reconnectInterval: a.runInCtx('window.DND_SYNC.pollInterval()')
+  };
+}
+
+/* Stale-adopt dance (PR 3 review 6351589109 fix 1), one store:
+   seed rev 1 and adopt it, then a rev-2 hint whose GET response is
+   delayed 400 ms, then a rev-3 hint that adopts at once, then the
+   delayed rev-2 answer lands and must be refused — the adopted
+   state stays at rev 3. seed(rev, writeId) writes the store doc;
+   read(sheet) returns {count, rev} for the adopted state. */
+async function staleHintDance(ctx, store, seed, read) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  seed(1, 'w-stale-1');
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitFor(function () { var s = read(b); return s.count === 1 && s.rev === 1 ? true : null; }, 8000, store + ' to adopt the seeded rev 1');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  seed(2, 'w-stale-2');
+  fc.delayNextGetResponse(store, 400);
+  emitHint(b, hintFor(ctx, store));
+  seed(3, 'w-stale-3');
+  emitHint(b, hintFor(ctx, store));
+  await waitFor(function () { var s = read(b); return s.count === 3 && s.rev === 3 ? true : null; }, 5000, store + ' to adopt rev 3');
+  await sleep(600);
+  return read(b);
+}
+
+function combatDocWithFoes(rev, writeId, count) {
+  var entries = [];
+  for (var i = 0; i < count; i++) {
+    entries.push({ id: 'c-foe-' + (i + 1), charId: null, name: 'Foe ' + (i + 1), initiative: 50 - i, roll: 50 - i, dexMod: 0, initBonus: 0, manual: true, hp: { current: 10, max: 10 }, ac: null });
+  }
+  return { serverRev: rev, writeId: writeId, rev: rev, updatedAt: '2026-12-02T00:00:00.000Z', active: true, started: true, round: 1, current: 0, entries: entries, fightMode: true, deletedEntries: [], blobConfigured: true };
+}
+
+function mapDocWithTokens(rev, writeId, count) {
+  var tokens = [];
+  for (var i = 0; i < count; i++) {
+    tokens.push({ id: 'tok-stale-' + (i + 1), kind: 'foe', charId: null, foeId: 'foe-' + (i + 1), name: 'Foe ' + (i + 1), x: 2 + i, y: 2, size: 1, color: '#8b0000', initials: 'F' + (i + 1), ownerVisitorId: null, movedBy: null, hp: { current: 10, max: 10, temp: 0 }, ac: 12, conditions: [], visible: true });
+  }
+  return { version: 1, rev: rev, serverRev: rev, writeId: writeId, updatedAt: '2026-12-02T00:00:00.000Z', name: '', map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } }, tokens: tokens, deletedTokens: [], ruler: null, dm: { visitorId: null, claimedAt: null }, fog: { enabled: false, revealed: [] }, combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false }, templates: [], pings: [], blobConfigured: true };
+}
+
+function rollsDocWithEntries(rev, writeId, count) {
+  var entries = [];
+  for (var i = 0; i < count; i++) {
+    entries.push({ seq: i + 1, uid: 'u-stale-' + (i + 1), visitorId: 'v-x', charName: 'Test Fighter', label: 'Strength check', total: 17, detail: 'd20 14 + 3', kind: '', at: '1764451200000' });
+  }
+  return { serverRev: rev, writeId: writeId, updatedAt: '2026-12-02T00:00:00.000Z', hidden: false, entries: entries, blobConfigured: true };
+}
+
+/* A delayed rev-2 combat answer must not roll the tracker back to
+   [Foe1, Foe2] after rev 3 adopted [Foe1, Foe2, Foe3]. */
+async function syncHintStaleCombatNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'combat',
+    function (rev, writeId) { fc.store.combat = combatDocWithFoes(rev, writeId, rev); },
+    function (s) { return { count: s.runInCtx('combat.entries.length'), rev: s.runInCtx('combat.rev') }; });
+  ctx.actual = { foeCount: after.count, combatRev: after.rev };
+}
+
+/* Same, for the map: the delayed rev-2 answer must not drop the
+   third token. */
+async function syncHintStaleMapNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'map',
+    function (rev, writeId) { fc.store.map = mapDocWithTokens(rev, writeId, rev); },
+    function (s) { var m = s.runInCtx('map'); return { count: m.tokens.length, rev: m.serverRev }; });
+  ctx.actual = { tokenCount: after.count, mapRev: after.rev };
+}
+
+/* Same, for the shared dice log: the delayed rev-2 answer must not
+   drop the newest roll. */
+async function syncHintStaleRollsNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'rolls',
+    function (rev, writeId) { fc.store.rolls = rollsDocWithEntries(rev, writeId, rev); },
+    function (s) { return { count: s.runInCtx('rollsAdopted').entries.length, rev: s.runInCtx('rollsServerRev') }; });
+  ctx.actual = { entryCount: after.count, rollsRev: after.rev };
+}
+
+/* A closed socket must not count as live (PR 3 review 6351589109
+   fix 2): Ably v1 closes the connection on beforeunload, so a page
+   restored from the back/forward cache would otherwise keep saying
+   "Live" and polling every 60 s with no hints arriving. A persisted
+   pageshow reconnects, and 'suspended' drops the transport too. */
+async function syncSocketClosedNotLive(ctx) {
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await waitForRealtimeLive(a);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var liveInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  a.runInCtx('window.__fakeAblyEmitConnection("closed")');
+  await sleep(200);
+  var closedInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var closedStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  a.runInCtx('window.__firePageshow(true)');
+  await waitFor(function () { return a.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null; }, 5000, 'transport to go live again after pageshow');
+  await sleep(100);
+  var afterPageshowInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  a.runInCtx('window.__fakeAblyEmitConnection("suspended")');
+  await sleep(200);
+  var suspendedInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  ctx.actual = {
+    liveInterval: liveInterval,
+    closedInterval: closedInterval,
+    closedStatus: closedStatus,
+    afterPageshowInterval: afterPageshowInterval,
+    suspendedInterval: suspendedInterval
   };
 }
 
@@ -6499,6 +6626,10 @@ var SYNC_SCENARIOS = {
   'sync-hint-dedupe-own-write': syncHintDedupeOwnWrite,
   'sync-hint-hidden-ignored': syncHintHiddenIgnored,
   'sync-poll-interval-60s-live': syncPollInterval60sLive,
+  'sync-hint-stale-combat-no-regress': syncHintStaleCombatNoRegress,
+  'sync-hint-stale-map-no-regress': syncHintStaleMapNoRegress,
+  'sync-hint-stale-rolls-no-regress': syncHintStaleRollsNoRegress,
+  'sync-socket-closed-not-live': syncSocketClosedNotLive,
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
   'sync-last-roll-adopt': syncLastRollAdopt,

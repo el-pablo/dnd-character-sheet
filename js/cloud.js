@@ -1751,6 +1751,18 @@
         combat.entries = combat.entries.filter(function (e) { return !drop[e.id]; });
       }
     }
+    /* Monotonic adopt (PR 3 review 6351589109 fix 1): a doc older
+       than the one already adopted must not move combatAdopted
+       backwards. Two hints in quick succession start two overlapping
+       GETs, and the first answer can arrive last — adopting it would
+       roll the tracker back to the older doc (a foe added by the
+       second write vanishes from the screen, and with polling now at
+       60 s the wrong state can sit there for up to a minute). The
+       rejected handling above still runs: a stale response's rejected
+       entries are still dropped locally. Equal revs are not stale
+       (the redundant re-adopt case), and the first adopt has no
+       adopted rev to regress from. */
+    if (combatAdopted && j.serverRev !== undefined && +j.serverRev < combatServerRev) return;
     if (!combatAdopted && !combatPending) {
       combat.entries = serverDoc.entries.map(function (e) { return Object.assign({}, e); });
       combat.current = serverDoc.current;

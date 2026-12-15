@@ -310,6 +310,17 @@ function adoptMapDoc(j, rejected, opts) {
       }
     });
   }
+  /* Monotonic adopt (PR 3 review 6351589109 fix 1): a doc older than
+     the one already adopted must not move mapAdopted backwards. Two
+     hints in quick succession start two overlapping GETs, and the
+     first answer can arrive last — adopting it would roll the map
+     back to the older doc (a token added by the second write vanishes
+     from the screen, and with polling now at 60 s the wrong state can
+     sit there for up to a minute). The rejected handling above still
+     runs: a stale response's rejected ops are still reverted locally.
+     Equal revs are not stale, and the first adopt has no adopted rev
+     to regress from. */
+  if (mapAdopted && j.serverRev !== undefined && +j.serverRev < mapServerRev) return;
   if (!mapAdopted && !mapDirty) {
     /* Fresh load, no edits this session: server wins wholesale. */
     map = serverDoc;
