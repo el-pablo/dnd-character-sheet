@@ -1,66 +1,154 @@
 "use strict";
 /* ============ Realtime transport — one interface, two implementations ====
-   The map code never talks to a realtime service directly: it talks to
+   The sheet never talks to a realtime service directly: it talks to
    this interface (connect / publish / on / status), so the transport
-   can be swapped without touching the map.
-   This build ships with the POLL transport only (Paul's decision,
-   28 Nov 2026: poll-only first, Ably live dragging added later).
-   PollTransport.publish is a no-op — moves reach other browsers on
-   their next 4-second poll of /api/map, and the Maps view says so
-   honestly ("Live dragging off — moves sync within a few seconds").
-   AblyTransport is the shape the live transport will take: it asks
-   /api/realtime-token.js for a short-lived token (the Ably root key
-   never reaches a browser) and subscribes to the party's map channel.
-   It is NOT wired up in this build — there is no Ably key yet, and
-   createRealtime() returns the poll transport until there is one.
-   Faster polling was explicitly rejected as fake-live: the poll rate
-   stays 4 seconds, exactly like combat. */
+   can be swapped without touching the sheet or the map.
+   PollTransport is the fallback: no live channel, the poll tick
+   carries every change, and the sync panel says so honestly.
+   AblyTransport (PR 3 of the database move) is live when the Ably
+   key is set: it asks /api/realtime-token.js for a short-lived token
+   (the Ably root key never reaches a browser) and subscribes to one
+   channel per store — store:party, store:combat, store:map,
+   store:rolls — for the `updated` hint event only. Hints are
+   HINTS, never truth: a hint carries {store, serverRev, writeId}
+   and nothing else; the client re-fetches the document through the
+   existing API routes, exactly as a poll tick does when a rev
+   moved, and skips the re-fetch when the hint carries its own
+   writeId or a serverRev it already has (PLAN.md §2.4).
+   createRealtime() returns ONE shared transport per page load
+   (memoised): cloud.js owns the connection and the hint routing,
+   and the map reads the same instance's status for its label, so
+   the sheet never opens two sockets.
+   Token refresh: the Ably client re-requests a token before expiry
+   via authCallback, which fetches /api/realtime-token again — the
+   refresh path is part of PR 3, not an afterthought. If the token
+   route ever reports live:false again (key removed), the next
+   refresh fails, the connection drops to 'failed', and the sheet
+   falls back to polling. */
+var REALTIME_STORES = ['party', 'combat', 'map', 'rolls'];
+var REALTIME_CHANNEL_PREFIX = 'store:';
+var REALTIME_HINT_EVENT = 'updated';
 function PollTransport() {
   return {
     kind: "poll",
     connect: function () { return Promise.resolve(false); },
     publish: function () { /* no live channel: the poll carries it */ },
     on: function () { /* no live events arrive on the poll transport */ },
-    status: function () { return { live: false, label: "Live dragging off — moves sync within a few seconds." }; }
+    status: function () { return { live: false, label: "Live updates off — moves sync within a few seconds." }; }
   };
 }
-/* The Ably transport, for later: subscribes to one channel per party
-   (dnd-party-map) and carries TYPED events — token-move, token-drop,
-   map-updated today; fog-reveal, ping, turn-advanced, template-added
-   reserved. Live events are HINTS, never truth: a token-move moves
-   the rendered token on screen and nothing else; the snapped position
-   in map.json (written on release) is authoritative. This function
-   exists so the shape is settled; it is not called while there is no
-   Ably key, and it degrades to the poll transport if the token route
-   reports live dragging as off. */
 function AblyTransport() {
   var handlers = {};
+  var connHandlers = [];
+  var client = null;
   var connected = false;
+  var connectPromise = null;
+  var connectSettled = false;
+  /* The token request fetched before the client is created: the
+     first authCallback uses it, so connect() costs one token fetch
+     instead of two (the client asks for a token immediately on
+     creation). Later refreshes fetch fresh. */
+  var firstTokenRequest = null;
+  function emit(type, data) {
+    var list = handlers[type] || [];
+    for (var i = 0; i < list.length; i++) {
+      try { list[i](data); } catch (e) {}
+    }
+  }
+  function setConnected(v) {
+    if (connected === v) return;
+    connected = v;
+    for (var i = 0; i < connHandlers.length; i++) {
+      try { connHandlers[i]({ live: connected }); } catch (e) {}
+    }
+  }
+  function fetchToken() {
+    return fetch("/api/realtime-token").then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.live || !j.tokenRequest) throw new Error("realtime not live");
+      return j.tokenRequest;
+    });
+  }
+  function authCallback(tokenParams, callback) {
+    if (firstTokenRequest) {
+      var tr = firstTokenRequest;
+      firstTokenRequest = null;
+      callback(null, tr);
+      return;
+    }
+    fetchToken().then(function (t) { callback(null, t); }, function (e) { callback(e); });
+  }
   return {
     kind: "ably",
     connect: function () {
-      return fetch("/api/realtime-token").then(function (r) { return r.json(); }).then(function (j) {
-        connected = !!(j && j.live);
-        return connected;
-      }).catch(function () { connected = false; return false; });
+      if (connectPromise) return connectPromise;
+      /* No Ably client library (CDN blocked or offline), or no live
+         token: stay on the poll transport. The token fetch is the
+         only network this costs, and it happens once per page load. */
+      if (typeof Ably === "undefined" || !Ably || !Ably.Realtime) {
+        connectPromise = Promise.resolve(false);
+        return connectPromise;
+      }
+      connectPromise = fetchToken().then(function (tokenRequest) {
+        firstTokenRequest = tokenRequest;
+        try {
+          client = new Ably.Realtime({ authCallback: authCallback });
+        } catch (e) {
+          return false;
+        }
+        /* Subscribe once, up front: the client attaches on connect
+           and re-attaches automatically on reconnect, so no
+           re-subscribe is needed on the 'connected' event. */
+        REALTIME_STORES.forEach(function (store) {
+          try {
+            client.channels.get(REALTIME_CHANNEL_PREFIX + store).subscribe(REALTIME_HINT_EVENT, function (msg) {
+              emit("updated", msg && msg.data);
+            });
+          } catch (e) {}
+        });
+        return new Promise(function (resolve) {
+          client.connection.on("connected", function () {
+            setConnected(true);
+            if (!connectSettled) { connectSettled = true; resolve(true); }
+          });
+          client.connection.on("disconnected", function () { setConnected(false); });
+          client.connection.on("failed", function () {
+            setConnected(false);
+            if (!connectSettled) { connectSettled = true; resolve(false); }
+          });
+        });
+      }, function () { return false; });
+      return connectPromise;
     },
+    /* Publish to the map channel only (the token carries publish on
+       store:map and nothing else). Unused in PR 3 — drag-glide (PR 4)
+       publishes token-move events this way; the interface is ready
+       for it. A publish while disconnected is dropped, never queued:
+       the release still saves through the API, so nothing is lost. */
     publish: function (type, data) {
-      if (!connected) return;
-      /* Wired up when the Ably key exists: ably.channels.get("dnd-party-map").publish(type, data). */
+      if (!connected || !client) return;
+      try { client.channels.get(REALTIME_CHANNEL_PREFIX + "map").publish(type, data); } catch (e) {}
     },
+    /* on('updated', fn) — hint messages {store, serverRev, writeId}.
+       on('connection', fn) — connection state changes {live}. */
     on: function (type, fn) {
+      if (type === "connection") { connHandlers.push(fn); return; }
       (handlers[type] = handlers[type] || []).push(fn);
     },
     status: function () {
       return connected
-        ? { live: true, label: "Live — dragging is shared instantly." }
-        : { live: false, label: "Live dragging off — moves sync within a few seconds." };
+        ? { live: true, label: "Live — updates arrive instantly." }
+        : { live: false, label: "Live updates off — moves sync within a few seconds." };
     }
   };
 }
-/* The transport the map uses. Today this is always the poll transport:
-   no Ably key exists, so live dragging is off by design. When the key
-   is set, this becomes: try the Ably transport, fall back to poll. */
+/* The transport the sheet uses: one shared instance per page load.
+   Ably when the client library loaded, poll otherwise. connect()
+   (called once by cloud.js) decides whether the Ably transport
+   actually goes live — without a key the token route says so and
+   the sheet stays on polling. */
+var _sharedRealtime = null;
 function createRealtime() {
-  return PollTransport();
+  if (_sharedRealtime) return _sharedRealtime;
+  _sharedRealtime = (typeof Ably !== "undefined" && Ably && Ably.Realtime) ? AblyTransport() : PollTransport();
+  return _sharedRealtime;
 }

@@ -2251,7 +2251,7 @@ async function runTwoBrowserCase(code, c) {
 // uid) — no UI path sends those ops, by design.
 
 function syncSheet(ctx, key, visitorId) {
-  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc, seed: visitorId ? { 'dnd-visitor-id-v1': visitorId } : undefined });
+  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc, seed: visitorId ? { 'dnd-visitor-id-v1': visitorId } : undefined, preamble: ctx.fakeAblyPreamble });
   ctx.sheets[key] = s;
   return s;
 }
@@ -3469,6 +3469,210 @@ async function syncStatusReadout(ctx) {
     panelShowsSaveState: panel.indexOf('Save state:') !== -1,
     panelShowsSessionOnly: panel.indexOf('this browser session only') !== -1,
     adoptedTokens: (a.runInCtx('map').tokens || []).length,
+  };
+}
+
+// Fake Ably client (PR 3: the live transport, tests/independent).
+// Installed as a createSheet preamble (see harness.js opts.preamble)
+// so it exists BEFORE the sheet scripts evaluate and createRealtime()
+// memoises the AblyTransport. It models only what js/realtime.js
+// touches: Ably.Realtime with an authCallback option, connection.on
+// ('connected'/'disconnected'/'failed'), channels.get(name).subscribe
+// (event, fn) and .publish. Connecting is async, like the real
+// client: it calls the sheet's authCallback (which fetches
+// /api/realtime-token from the fake cloud), then emits 'connected'
+// on success. A publish is never echoed back to the same client.
+// Test controls: __fakeAblyEmit(channel, event, data) delivers a
+// hint to the sheet's subscribers; __fakeAblySetConnected(false)
+// drops the socket and (true) restores it.
+var FAKE_ABLY_SRC = `(function () {
+  function FakeChannel(name) { this.name = name; this.subs = {}; }
+  FakeChannel.prototype.subscribe = function (event, fn) {
+    (this.subs[event] = this.subs[event] || []).push(fn);
+  };
+  FakeChannel.prototype.publish = function (type, data) {};
+  function FakeRealtime(opts) {
+    var self = this;
+    this.opts = opts || {};
+    this._channels = {};
+    this.connection = {
+      _handlers: {},
+      on: function (ev, fn) { (this._handlers[ev] = this._handlers[ev] || []).push(fn); },
+      _emit: function (ev) { (this._handlers[ev] || []).slice().forEach(function (fn) { try { fn(); } catch (e) {} }); }
+    };
+    this.channels = { get: function (name) { if (!self._channels[name]) self._channels[name] = new FakeChannel(name); return self._channels[name]; } };
+    window.__fakeAbly = this;
+    setTimeout(function () {
+      if (self.opts && typeof self.opts.authCallback === 'function') {
+        try {
+          self.opts.authCallback({}, function (err, tokenRequest) {
+            if (err) { self.connection._emit('failed'); return; }
+            self.connection._emit('connected');
+          });
+        } catch (e) { self.connection._emit('failed'); }
+      } else {
+        self.connection._emit('connected');
+      }
+    }, 0);
+  }
+  window.Ably = { Realtime: FakeRealtime };
+  window.__fakeAblyEmit = function (channel, event, data) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    var ch = c._channels[channel];
+    if (!ch) return;
+    (ch.subs[event] || []).slice().forEach(function (fn) { try { fn({ data: data }); } catch (e) {} });
+  };
+  window.__fakeAblySetConnected = function (live) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    c.connection._emit(live ? 'connected' : 'disconnected');
+  };
+})();`;
+
+function enableFakeAbly(ctx) {
+  ctx.fakeAblyPreamble = FAKE_ABLY_SRC;
+  ctx.fc.setRealtimeLive(true);
+}
+
+function waitForRealtimeLive(s) {
+  return waitFor(function () {
+    return s.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null;
+  }, 8000, 'realtime transport to go live (pollInterval 60000)');
+}
+
+/* The hint the server would publish for a store's current doc. */
+function hintFor(ctx, store) {
+  var doc = ctx.fc.store[store];
+  return { store: store, serverRev: doc ? doc.serverRev : 0, writeId: doc ? doc.writeId : null };
+}
+
+function emitHint(s, hint) {
+  s.runInCtx('window.__fakeAblyEmit(' + JSON.stringify('store:' + hint.store) + ', "updated", ' + JSON.stringify(hint) + ')');
+}
+
+/* A damage on A reaches B through an Ably hint, with no versions
+   poll and exactly one party fetch on B. */
+async function syncHintDeliversParty(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  /* Base AFTER A's flush: a successful flush fires its own
+     syncTickNow (one versions poll), which is the pre-existing
+     post-flush catch-up, not the hint. */
+  var base = { versions: fc.calls.versions, party: fc.calls.party };
+  emitHint(b, hintFor(ctx, 'party'));
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage from the hint');
+  await sleep(100);
+  ctx.actual = {
+    bHp: syncCharByName(b, 'Test Fighter').hp.current,
+    versionsDelta: fc.calls.versions - base.versions,
+    partyFetchDelta: fc.calls.party - base.party
+  };
+}
+
+/* A hint carrying B's own rev/writeId (and one carrying an older
+   rev) must not fetch: the hint is already adopted. */
+async function syncHintDedupeOwnWrite(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(b, 'Test Fighter', 10);
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 34 ? true : null; }, 8000, 'B to adopt its own damage');
+  await sleep(100);
+  var baseParty = fc.calls.party;
+  emitHint(b, hintFor(ctx, 'party'));
+  await sleep(200);
+  var stale = hintFor(ctx, 'party');
+  stale.serverRev = stale.serverRev - 1;
+  emitHint(b, stale);
+  await sleep(200);
+  ctx.actual = {
+    partyFetchDelta: fc.calls.party - baseParty,
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
+  };
+}
+
+/* A hidden tab ignores hints, and on becoming visible does exactly
+   one versions check, which then fetches the damage. */
+async function syncHintHiddenIgnored(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  /* Base AFTER A's flush (see sync-hint-delivers-party: the flush's
+     own catch-up tick is a versions poll). */
+  var base = { versions: fc.calls.versions, party: fc.calls.party };
+  b.runInCtx('document.hidden = true; document.dispatch("visibilitychange");');
+  emitHint(b, hintFor(ctx, 'party'));
+  await sleep(300);
+  var hiddenPartyFetches = fc.calls.party - base.party;
+  var hiddenHp = syncCharByName(b, 'Test Fighter').hp.current;
+  b.runInCtx('document.hidden = false; document.dispatch("visibilitychange");');
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage after becoming visible');
+  await sleep(100);
+  ctx.actual = {
+    hiddenPartyFetches: hiddenPartyFetches,
+    hiddenHp: hiddenHp,
+    versionsDelta: fc.calls.versions - base.versions,
+    partyFetchDelta: fc.calls.party - base.party,
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
+  };
+}
+
+/* While the socket is live the poll interval is the 60 s safety
+   net and the status line says so; dropping the socket falls back
+   to 15 s idle, and reconnecting does one immediate versions
+   check and restores the 60 s net. */
+async function syncPollInterval60sLive(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await waitForRealtimeLive(a);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var liveInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var liveStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  var panelEl = a.doc.getElementById('syncStatusPanel');
+  var livePanel = panelEl ? panelEl.textContent.replace(/\s+/g, ' ').trim() : '';
+  var baseVersions = fc.calls.versions;
+  a.runInCtx('window.__fakeAblySetConnected(false)');
+  await sleep(200);
+  var downInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var downStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  a.runInCtx('window.__fakeAblySetConnected(true)');
+  await waitFor(function () { return fc.calls.versions > baseVersions ? true : null; }, 5000, 'reconnect versions check');
+  await sleep(100);
+  ctx.actual = {
+    liveInterval: liveInterval,
+    liveStatus: liveStatus,
+    livePanelHasLive: livePanel.indexOf('Live — updates arrive instantly') !== -1,
+    downInterval: downInterval,
+    downStatus: downStatus,
+    reconnectVersionsDelta: fc.calls.versions - baseVersions,
+    reconnectInterval: a.runInCtx('window.DND_SYNC.pollInterval()')
   };
 }
 
@@ -6291,6 +6495,10 @@ var SYNC_SCENARIOS = {
   'sync-toast-keyorder-watcher-remote': syncToastKeyorderWatcherRemote,
   'sync-toast-remote-survives-silent-render': syncToastRemoteSurvivesSilentRender,
   'sync-status-readout': syncStatusReadout,
+  'sync-hint-delivers-party': syncHintDeliversParty,
+  'sync-hint-dedupe-own-write': syncHintDedupeOwnWrite,
+  'sync-hint-hidden-ignored': syncHintHiddenIgnored,
+  'sync-poll-interval-60s-live': syncPollInterval60sLive,
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
   'sync-last-roll-adopt': syncLastRollAdopt,

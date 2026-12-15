@@ -474,7 +474,13 @@ function loadLocalSheetCode() {
   var htmlLocal = fs.readFileSync(path.join(LOCAL_DIR, 'index.html'), 'utf8');
   var tagsLocal = scriptTags(htmlLocal);
   if (!tagsLocal.length) throw new Error('no <script> tags found in local index.html');
-  var scriptsLocal = tagsLocal.map(function (tag) {
+  var scriptsLocal = tagsLocal.filter(function (tag) {
+    /* External scripts (the Ably CDN tag, PR 3) are not in the local
+       tree: the harness models window.Ably through the opts.preamble
+       fake instead, and without it the sheet falls back to polling
+       exactly as a browser that failed to load the CDN would. */
+    return !(tag.src && /^https?:\/\//.test(tag.src));
+  }).map(function (tag) {
     if (tag.src) return { name: tag.src, code: fs.readFileSync(path.join(LOCAL_DIR, tag.src), 'utf8') };
     return { name: 'inline', code: tag.inline };
   });
@@ -627,6 +633,13 @@ function createSheet(code, opts) {
     'window.innerWidth = 1280;\n',
     ctx
   );
+
+  /* opts.preamble: extra source evaluated in the context BEFORE the
+     sheet scripts (PR 3: the fake Ably client — a scenario installs
+     it so the sheet's AblyTransport can connect without a real
+     Ably account; without it window.Ably is undefined and the
+     sheet stays on the poll transport, as in every other case). */
+  if (opts && opts.preamble) vm.runInContext(opts.preamble, ctx);
 
   vm.runInContext(code.scripts.map(function (s) { return s.code; }).join('\n') +
     '\n;globalThis.__test = { addCharacter: addCharacter, newCharacter: newCharacter, ensureShape: ensureShape, ' +
@@ -843,8 +856,16 @@ function createFakeCloud() {
     if (!etags[name]) etags[name] = nextEtag();
     return etags[name];
   }
-  var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0 };
+  var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0, realtimeToken: 0 };
   var posts = { party: 0, combat: 0, map: 0, rolls: 0 };
+  /* Realtime token route (PR 3): off by default — the sheet then
+     stays on the poll transport, exactly like a deployment with no
+     Ably key. A scenario enables it with setRealtimeLive(true) and
+     the route answers {live:true} with a canned token request, so
+     the sheet's AblyTransport can connect against the fake Ably
+     client (see the FAKE_ABLY preamble in run.js). */
+  var realtimeLiveFlag = false;
+  function setRealtimeLive(v) { realtimeLiveFlag = !!v; }
   /* Test-only fault injection (sync-protocol cases). One-shot delays
      and a failing store, consumed by the next matching request:
      - delayNextPost(name, ms): the POST is validated and applied
@@ -991,6 +1012,21 @@ function createFakeCloud() {
     if (path === '/api/versions' && method === 'GET') {
       calls.versions++;
       return jsonResp(200, Object.assign(versionsObj(), { blobConfigured: true }));
+    }
+    if (path === '/api/realtime-token' && method === 'GET') {
+      calls.realtimeToken++;
+      if (realtimeLiveFlag) {
+        return jsonResp(200, {
+          live: true,
+          tokenRequest: {
+            keyName: 'fake-app.fake-key', nonce: 'fake-nonce-1',
+            timestamp: Date.now(), ttl: 3600000,
+            capability: '{"store:*":["subscribe"],"store:map":["subscribe","publish"]}',
+            mac: 'fake-mac'
+          }
+        });
+      }
+      return jsonResp(200, { live: false, error: 'not_configured', message: 'Live dragging is not set up yet.' });
     }
     var m = path.match(/^\/api\/(party|combat|map|rolls)$/);
     if (m) {
@@ -1184,7 +1220,7 @@ function createFakeCloud() {
      local state, with the server's semantics (temp absorption,
      death-save clear on heal, uid dedupe) — the same function the
      fake cloud's POST path applies. */
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, setRealtimeLive: setRealtimeLive, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, loadSheetCss: loadSheetCss, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };
