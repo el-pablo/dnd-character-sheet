@@ -108,7 +108,9 @@ def main():
         print("uploaded:", rel, res if res.get("error") else "ok")
     body = {
         "name": args.project,
-        "target": "preview",
+        # No "target": the API only accepts 'production', 'staging' or
+        # a custom environment id — omitting it creates a preview
+        # deployment ("preview" as a value 400s).
         "projectSettings": {"framework": "vite"},
         "files": [{"file": rel, "sha": sha, "size": len(data)}
                   for rel, data, sha in files],
