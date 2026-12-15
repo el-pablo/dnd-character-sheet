@@ -76,7 +76,8 @@
     el.innerHTML = '<strong>Sync status</strong> <span class="small-txt muted">(this browser session only)</span><br>' +
       'Versions checks: <strong>' + syncStats.versionsPolls + '</strong> · ' +
       'Document fetches — party <strong>' + f.party + '</strong> · combat <strong>' + f.combat + '</strong> · map <strong>' + f.map + '</strong> · rolls <strong>' + f.rolls + '</strong><br>' +
-      'Last saved to cloud: <strong>' + esc(last) + '</strong> · Save state: <strong>' + esc(computeSaveState()) + '</strong>';
+      'Last saved to cloud: <strong>' + esc(last) + '</strong> · Save state: <strong>' + esc(computeSaveState()) + '</strong><br>' +
+      'Live updates: <strong>' + esc(realtimeStatusText()) + '</strong>';
   }
   // "Not configured" is a normal state on staging (and on production
   // until the Blob store is connected) — it is not an error, so say so
@@ -160,7 +161,96 @@
 
   var syncPollTimer = null;
   var syncPollDelay = 0;
+  /* ---- Live transport (PR 3: Ably) -------------------------------------
+     One shared realtime transport for the whole sheet, created lazily
+     by createRealtime() (js/realtime.js — memoised, so the map reads
+     the same instance's status for its label). connect() is called
+     once, from wireRealtime() below; until it reports live the sheet
+     polls exactly as before. The transport is owned here, not by the
+     map: the hint handler below routes by store, so one socket serves
+     party, combat, map and rolls. A browser with the map closed still
+     receives map hints — but mapFetchIfMoved's own rev/writeId check
+     makes that exactly what a poll tick would have done, so it costs
+     nothing extra. */
+  var realtimeTransport = null;
+  var realtimeWired = false;
+  function realtime() {
+    if (!realtimeTransport) {
+      try { realtimeTransport = (typeof createRealtime === 'function') ? createRealtime() : null; } catch (e) { realtimeTransport = null; }
+    }
+    return realtimeTransport;
+  }
+  function realtimeLive() {
+    var t = realtime();
+    try { return !!(t && t.status && t.status().live); } catch (e) { return false; }
+  }
+  /* The status line's live wording (PLAN.md §2.4): live means
+     instant; down means the fast poll, and the interval named is the
+     one actually in force. */
+  function realtimeStatusText() {
+    if (realtimeLive()) return 'Live — updates arrive instantly';
+    var interval = syncPollInterval();
+    return 'Live updates off — checking every ' + (interval === 4000 ? '4 seconds' : '15 seconds');
+  }
+  /* One hint from the live transport: {store, serverRev, writeId}.
+     The store's own fetchIfMoved does the dedupe — a hint carrying
+     this browser's own writeId, or a serverRev it already adopted,
+     early-returns with no fetch — so the dispatcher only routes.
+     Hidden tabs ignore hints entirely (no re-fetch); on becoming
+     visible the visibilitychange handler ticks once, the existing
+     path. A hint for an unknown store, or for a store that has not
+     initialised, is dropped. */
+  function handleRealtimeHint(data) {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!data || typeof data.store !== 'string') return;
+    var rev = +data.serverRev;
+    if (!isFinite(rev)) return;
+    var store = null;
+    for (var i = 0; i < syncStores.length; i++) {
+      if (syncStores[i].name === data.store) { store = syncStores[i]; break; }
+    }
+    if (!store || !store.initDone() || store.knownAbsent()) return;
+    /* A hint for an older rev than the adopted document is stale
+       (a delayed delivery, or our own earlier write): it can never
+       carry newer data, so drop it without a fetch. An equal rev
+       still goes through fetchIfMoved, which compares writeIds. */
+    try {
+      var adopted = store.getRev();
+      if (typeof adopted === 'number' && rev < adopted) return;
+    } catch (e) {}
+    var revs = {};
+    revs[data.store] = { rev: rev, writeId: (data.writeId || null) };
+    try { store.fetchIfMoved(revs); } catch (e) {}
+  }
+  /* Wire the transport once: hints route to the stores, and
+     connection changes re-arm the poller at the interval in force.
+     On reconnect the socket may have missed hints while down, so
+     the client does one immediate versions check — the same
+     catch-up a returning tab gets. connect() is fire-and-forget
+     here: the poller keeps running until the connection callback
+     says otherwise, so a slow or failed connect never blocks a tick. */
+  function wireRealtime() {
+    var t = realtime();
+    if (!t || realtimeWired) return;
+    realtimeWired = true;
+    try {
+      if (t.on) {
+        t.on('updated', handleRealtimeHint);
+        t.on('connection', function (state) {
+          if (state && state.live) syncTickNow();
+          scheduleSyncTick();
+          renderSyncStatus();
+        });
+      }
+      var p = t.connect ? t.connect() : null;
+      if (p && typeof p.catch === 'function') p.catch(function () {});
+    } catch (e) {}
+  }
   function syncPollInterval() {
+    /* While the live transport is connected the poll is only a
+       60-second safety net (PLAN.md §2.4, decision E: fast polling
+       resumes the moment the socket is down). */
+    if (realtimeLive()) return 60000;
     var inFight = (typeof combat !== 'undefined' && combat.active) || (typeof fightMode !== 'undefined' && fightMode);
     var mapOpen = (typeof mapView !== 'undefined' && mapView);
     return (inFight || mapOpen) ? 4000 : 15000;
@@ -194,6 +284,10 @@
        resume the loop when the tab comes back, so a returning tab
        catches up at once. */
     if (typeof document !== 'undefined' && document.hidden) return;
+    /* Start the live transport (once): until it reports live the
+       poller runs exactly as before, so a failed connect changes
+       nothing. */
+    wireRealtime();
     scheduleSyncTick();
   }
   function stopSyncPoller() {
@@ -354,7 +448,15 @@
           fetches: { party: syncStats.fetches.party, combat: syncStats.fetches.combat, map: syncStats.fetches.map, rolls: syncStats.fetches.rolls },
           lastSavedAt: syncStats.lastSavedAt
         };
-      }
+      },
+      /* Live-transport seams (PR 3): the poll interval in force
+         (60000 while the live transport is connected, 4000/15000
+         otherwise), the hint entry point the transport calls (and
+         the suite drives directly), and the status line's live
+         wording. */
+      pollInterval: syncPollInterval,
+      receiveHint: handleRealtimeHint,
+      realtimeStatus: realtimeStatusText
     };
   }
 
@@ -1649,6 +1751,18 @@
         combat.entries = combat.entries.filter(function (e) { return !drop[e.id]; });
       }
     }
+    /* Monotonic adopt (PR 3 review 6351589109 fix 1): a doc older
+       than the one already adopted must not move combatAdopted
+       backwards. Two hints in quick succession start two overlapping
+       GETs, and the first answer can arrive last — adopting it would
+       roll the tracker back to the older doc (a foe added by the
+       second write vanishes from the screen, and with polling now at
+       60 s the wrong state can sit there for up to a minute). The
+       rejected handling above still runs: a stale response's rejected
+       entries are still dropped locally. Equal revs are not stale
+       (the redundant re-adopt case), and the first adopt has no
+       adopted rev to regress from. */
+    if (combatAdopted && j.serverRev !== undefined && +j.serverRev < combatServerRev) return;
     if (!combatAdopted && !combatPending) {
       combat.entries = serverDoc.entries.map(function (e) { return Object.assign({}, e); });
       combat.current = serverDoc.current;

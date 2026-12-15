@@ -2251,7 +2251,7 @@ async function runTwoBrowserCase(code, c) {
 // uid) — no UI path sends those ops, by design.
 
 function syncSheet(ctx, key, visitorId) {
-  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc, seed: visitorId ? { 'dnd-visitor-id-v1': visitorId } : undefined });
+  var s = harness.createSheet(ctx.code, { fakeCloud: ctx.fc, seed: visitorId ? { 'dnd-visitor-id-v1': visitorId } : undefined, preamble: ctx.fakeAblyPreamble });
   ctx.sheets[key] = s;
   return s;
 }
@@ -3469,6 +3469,400 @@ async function syncStatusReadout(ctx) {
     panelShowsSaveState: panel.indexOf('Save state:') !== -1,
     panelShowsSessionOnly: panel.indexOf('this browser session only') !== -1,
     adoptedTokens: (a.runInCtx('map').tokens || []).length,
+  };
+}
+
+// Fake Ably client (PR 3: the live transport, tests/independent).
+// Installed as a createSheet preamble (see harness.js opts.preamble)
+// so it exists BEFORE the sheet scripts evaluate and createRealtime()
+// memoises the AblyTransport. It models only what js/realtime.js
+// touches: Ably.Realtime with an authCallback option, connection.on
+// ('connected'/'disconnected'/'failed'), channels.get(name).subscribe
+// (event, fn) and .publish. Connecting is async, like the real
+// client: it calls the sheet's authCallback (which fetches
+// /api/realtime-token from the fake cloud), then emits 'connected'
+// on success. A publish is never echoed back to the same client.
+// Test controls: __fakeAblyEmit(channel, event, data) delivers a
+// hint to the sheet's subscribers; __fakeAblySetConnected(false)
+// drops the socket and (true) restores it.
+var FAKE_ABLY_SRC = `(function () {
+  /* Channel state (PR 3 review 6353791327): the real Ably client
+     tracks per-channel state — a channel is 'initialized' until
+     subscribe() implicitly attaches it, and a connection 'closed'
+     moves every channel to 'detached', where it receives nothing
+     until an explicit attach(). The fake models that state so a
+     pageshow restore that reconnects without re-attaching is
+     caught here, not only in a live browser. */
+  function FakeChannel(name) { this.name = name; this.subs = {}; this.state = 'initialized'; }
+  FakeChannel.prototype.subscribe = function (event, fn) {
+    (this.subs[event] = this.subs[event] || []).push(fn);
+    this.state = 'attached';
+  };
+  FakeChannel.prototype.attach = function () { this.state = 'attached'; };
+  FakeChannel.prototype.publish = function (type, data) {};
+  function FakeRealtime(opts) {
+    var self = this;
+    this.opts = opts || {};
+    this._channels = {};
+    this.connection = {
+      _handlers: {},
+      on: function (ev, fn) { (this._handlers[ev] = this._handlers[ev] || []).push(fn); },
+      _emit: function (ev) {
+        /* Ably v1 closes move every channel to 'detached' (PR 3
+           review 6353791327): client.connect() does NOT re-attach
+           them. 'disconnected' is transient and leaves channels
+           attached (the client re-attaches on reconnect). */
+        if (ev === 'closed') {
+          Object.keys(self._channels).forEach(function (name) { self._channels[name].state = 'detached'; });
+        }
+        (this._handlers[ev] || []).slice().forEach(function (fn) { try { fn(); } catch (e) {} });
+      }
+    };
+    this.channels = { get: function (name) { if (!self._channels[name]) self._channels[name] = new FakeChannel(name); return self._channels[name]; } };
+    /* Reconnect (PR 3 review 6351589109 fix 2): the sheet calls
+       client.connect() on a persisted pageshow, and the client
+       re-emits 'connected' asynchronously, like the real one. */
+    this.connect = function () {
+      setTimeout(function () { self.connection._emit('connected'); }, 0);
+    };
+    window.__fakeAbly = this;
+    setTimeout(function () {
+      if (self.opts && typeof self.opts.authCallback === 'function') {
+        try {
+          self.opts.authCallback({}, function (err, tokenRequest) {
+            if (err) { self.connection._emit('failed'); return; }
+            self.connection._emit('connected');
+          });
+        } catch (e) { self.connection._emit('failed'); }
+      } else {
+        self.connection._emit('connected');
+      }
+    }, 0);
+  }
+  window.Ably = { Realtime: FakeRealtime };
+  window.__fakeAblyEmit = function (channel, event, data) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    var ch = c._channels[channel];
+    if (!ch) return;
+    /* A detached channel receives nothing (PR 3 review 6353791327):
+       after an Ably v1 close, hints are lost until attach(). */
+    if (ch.state !== 'attached') return;
+    (ch.subs[event] || []).slice().forEach(function (fn) { try { fn({ data: data }); } catch (e) {} });
+  };
+  window.__fakeAblySetConnected = function (live) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    c.connection._emit(live ? 'connected' : 'disconnected');
+  };
+  /* Emit a connection-state event (PR 3 review 6351589109 fix 2):
+     __fakeAblyEmitConnection('closed') / ('suspended') drops the
+     transport to the poll fallback, like a bfcache restore does. */
+  window.__fakeAblyEmitConnection = function (event) {
+    var c = window.__fakeAbly;
+    if (!c) return;
+    c.connection._emit(event);
+  };
+})();`;
+
+function enableFakeAbly(ctx) {
+  ctx.fakeAblyPreamble = FAKE_ABLY_SRC;
+  ctx.fc.setRealtimeLive(true);
+}
+
+function waitForRealtimeLive(s) {
+  return waitFor(function () {
+    return s.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null;
+  }, 8000, 'realtime transport to go live (pollInterval 60000)');
+}
+
+/* The hint the server would publish for a store's current doc. */
+function hintFor(ctx, store) {
+  var doc = ctx.fc.store[store];
+  return { store: store, serverRev: doc ? doc.serverRev : 0, writeId: doc ? doc.writeId : null };
+}
+
+function emitHint(s, hint) {
+  s.runInCtx('window.__fakeAblyEmit(' + JSON.stringify('store:' + hint.store) + ', "updated", ' + JSON.stringify(hint) + ')');
+}
+
+/* A damage on A reaches B through an Ably hint, with no versions
+   poll and exactly one party fetch on B. */
+async function syncHintDeliversParty(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  /* Base AFTER A's flush: a successful flush fires its own
+     syncTickNow (one versions poll), which is the pre-existing
+     post-flush catch-up, not the hint. */
+  var base = { versions: fc.calls.versions, party: fc.calls.party };
+  emitHint(b, hintFor(ctx, 'party'));
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage from the hint');
+  await sleep(100);
+  ctx.actual = {
+    bHp: syncCharByName(b, 'Test Fighter').hp.current,
+    versionsDelta: fc.calls.versions - base.versions,
+    partyFetchDelta: fc.calls.party - base.party
+  };
+}
+
+/* A hint carrying B's own rev/writeId (and one carrying an older
+   rev) must not fetch: the hint is already adopted. */
+async function syncHintDedupeOwnWrite(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(b, 'Test Fighter', 10);
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 34 ? true : null; }, 8000, 'B to adopt its own damage');
+  await sleep(100);
+  var baseParty = fc.calls.party;
+  emitHint(b, hintFor(ctx, 'party'));
+  await sleep(200);
+  var stale = hintFor(ctx, 'party');
+  stale.serverRev = stale.serverRev - 1;
+  emitHint(b, stale);
+  await sleep(200);
+  ctx.actual = {
+    partyFetchDelta: fc.calls.party - baseParty,
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
+  };
+}
+
+/* A hidden tab ignores hints, and on becoming visible does exactly
+   one versions check, which then fetches the damage. */
+async function syncHintHiddenIgnored(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  /* Base AFTER A's flush (see sync-hint-delivers-party: the flush's
+     own catch-up tick is a versions poll). */
+  var base = { versions: fc.calls.versions, party: fc.calls.party };
+  b.runInCtx('document.hidden = true; document.dispatch("visibilitychange");');
+  emitHint(b, hintFor(ctx, 'party'));
+  await sleep(300);
+  var hiddenPartyFetches = fc.calls.party - base.party;
+  var hiddenHp = syncCharByName(b, 'Test Fighter').hp.current;
+  b.runInCtx('document.hidden = false; document.dispatch("visibilitychange");');
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage after becoming visible');
+  await sleep(100);
+  ctx.actual = {
+    hiddenPartyFetches: hiddenPartyFetches,
+    hiddenHp: hiddenHp,
+    versionsDelta: fc.calls.versions - base.versions,
+    partyFetchDelta: fc.calls.party - base.party,
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
+  };
+}
+
+/* While the socket is live the poll interval is the 60 s safety
+   net and the status line says so; dropping the socket falls back
+   to 15 s idle, and reconnecting does one immediate versions
+   check and restores the 60 s net. */
+async function syncPollInterval60sLive(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await waitForRealtimeLive(a);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var liveInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var liveStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  var panelEl = a.doc.getElementById('syncStatusPanel');
+  var livePanel = panelEl ? panelEl.textContent.replace(/\s+/g, ' ').trim() : '';
+  var baseVersions = fc.calls.versions;
+  a.runInCtx('window.__fakeAblySetConnected(false)');
+  await sleep(200);
+  var downInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var downStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  a.runInCtx('window.__fakeAblySetConnected(true)');
+  await waitFor(function () { return fc.calls.versions > baseVersions ? true : null; }, 5000, 'reconnect versions check');
+  await sleep(100);
+  ctx.actual = {
+    liveInterval: liveInterval,
+    liveStatus: liveStatus,
+    livePanelHasLive: livePanel.indexOf('Live — updates arrive instantly') !== -1,
+    downInterval: downInterval,
+    downStatus: downStatus,
+    reconnectVersionsDelta: fc.calls.versions - baseVersions,
+    reconnectInterval: a.runInCtx('window.DND_SYNC.pollInterval()')
+  };
+}
+
+/* Stale-adopt dance (PR 3 review 6351589109 fix 1), one store:
+   seed rev 1 and adopt it, then a rev-2 hint whose GET response is
+   delayed 400 ms, then a rev-3 hint that adopts at once, then the
+   delayed rev-2 answer lands and must be refused — the adopted
+   state stays at rev 3. seed(rev, writeId) writes the store doc;
+   read(sheet) returns {count, rev} for the adopted state. */
+async function staleHintDance(ctx, store, seed, read) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  seed(1, 'w-stale-1');
+  var b = await syncFirstBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitFor(function () { var s = read(b); return s.count === 1 && s.rev === 1 ? true : null; }, 8000, store + ' to adopt the seeded rev 1');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  seed(2, 'w-stale-2');
+  fc.delayNextGetResponse(store, 400);
+  emitHint(b, hintFor(ctx, store));
+  seed(3, 'w-stale-3');
+  emitHint(b, hintFor(ctx, store));
+  await waitFor(function () { var s = read(b); return s.count === 3 && s.rev === 3 ? true : null; }, 5000, store + ' to adopt rev 3');
+  await sleep(600);
+  return read(b);
+}
+
+function combatDocWithFoes(rev, writeId, count) {
+  var entries = [];
+  for (var i = 0; i < count; i++) {
+    entries.push({ id: 'c-foe-' + (i + 1), charId: null, name: 'Foe ' + (i + 1), initiative: 50 - i, roll: 50 - i, dexMod: 0, initBonus: 0, manual: true, hp: { current: 10, max: 10 }, ac: null });
+  }
+  return { serverRev: rev, writeId: writeId, rev: rev, updatedAt: '2026-12-02T00:00:00.000Z', active: true, started: true, round: 1, current: 0, entries: entries, fightMode: true, deletedEntries: [], blobConfigured: true };
+}
+
+function mapDocWithTokens(rev, writeId, count) {
+  var tokens = [];
+  for (var i = 0; i < count; i++) {
+    tokens.push({ id: 'tok-stale-' + (i + 1), kind: 'foe', charId: null, foeId: 'foe-' + (i + 1), name: 'Foe ' + (i + 1), x: 2 + i, y: 2, size: 1, color: '#8b0000', initials: 'F' + (i + 1), ownerVisitorId: null, movedBy: null, hp: { current: 10, max: 10, temp: 0 }, ac: 12, conditions: [], visible: true });
+  }
+  return { version: 1, rev: rev, serverRev: rev, writeId: writeId, updatedAt: '2026-12-02T00:00:00.000Z', name: '', map: { image: null, grid: { sizePx: 40, offsetX: 0, offsetY: 0, feetPerSquare: 5, visible: true } }, tokens: tokens, deletedTokens: [], ruler: null, dm: { visitorId: null, claimedAt: null }, fog: { enabled: false, revealed: [] }, combat: { linked: false, encounterId: null, turnTokenId: null, showHpBars: false }, templates: [], pings: [], blobConfigured: true };
+}
+
+function rollsDocWithEntries(rev, writeId, count) {
+  var entries = [];
+  for (var i = 0; i < count; i++) {
+    entries.push({ seq: i + 1, uid: 'u-stale-' + (i + 1), visitorId: 'v-x', charName: 'Test Fighter', label: 'Strength check', total: 17, detail: 'd20 14 + 3', kind: '', at: '1764451200000' });
+  }
+  return { serverRev: rev, writeId: writeId, updatedAt: '2026-12-02T00:00:00.000Z', hidden: false, entries: entries, blobConfigured: true };
+}
+
+/* A delayed rev-2 combat answer must not roll the tracker back to
+   [Foe1, Foe2] after rev 3 adopted [Foe1, Foe2, Foe3]. */
+async function syncHintStaleCombatNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'combat',
+    function (rev, writeId) { fc.store.combat = combatDocWithFoes(rev, writeId, rev); },
+    function (s) { return { count: s.runInCtx('combat.entries.length'), rev: s.runInCtx('combat.rev') }; });
+  ctx.actual = { foeCount: after.count, combatRev: after.rev };
+}
+
+/* Same, for the map: the delayed rev-2 answer must not drop the
+   third token. */
+async function syncHintStaleMapNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'map',
+    function (rev, writeId) { fc.store.map = mapDocWithTokens(rev, writeId, rev); },
+    function (s) { var m = s.runInCtx('map'); return { count: m.tokens.length, rev: m.serverRev }; });
+  ctx.actual = { tokenCount: after.count, mapRev: after.rev };
+}
+
+/* Same, for the shared dice log: the delayed rev-2 answer must not
+   drop the newest roll. */
+async function syncHintStaleRollsNoRegress(ctx) {
+  var fc = ctx.fc;
+  var after = await staleHintDance(ctx, 'rolls',
+    function (rev, writeId) { fc.store.rolls = rollsDocWithEntries(rev, writeId, rev); },
+    function (s) { return { count: s.runInCtx('rollsAdopted').entries.length, rev: s.runInCtx('rollsServerRev') }; });
+  ctx.actual = { entryCount: after.count, rollsRev: after.rev };
+}
+
+/* A closed socket must not count as live (PR 3 review 6351589109
+   fix 2): Ably v1 closes the connection on beforeunload, so a page
+   restored from the back/forward cache would otherwise keep saying
+   "Live" and polling every 60 s with no hints arriving. A persisted
+   pageshow reconnects, and 'suspended' drops the transport too. */
+async function syncSocketClosedNotLive(ctx) {
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  await waitForRealtimeLive(a);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  var liveInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  a.runInCtx('window.__fakeAblyEmitConnection("closed")');
+  await sleep(200);
+  var closedInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  var closedStatus = a.runInCtx('window.DND_SYNC.realtimeStatus()');
+  a.runInCtx('window.__firePageshow(true)');
+  await waitFor(function () { return a.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null; }, 5000, 'transport to go live again after pageshow');
+  await sleep(100);
+  var afterPageshowInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  a.runInCtx('window.__fakeAblyEmitConnection("suspended")');
+  await sleep(200);
+  var suspendedInterval = a.runInCtx('window.DND_SYNC.pollInterval()');
+  ctx.actual = {
+    liveInterval: liveInterval,
+    closedInterval: closedInterval,
+    closedStatus: closedStatus,
+    afterPageshowInterval: afterPageshowInterval,
+    suspendedInterval: suspendedInterval
+  };
+}
+
+/* A pageshow restore must re-attach the channels (PR 3 review
+   6353791327): Ably v1 closes move every channel to 'detached',
+   and client.connect() does NOT re-attach them, so without the
+   fix the socket is connected, the sheet says "Live" and polls
+   every 60 s, but no hint arrives until reload. The fake client
+   models channel state, so this fails on the pre-fix code (all
+   four channels stay detached and the party hint never lands)
+   and passes once the pageshow handler attaches each channel. */
+async function syncPageshowReattachChannels(ctx) {
+  var fc = ctx.fc;
+  enableFakeAbly(ctx);
+  var a = await syncFirstBrowser(ctx, 'A', 'v-browser-a-00000001');
+  var b = await syncJoinBrowser(ctx, 'B', 'v-browser-b-00000002');
+  await waitForRealtimeLive(b);
+  await sleep(200);
+  a.runInCtx('window.DND_SYNC.stopPoller()');
+  b.runInCtx('window.DND_SYNC.stopPoller()');
+  await sleep(100);
+  b.runInCtx('window.__fakeAblyEmitConnection("closed")');
+  await sleep(200);
+  b.runInCtx('window.__firePageshow(true)');
+  await waitFor(function () { return b.runInCtx('window.DND_SYNC.pollInterval()') === 60000 ? true : null; }, 5000, 'transport to go live again after pageshow');
+  await sleep(100);
+  var states = {};
+  ['party', 'combat', 'map', 'rolls'].forEach(function (store) {
+    states[store] = b.runInCtx('window.__fakeAbly._channels["store:' + store + '"].state');
+  });
+  /* A damages the Fighter; the hint to B must now arrive. */
+  syncDmDamage(a, 'Test Fighter', 23);
+  await waitFor(function () { return (fc.store.party && fc.store.party.characters[0].hp.current === 21) ? true : null; }, 8000, 'server party to show the damage');
+  emitHint(b, hintFor(ctx, 'party'));
+  await waitFor(function () { return syncCharByName(b, 'Test Fighter').hp.current === 21 ? true : null; }, 5000, 'B to adopt the damage from the hint after pageshow restore');
+  await sleep(100);
+  ctx.actual = {
+    partyAttached: states.party === 'attached',
+    combatAttached: states.combat === 'attached',
+    mapAttached: states.map === 'attached',
+    rollsAttached: states.rolls === 'attached',
+    bHp: syncCharByName(b, 'Test Fighter').hp.current
   };
 }
 
@@ -6291,6 +6685,15 @@ var SYNC_SCENARIOS = {
   'sync-toast-keyorder-watcher-remote': syncToastKeyorderWatcherRemote,
   'sync-toast-remote-survives-silent-render': syncToastRemoteSurvivesSilentRender,
   'sync-status-readout': syncStatusReadout,
+  'sync-hint-delivers-party': syncHintDeliversParty,
+  'sync-hint-dedupe-own-write': syncHintDedupeOwnWrite,
+  'sync-hint-hidden-ignored': syncHintHiddenIgnored,
+  'sync-poll-interval-60s-live': syncPollInterval60sLive,
+  'sync-hint-stale-combat-no-regress': syncHintStaleCombatNoRegress,
+  'sync-hint-stale-map-no-regress': syncHintStaleMapNoRegress,
+  'sync-hint-stale-rolls-no-regress': syncHintStaleRollsNoRegress,
+  'sync-socket-closed-not-live': syncSocketClosedNotLive,
+  'sync-pageshow-reattach-channels': syncPageshowReattachChannels,
   'sync-roster-loading-local': syncRosterLoadingLocal,
   'sync-roster-loading-empty-cloud': syncRosterLoadingEmptyCloud,
   'sync-last-roll-adopt': syncLastRollAdopt,

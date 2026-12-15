@@ -474,7 +474,13 @@ function loadLocalSheetCode() {
   var htmlLocal = fs.readFileSync(path.join(LOCAL_DIR, 'index.html'), 'utf8');
   var tagsLocal = scriptTags(htmlLocal);
   if (!tagsLocal.length) throw new Error('no <script> tags found in local index.html');
-  var scriptsLocal = tagsLocal.map(function (tag) {
+  var scriptsLocal = tagsLocal.filter(function (tag) {
+    /* External scripts (the Ably CDN tag, PR 3) are not in the local
+       tree: the harness models window.Ably through the opts.preamble
+       fake instead, and without it the sheet falls back to polling
+       exactly as a browser that failed to load the CDN would. */
+    return !(tag.src && /^https?:\/\//.test(tag.src));
+  }).map(function (tag) {
     if (tag.src) return { name: tag.src, code: fs.readFileSync(path.join(LOCAL_DIR, tag.src), 'utf8') };
     return { name: 'inline', code: tag.inline };
   });
@@ -540,6 +546,11 @@ function createSheet(code, opts) {
   // unchanged. opts.initialHash seeds the hash a case opens with,
   // so a cold load at #/map can be tested for real.
   var hashListeners = [];
+  /* pageshow listeners (PR 3 review 6351589109 fix 2): the Ably
+     transport reconnects on a persisted pageshow (back/forward-cache
+     restore). Recorded like hashchange; a scenario fires them with
+     window.__firePageshow(persisted). */
+  var pageshowListeners = [];
   var currentHash = (opts && typeof opts.initialHash === 'string') ? opts.initialHash : '';
   var locationStub = { href: 'http://localhost/' };
   Object.defineProperty(locationStub, 'hash', {
@@ -599,10 +610,17 @@ function createSheet(code, opts) {
     parseFloat: parseFloat, encodeURIComponent: encodeURIComponent,
     document: doc,
     location: locationStub,
-    // window.addEventListener: only hashchange is recorded (routing,
-    // PR #17) — bindMapWindow's pointer listeners register here too
-    // and simply never fire in the harness, as before.
-    addEventListener: function (t, fn) { if (t === 'hashchange' && typeof fn === 'function') hashListeners.push(fn); },
+    // window.addEventListener: only hashchange and pageshow are
+    // recorded (routing, PR #17; bfcache restore, PR 3 review
+    // 6351589109) — bindMapWindow's pointer listeners register here
+    // too and simply never fire in the harness, as before.
+    addEventListener: function (t, fn) {
+      if (t === 'hashchange' && typeof fn === 'function') hashListeners.push(fn);
+      if (t === 'pageshow' && typeof fn === 'function') pageshowListeners.push(fn);
+    },
+    __firePageshow: function (persisted) {
+      pageshowListeners.slice().forEach(function (fn) { try { fn({ type: 'pageshow', persisted: !!persisted }); } catch (e) {} });
+    },
     localStorage: {
       getItem: function (k) { return store.has(k) ? store.get(k) : null; },
       setItem: function (k, v) { store.set(k, String(v)); },
@@ -627,6 +645,13 @@ function createSheet(code, opts) {
     'window.innerWidth = 1280;\n',
     ctx
   );
+
+  /* opts.preamble: extra source evaluated in the context BEFORE the
+     sheet scripts (PR 3: the fake Ably client — a scenario installs
+     it so the sheet's AblyTransport can connect without a real
+     Ably account; without it window.Ably is undefined and the
+     sheet stays on the poll transport, as in every other case). */
+  if (opts && opts.preamble) vm.runInContext(opts.preamble, ctx);
 
   vm.runInContext(code.scripts.map(function (s) { return s.code; }).join('\n') +
     '\n;globalThis.__test = { addCharacter: addCharacter, newCharacter: newCharacter, ensureShape: ensureShape, ' +
@@ -843,8 +868,16 @@ function createFakeCloud() {
     if (!etags[name]) etags[name] = nextEtag();
     return etags[name];
   }
-  var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0 };
+  var calls = { versions: 0, party: 0, combat: 0, map: 0, rolls: 0, realtimeToken: 0 };
   var posts = { party: 0, combat: 0, map: 0, rolls: 0 };
+  /* Realtime token route (PR 3): off by default — the sheet then
+     stays on the poll transport, exactly like a deployment with no
+     Ably key. A scenario enables it with setRealtimeLive(true) and
+     the route answers {live:true} with a canned token request, so
+     the sheet's AblyTransport can connect against the fake Ably
+     client (see the FAKE_ABLY preamble in run.js). */
+  var realtimeLiveFlag = false;
+  function setRealtimeLive(v) { realtimeLiveFlag = !!v; }
   /* Test-only fault injection (sync-protocol cases). One-shot delays
      and a failing store, consumed by the next matching request:
      - delayNextPost(name, ms): the POST is validated and applied
@@ -854,6 +887,10 @@ function createFakeCloud() {
      - delayNextGet(name, ms): the document is READ when the delay
        expires, not when the GET started, so a write that lands while
        the GET is in flight is visible in the response (R4 init-race).
+     - delayNextGetResponse(name, ms): the document is READ at once
+       but the response only resolves after ms — a slow first GET
+       whose answer lands after a second, newer GET already adopted
+       (PR 3 review 6351589109: the stale-adopt regression).
      - delayNextPostResponse(name, ms): the POST is validated and
        applied IMMEDIATELY, but the 200 response only resolves
        after ms — the write landed and the client has not heard
@@ -902,6 +939,7 @@ function createFakeCloud() {
   var postDelays = {};
   var postResponseDelays = {};
   var getDelays = {};
+  var getResponseDelays = {};
   var stallBodies = {};
   var failPosts = {};
   var failGets = {};
@@ -912,6 +950,7 @@ function createFakeCloud() {
   function delayNextPost(name, ms) { postDelays[name] = ms; }
   function delayNextPostResponse(name, ms) { postResponseDelays[name] = ms; }
   function delayNextGet(name, ms) { getDelays[name] = ms; }
+  function delayNextGetResponse(name, ms) { getResponseDelays[name] = ms; }
   function stallNextGetBody(name) { stallBodies[name] = true; }
   function setFailPost(name, on) { if (on) failPosts[name] = true; else delete failPosts[name]; }
   function failNextGets(name, count, status, error) {
@@ -992,6 +1031,21 @@ function createFakeCloud() {
       calls.versions++;
       return jsonResp(200, Object.assign(versionsObj(), { blobConfigured: true }));
     }
+    if (path === '/api/realtime-token' && method === 'GET') {
+      calls.realtimeToken++;
+      if (realtimeLiveFlag) {
+        return jsonResp(200, {
+          live: true,
+          tokenRequest: {
+            keyName: 'fake-app.fake-key', nonce: 'fake-nonce-1',
+            timestamp: Date.now(), ttl: 3600000,
+            capability: '{"store:*":["subscribe"],"store:map":["subscribe","publish"]}',
+            mac: 'fake-mac'
+          }
+        });
+      }
+      return jsonResp(200, { live: false, error: 'not_configured', message: 'Live dragging is not set up yet.' });
+    }
     var m = path.match(/^\/api\/(party|combat|map|rolls)$/);
     if (m) {
       var name = m[1];
@@ -1007,6 +1061,19 @@ function createFakeCloud() {
           delete getDelays[name];
           return new Promise(function (resolve) {
             setTimeout(function () { resolve(jsonResp(200, getDoc(name))); }, gd);
+          });
+        }
+        /* delayNextGetResponse: the document is READ now but the
+           response only resolves after ms — a slow first GET whose
+           answer lands after a second, newer GET already adopted
+           (PR 3 review 6351589109: the stale-adopt regression). The
+           adopt must refuse the older serverRev, not the read. */
+        var gdr = getResponseDelays[name];
+        if (gdr) {
+          delete getResponseDelays[name];
+          var resp = jsonResp(200, getDoc(name));
+          return new Promise(function (resolve) {
+            setTimeout(function () { resolve(resp); }, gdr);
           });
         }
         if (stallBodies[name]) {
@@ -1184,7 +1251,7 @@ function createFakeCloud() {
      local state, with the server's semantics (temp absorption,
      death-save clear on heal, uid dedupe) — the same function the
      fake cloud's POST path applies. */
-  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
+  return { store: store, fetch: fakeFetch, calls: calls, posts: posts, applyOp: applyOp, setRealtimeLive: setRealtimeLive, delayNextPost: delayNextPost, delayNextPostResponse: delayNextPostResponse, delayNextGet: delayNextGet, delayNextGetResponse: delayNextGetResponse, stallNextGetBody: stallNextGetBody, setFailPost: setFailPost, failNextGets: failNextGets, loseNextPostResponse: loseNextPostResponse, delayNextResponse: delayNextResponse, forceConflictNextPost: forceConflictNextPost, applyThenFailPost: applyThenFailPost };
 }
 
 module.exports = { loadSheetCode: loadSheetCode, loadSheetCss: loadSheetCss, createSheet: createSheet, createFakeCloud: createFakeCloud, TARGETS: TARGETS };

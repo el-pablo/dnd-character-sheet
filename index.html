@@ -83,6 +83,11 @@ window.__partyLoadState = 'pending';</script>
 <script src="js/cloud.js"></script>
 <script src="js/rolls.js"></script>
 <script src="js/map.js"></script>
+<!-- Ably client library (PR 3, live transport): the v1 CDN build.
+     If it fails to load (offline, CDN blocked) window.Ably is
+     undefined and createRealtime() returns the poll transport, so
+     the sheet polls exactly as before. -->
+<script src="https://cdn.ably.com/lib/ably.min-1.js"></script>
 <script src="js/realtime.js"></script>
 <script src="js/map-sync.js"></script>
 <script src="js/map-render.js"></script>
